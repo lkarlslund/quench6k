@@ -203,7 +203,17 @@ measurements (`--draft`: drafted decoding).
 ### Recursive Flint
 
 Recursive Flint (`FlintForCausalLM`, 40B-A2.5B: 49 layers, 14 of full attention and 35 of 513-token
-sliding-window attention, 256 experts per layer) runs from the vendor's NVFP4 GGUF ([README](README.md#recursive-flint)).
+sliding-window attention, 256 experts per layer) runs from either of the vendor's NVFP4 checkpoints
+([README](README.md#recursive-flint)): Flint 1.0 as a GGUF (a directory with one `.gguf` file plus the
+tokenizer, template and config files of the BF16 repository) and Flint 1.1 as a ModelOpt NVFP4 safetensors
+directory (detected from its `config.json`: `FlintForCausalLM` with a `modelopt` NVFP4
+`quantization_config`). The safetensors loader presents each tensor as the GGUF holds it (codes and E4M3
+block scales re-ordered into the GGUF's 64-value blocks, experts stacked, BF16 norms widened to F32) and
+loads it through the same code, so both formats give the same device weights; the metadata comes from
+`config.json` (layer types, RoPE-less layers, leading dense layers, window, context; every setting the
+engine hard-codes is checked) and the stop tokens from `generation_config.json`. The embedding stays BF16.
+`quench6k flint weights-check --model <safetensors dir> --gguf <file> [--device]` compares a safetensors
+checkpoint with a GGUF conversion of it tensor by tensor and, with `--device`, the loaded device weights.
 Each sequence's full-attention caches (28 KiB per position with BF16 KV, 14.4 KiB with FP8) are
 reserved for the sequence's capacity (at most the model's 262,144 positions) but backed by device memory
 only as positions are reached, so concurrent sequences share the memory by their actual lengths; the
@@ -216,8 +226,8 @@ slower, 17.3K instead of 19.7K tokens/s at 8K). Each whole chunk snapshots the 5
 its end (35 MiB); a sequence keeps the latest and the seven lowest. Up to 8 sequences with up to 8 tokens each decode in one
 step; every row is computed exactly as a one-token step of its sequence alone, so a sequence's tokens do
 not depend on which sequences share its steps or on its draft lengths (speculative greedy output equals
-plain greedy output). `quench6k flint generate`, `ppl`, `bench` and `batch-check` are described in
-[DEVELOPMENT.md](DEVELOPMENT.md#recursive-flint).
+plain greedy output). `quench6k flint generate`, `ppl`, `bench`, `batch-check` and `weights-check` are
+described in [DEVELOPMENT.md](DEVELOPMENT.md#recursive-flint).
 
 Keep the PLE n-gram table's files (Swift: 92 GiB of BF16 in `embedding-model-*.safetensors`) on
 storage without filesystem compression. The table is memory-mapped and gathered on the host, 16 random

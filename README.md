@@ -35,7 +35,7 @@ agents and chat clients work against it unchanged.
 | **Inkling 2 Mini** | [thinkingmachines/Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) | 1,048,576 | ~400 tok/s | 750-770 tok/s |
 | **Hy4-flash** | [Avifenesh/Hy4-flash-NVFP4](https://huggingface.co/Avifenesh/Hy4-flash-NVFP4) | 198,656 | 126 tok/s | 366 tok/s |
 | **Nemotron 3 Super** 120B-A12B and its Danish finetune **Munin 2.0** | NVFP4: [nvidia](https://huggingface.co/nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-NVFP4), [Munin 2.0](https://huggingface.co/danish-foundation-models/munin-2.0-nvfp4) | 262,144 | 107-130 tok/s, 179-247 with MTP drafts; prefill 4.0-7.7K tok/s | 421 tok/s, 521 with drafts |
-| **Recursive Flint** 40B-A2.5B | [RecursiveSI/flint-nvfp4-gguf](https://huggingface.co/RecursiveSI/flint-nvfp4-gguf) | 262,144 | 543 tok/s | 1,588 tok/s |
+| **Recursive Flint** 40B-A2.5B, 1.0 and 1.1 | NVFP4: [1.0 GGUF](https://huggingface.co/RecursiveSI/flint-nvfp4-gguf), [1.1](https://huggingface.co/RecursiveSI/flint-v1.1-nvfp4) | 262,144 | 543 tok/s | 1,588 tok/s |
 
 At the card's stock 600 W. Nemotron and Munin: greedy decoding after 512 to 260K tokens of corpus text, eight at once at 8K ([BENCHMARK.md](BENCHMARK.md#nemotron-3-super--munin-20)). Qwen: one request, sampled, FP8 KV cache, 8K to 256K of context
 ([BENCHMARK.md](BENCHMARK.md)). The others: served greedy requests with ~1K-token prompts, decode
@@ -114,9 +114,10 @@ Raw data is available at `/stats` and `/metrics` ([API details](DOCS.md#http-api
 
 ## Recursive Flint against llama.cpp
 
-Point `--model` at a directory holding `flint-nvfp4.gguf` together with `tokenizer.json`,
-`chat_template.jinja`, `config.json` and `generation_config.json` from the
-[BF16 repository](https://huggingface.co/RecursiveSI/flint). Flint has no drafter; the server
+For Flint 1.1, point `--model` at the [NVFP4 repository](https://huggingface.co/RecursiveSI/flint-v1.1-nvfp4)
+as downloaded (ModelOpt safetensors; same architecture, tokenizer and template as 1.0). For 1.0, point it at a
+directory holding `flint-nvfp4.gguf` together with `tokenizer.json`, `chat_template.jinja`, `config.json` and
+`generation_config.json` from the [BF16 repository](https://huggingface.co/RecursiveSI/flint). Flint has no drafter; the server
 speculates with prompt-lookup drafts (the tokens that followed the latest earlier occurrence of the
 last 3 or 4 tokens, verified in one step). On a 26K-token coding-agent edit request (sampled,
 temperature 1) that takes decoding from 382 to 738 tok/s; on free-form text it costs under 1%.

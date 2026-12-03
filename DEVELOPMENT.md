@@ -104,16 +104,20 @@ other than the oracle's, against eager decoding of the same checkpoint.
 
 ## Recursive Flint
 
-`crates/engine/src/flint.rs` (model and forward pass), `crates/engine/src/gguf.rs` (GGUF reader) and
-`crates/cuda/kernels/flint.cu`. The reference is llama.cpp's Flint implementation with the same GGUF:
+`crates/engine/src/flint.rs` (model and forward pass), `crates/engine/src/flint/modelopt.rs` (Flint 1.1's
+ModelOpt safetensors presented as GGUF tensors), `crates/engine/src/gguf.rs` (GGUF reader) and
+`crates/cuda/kernels/flint.cu`. The reference is llama.cpp's Flint implementation with the same GGUF.
+`--model` is the 1.0 GGUF directory or the 1.1 safetensors directory:
 
 ```
-F=/path/to/flint-nvfp4-gguf
+F=/path/to/flint-nvfp4-gguf   # or /path/to/flint-v1.1-nvfp4
 quench6k flint generate --model $F --raw --prompt 'def fibonacci(n):' --n 48   # vs llama-completion --temp 0
 quench6k flint ppl --model $F --file text.txt --ctx 2048 --chunks 6           # vs llama-perplexity -c 2048
 quench6k [--kv fp8] flint bench --model $F --text corpus.txt --ctx 512 8192 65536 131072 260000
 quench6k [--kv fp8] flint batch-check --model $F --text corpus.txt --seqs 8 --ctx 2048 32768
 quench6k flint canon-check --model $F --text DOCS.md dev/KBENCH.md
+# 1.1: safetensors vs ggml-org's GGUF conversion, tensor by tensor (CPU), then the loaded device weights
+quench6k flint weights-check --model /path/to/flint-v1.1-nvfp4 --gguf Flint-v1.1-NVFP4.gguf [--device]
 ```
 
 `ppl` scores like llama-perplexity (second half of each chunk), so the numbers compare directly; `bench`

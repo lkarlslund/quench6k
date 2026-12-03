@@ -1,5 +1,5 @@
-//! Recursive Flint (FlintForCausalLM) from the vendor's NVFP4 GGUF: weights on the device and the forward
-//! pass over a chunk of new tokens of one sequence.
+//! Recursive Flint (FlintForCausalLM) from the vendor's NVFP4 GGUF or a ModelOpt NVFP4 safetensors
+//! checkpoint: weights on the device and the forward pass over a chunk of new tokens of one sequence.
 //!
 //! Every FFN runs as 512-wide slots per token (see kernels/flint.cu): a MoE layer's six routed experts
 //! plus the shared expert's two halves, a dense layer's 6144-wide MLP as twelve slices. The expert tables
@@ -13,6 +13,9 @@ use quench6k_cuda::kernels::{self as k, WeightFormat};
 use quench6k_cuda::{DeviceBuffer, Event, Graph, PinnedBuffer, Stream, VmBuffer};
 
 use crate::gguf::{GgmlType, Gguf};
+
+pub mod modelopt;
+use modelopt::{Meta, Modelopt, Tensor};
 
 pub const D: usize = 2048;
 pub const LAYERS: usize = 49;
@@ -88,13 +91,14 @@ pub struct FlintModel {
     pub lm_head: Fp4,
     pub lm_t: Table,
     pub stop_tokens: Vec<i32>,
-    /// The longest sequence the model was trained for (GGUF flint.context_length).
+    /// The longest sequence the model was trained for (GGUF flint.context_length, config.json
+    /// max_position_embeddings).
     pub max_context: usize,
-    _buffers: Vec<DeviceBuffer>,
+    buffers: Vec<DeviceBuffer>,
 }
 
 struct Loader<'a> {
-    g: &'a Gguf,
+    src: &'a Source,
     s: &'a Stream,
     buffers: Vec<DeviceBuffer>,
     pinned: PinnedBuffer,
@@ -103,6 +107,106 @@ struct Loader<'a> {
 }
 
 const STAGING: usize = 64 << 20;
+
+/// Where the weights come from: the vendor's NVFP4 GGUF, or a ModelOpt NVFP4 safetensors directory
+/// whose tensors are presented as the GGUF's (same names, types and bytes; see [`modelopt`]).
+pub enum Source {
+    Gguf(Gguf, std::path::PathBuf),
+    Modelopt(Modelopt, std::path::PathBuf),
+}
+
+impl Source {
+    /// `dir`: a ModelOpt NVFP4 Flint directory, a directory with one `*.gguf` file, or the GGUF itself.
+    pub fn open(dir: &Path) -> Result<Self> {
+        if modelopt::detect(dir) {
+            return Ok(Self::Modelopt(Modelopt::open(dir)?, dir.to_path_buf()));
+        }
+        let path = FlintModel::gguf_path(dir)?;
+        Ok(Self::Gguf(Gguf::open(&path)?, path))
+    }
+
+    pub fn path(&self) -> &Path {
+        match self {
+            Self::Gguf(_, p) | Self::Modelopt(_, p) => p,
+        }
+    }
+
+    /// The tensor `name` as the GGUF holds it.
+    pub fn tensor(&self, name: &str) -> Result<Tensor<'_>> {
+        match self {
+            Self::Gguf(g, _) => {
+                let t = g.get(name)?;
+                Ok(Tensor {
+                    ty: t.ty,
+                    dims: t.dims.clone(),
+                    data: std::borrow::Cow::Borrowed(g.data(t)),
+                })
+            }
+            Self::Modelopt(m, _) => m.tensor(name),
+        }
+    }
+
+    pub fn has(&self, name: &str) -> bool {
+        match self {
+            Self::Gguf(g, _) => g.tensors.contains_key(name),
+            Self::Modelopt(m, _) => m.has(name),
+        }
+    }
+
+    pub fn f32s(&self, name: &str) -> Result<Vec<f32>> {
+        match self {
+            Self::Gguf(g, _) => g.f32s(name),
+            Self::Modelopt(m, _) => {
+                let t = m.tensor(name)?;
+                ensure!(t.ty == GgmlType::F32, "{name}: expected F32");
+                Ok(t.data
+                    .chunks_exact(4)
+                    .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                    .collect())
+            }
+        }
+    }
+
+    pub fn meta(&self) -> Result<Meta> {
+        let g = match self {
+            Self::Gguf(g, _) => g,
+            Self::Modelopt(m, _) => return m.meta(),
+        };
+        let arch = g
+            .meta
+            .get("general.architecture")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        ensure!(
+            arch == "flint",
+            "{}: architecture {arch:?} is not flint",
+            self.path().display()
+        );
+        let pattern = |key: &str| -> Result<Vec<bool>> {
+            match g.meta.get(key) {
+                Some(crate::gguf::Value::Array(a)) => Ok(a
+                    .iter()
+                    .map(|v| matches!(v, crate::gguf::Value::Bool(true)))
+                    .collect()),
+                _ => anyhow::bail!("metadata {key} missing"),
+            }
+        };
+        let mut stop_tokens = Vec::new();
+        if let Some(crate::gguf::Value::Array(a)) = g.meta.get("tokenizer.ggml.eog_token_ids") {
+            stop_tokens.extend(a.iter().filter_map(|v| v.as_i64()).map(|v| v as i32));
+        }
+        Ok(Meta {
+            layers: g.meta_i64("flint.block_count")? as usize,
+            hidden: g.meta_i64("flint.embedding_length")? as usize,
+            window: g.meta_i64("flint.attention.sliding_window")? as usize,
+            sliding: pattern("flint.attention.sliding_window_pattern")?,
+            rope: pattern("flint.attention.rope_pattern")?,
+            dense_lead: g.meta_i64("flint.leading_dense_block_count")? as usize,
+            max_context: g.meta_i64("flint.context_length")? as usize,
+            stop_tokens,
+        })
+    }
+}
 
 impl Loader<'_> {
     fn alloc(&mut self, bytes: usize) -> Result<u64> {
@@ -120,13 +224,13 @@ impl Loader<'_> {
     }
 
     fn f32s(&mut self, name: &str) -> Result<u64> {
-        let v = self.g.f32s(name)?;
+        let v = self.src.f32s(name)?;
         self.upload(&v)
     }
 
     /// An NVFP4 tensor (rows = product of the outer dims) as codes/scales; `pb` 64-value blocks per piece row.
     fn fp4(&mut self, name: &str, pb: Option<usize>) -> Result<(u64, u64, usize, usize)> {
-        let t = self.g.get(name)?.clone();
+        let t = self.src.tensor(name)?;
         ensure!(
             t.ty == GgmlType::Nvfp4,
             "{name}: expected NVFP4, found {:?}",
@@ -143,7 +247,8 @@ impl Loader<'_> {
         let pb = pb.unwrap_or(kblocks);
         let codes = self.alloc(rows * kdim / 2)?;
         let scales = self.alloc(rows * kdim / 16)?;
-        let data = self.g.data(&t);
+        let data = &t.data[..];
+        ensure!(data.len() == rows * kblocks * 36, "{name}: {} bytes", data.len());
         let total = rows * kblocks;
         let per = STAGING / 36;
         let mut first = 0;
@@ -173,7 +278,7 @@ impl Loader<'_> {
     }
 
     fn scale(&self, name: &str) -> Result<Vec<f32>> {
-        self.g.f32s(&name.replace(".weight", ".scale"))
+        self.src.f32s(&name.replace(".weight", ".scale"))
     }
 
     /// A single matrix with its global scale on the device and its single-entry table.
@@ -222,63 +327,46 @@ impl FlintModel {
         Ok(files.remove(0))
     }
 
+    /// A Flint GGUF (file or directory with one) or a ModelOpt NVFP4 Flint safetensors directory.
     pub fn is_flint(dir: &Path) -> bool {
-        Self::gguf_path(dir).is_ok_and(|p| {
-            Gguf::open(&p).is_ok_and(|g| {
-                g.meta.get("general.architecture").and_then(|v| v.as_str()) == Some("flint")
+        modelopt::detect(dir)
+            || Self::gguf_path(dir).is_ok_and(|p| {
+                Gguf::open(&p).is_ok_and(|g| {
+                    g.meta.get("general.architecture").and_then(|v| v.as_str()) == Some("flint")
+                })
             })
-        })
     }
 
     pub fn load(dir: &Path, s: &Stream) -> Result<Self> {
-        let path = Self::gguf_path(dir)?;
-        let g = Gguf::open(&path)?;
-        let arch = g
-            .meta
-            .get("general.architecture")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
+        Self::load_from(&Source::open(dir)?, s, true)
+    }
+
+    /// Loads from `src`; without `with_embed` the embedding is allocated but not read (its device bytes are
+    /// undefined): for comparing the other weights of checkpoints whose embeddings differ in format.
+    pub fn load_from(src: &Source, s: &Stream, with_embed: bool) -> Result<Self> {
+        let meta = src.meta()?;
+        ensure!(meta.layers == LAYERS, "unexpected layer count");
+        ensure!(meta.hidden == D, "unexpected hidden size");
+        ensure!(meta.window == WINDOW, "unexpected sliding window");
         ensure!(
-            arch == "flint",
-            "{}: architecture {arch:?} is not flint",
-            path.display()
+            meta.sliding.len() == LAYERS && meta.rope.len() == LAYERS,
+            "unexpected layer patterns"
         );
-        ensure!(
-            g.meta_i64("flint.block_count")? as usize == LAYERS,
-            "unexpected layer count"
-        );
-        ensure!(
-            g.meta_i64("flint.embedding_length")? as usize == D,
-            "unexpected hidden size"
-        );
-        ensure!(
-            g.meta_i64("flint.attention.sliding_window")? as usize == WINDOW,
-            "unexpected sliding window"
-        );
-        let pattern = |key: &str| -> Result<Vec<bool>> {
-            match g.meta.get(key) {
-                Some(crate::gguf::Value::Array(a)) => Ok(a
-                    .iter()
-                    .map(|v| matches!(v, crate::gguf::Value::Bool(true)))
-                    .collect()),
-                _ => anyhow::bail!("metadata {key} missing"),
-            }
-        };
-        let sliding = pattern("flint.attention.sliding_window_pattern")?;
-        let rope = pattern("flint.attention.rope_pattern")?;
-        let dense_lead = g.meta_i64("flint.leading_dense_block_count")? as usize;
-        let max_context = g.meta_i64("flint.context_length")? as usize;
+        let Meta {
+            sliding,
+            rope,
+            dense_lead,
+            max_context,
+            stop_tokens,
+            ..
+        } = meta;
         ensure!(
             max_context > 0 && max_context < (1 << 30),
             "unexpected context length {max_context}"
         );
-        let mut stop_tokens = Vec::new();
-        if let Some(crate::gguf::Value::Array(a)) = g.meta.get("tokenizer.ggml.eog_token_ids") {
-            stop_tokens.extend(a.iter().filter_map(|v| v.as_i64()).map(|v| v as i32));
-        }
 
         let mut l = Loader {
-            g: &g,
+            src,
             s,
             buffers: Vec::new(),
             pinned: PinnedBuffer::new(STAGING)?,
@@ -286,17 +374,24 @@ impl FlintModel {
             bytes: 0,
         };
         let t0 = std::time::Instant::now();
-        let emb = g.get("token_embd.weight")?.clone();
-        ensure!(
-            emb.ty == GgmlType::Bf16 && emb.dims == [D, VOCAB],
-            "token_embd: unexpected layout"
-        );
-        let embed = l.alloc(emb.bytes)?;
-        for (i, chunk) in g.data(&emb).chunks(STAGING).enumerate() {
-            l.pinned.as_mut_slice()[..chunk.len()].copy_from_slice(chunk);
-            unsafe { s.copy_h2d(embed + (i * STAGING) as u64, l.pinned.as_ptr(), chunk.len())? };
-            s.synchronize()?;
-        }
+        let embed = if with_embed {
+            let emb = src.tensor("token_embd.weight")?;
+            ensure!(
+                emb.ty == GgmlType::Bf16 && emb.dims == [D, VOCAB],
+                "token_embd: unexpected layout ({:?} {:?}; a BF16 embedding is required)",
+                emb.ty,
+                emb.dims
+            );
+            let embed = l.alloc(emb.data.len())?;
+            for (i, chunk) in emb.data.chunks(STAGING).enumerate() {
+                l.pinned.as_mut_slice()[..chunk.len()].copy_from_slice(chunk);
+                unsafe { s.copy_h2d(embed + (i * STAGING) as u64, l.pinned.as_ptr(), chunk.len())? };
+                s.synchronize()?;
+            }
+            embed
+        } else {
+            l.alloc(D * VOCAB * 2)?
+        };
         let out_norm = l.f32s("output_norm.weight")?;
         let (lm_head, lm_t) = l.matrix("output.weight")?;
         ensure!(
@@ -321,7 +416,7 @@ impl FlintModel {
             let k_norm = l.f32s(&n("attn_k_norm.weight"))?;
             let sinks = l.f32s(&n("attn_sinks.weight"))?;
             ensure!(
-                !g.tensors.contains_key(&n("ffn_exp_probs_b.bias")),
+                !src.has(&n("ffn_exp_probs_b.bias")),
                 "router expert bias is not supported"
             );
             let (router, slots, gate, up, down);
@@ -355,12 +450,24 @@ impl FlintModel {
                 router = None;
                 slots = rows / EW;
             } else {
-                let rt = g.get(&n("ffn_gate_inp.weight"))?.clone();
-                ensure!(
-                    rt.ty == GgmlType::Bf16 && rt.dims == [D, EXPERTS],
-                    "layer {i}: unexpected router"
-                );
-                let data = g.data(&rt).to_vec();
+                let rt = src.tensor(&n("ffn_gate_inp.weight"))?;
+                ensure!(rt.dims == [D, EXPERTS], "layer {i}: unexpected router");
+                let data = match rt.ty {
+                    GgmlType::Bf16 => rt.data.to_vec(),
+                    // An F32 router (a conversion's widening of the BF16 weights): narrowed back, exactly.
+                    GgmlType::F32 => {
+                        let mut out = Vec::with_capacity(rt.data.len() / 2);
+                        for c in rt.data.chunks_exact(4) {
+                            ensure!(
+                                c[0] == 0 && c[1] == 0,
+                                "layer {i}: the F32 router is not exactly BF16"
+                            );
+                            out.extend_from_slice(&c[2..]);
+                        }
+                        out
+                    }
+                    ty => anyhow::bail!("layer {i}: unexpected router type {ty:?}"),
+                };
                 router = Some(l.upload(&data)?);
                 let (gc, gs, grows, _) = l.fp4(&n("ffn_gate_exps.weight"), None)?;
                 let (uc, us, _, _) = l.fp4(&n("ffn_up_exps.weight"), None)?;
@@ -433,9 +540,18 @@ impl FlintModel {
                 down,
             });
         }
+        if let Source::Modelopt(m, _) = src {
+            let unread = m.unread();
+            ensure!(
+                unread.is_empty() || !with_embed && unread == ["model.embed_tokens.weight"],
+                "{} checkpoint tensors the engine does not use, e.g. {:?}",
+                unread.len(),
+                &unread[..unread.len().min(4)]
+            );
+        }
         eprintln!(
             "flint: loaded {} in {:.1}s ({:.1} GiB on the device)",
-            path.display(),
+            src.path().display(),
             t0.elapsed().as_secs_f64(),
             l.bytes as f64 / (1u64 << 30) as f64
         );
@@ -448,8 +564,13 @@ impl FlintModel {
             lm_t,
             stop_tokens,
             max_context,
-            _buffers: buffers,
+            buffers,
         })
+    }
+
+    /// The device allocations of the weights in load order (the embedding first).
+    pub fn weight_buffers(&self) -> &[DeviceBuffer] {
+        &self.buffers
     }
 }
 
