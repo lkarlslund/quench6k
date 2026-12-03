@@ -1,0 +1,4 @@
+{"copied":0,"ctx":512,"decode_tok_s":514.6,"engine":"quench6k","generate":128,"kv":"bf16","mode":"plain","model":"flint-v1.1-nvfp4","prefill_tok_s":7286.4}
+{"copied":0,"ctx":8192,"decode_tok_s":461.7,"engine":"quench6k","generate":128,"kv":"bf16","mode":"plain","model":"flint-v1.1-nvfp4","prefill_tok_s":23330.1}
+{"copied":2,"ctx":512,"decode_tok_s":518.2,"engine":"quench6k","generate":128,"kv":"bf16","mode":"plain","model":"flint-nvfp4","prefill_tok_s":7077.3}
+{"copied":0,"ctx":8192,"decode_tok_s":464.0,"engine":"quench6k","generate":128,"kv":"bf16","mode":"plain","model":"flint-nvfp4","prefill_tok_s":23479.4}

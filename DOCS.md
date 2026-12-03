@@ -214,6 +214,14 @@ loads it through the same code, so both formats give the same device weights; th
 engine hard-codes is checked) and the stop tokens from `generation_config.json`. The embedding stays BF16.
 `quench6k flint weights-check --model <safetensors dir> --gguf <file> [--device]` compares a safetensors
 checkpoint with a GGUF conversion of it tensor by tensor and, with `--device`, the loaded device weights.
+Flint 1.1's safetensors equal ggml-org's lossless GGUF conversion in every tensor but the embedding (which
+that GGUF holds as Q8_0), and load into byte-identical device weights.
+
+Flint 1.1 is a chat model first: on plain text its perplexity is far higher than 1.0's (89.3 against 21.6
+on the same text, 2048-token chunks; llama.cpp gives 91.1 on ggml-org's GGUF of 1.1), and continuing raw
+text such as `def fibonacci(n):` without the chat template degenerates (llama.cpp produces the same
+tokens), while chat requests, reasoning and tool calls work as with 1.0. Its NVFP4 weights were trained
+with quantization-aware and on-policy distillation.
 Each sequence's full-attention caches (28 KiB per position with BF16 KV, 14.4 KiB with FP8) are
 reserved for the sequence's capacity (at most the model's 262,144 positions) but backed by device memory
 only as positions are reached, so concurrent sequences share the memory by their actual lengths; the
