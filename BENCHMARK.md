@@ -128,6 +128,18 @@ other requests' prefills sharing the GPU.
 
 Recursive Flint against llama.cpp, one request by context: [README](README.md#recursive-flint-against-llamacpp).
 
+Recursive Flint 1.1 (ModelOpt safetensors) against 1.0 (GGUF) on the same engine, 600 W, BF16 KV,
+greedy, corpus text (`flint bench`: 128 tokens after the prompt; `flint batch-check`: 8 sequences of
+7.5K-8.2K tokens decoding together):
+
+| | Prefill 512 | Decode at 512 | Prefill 8,192 | Decode at 8,192 | 8 sequences at 8K |
+|---|---:|---:|---:|---:|---:|
+| Flint 1.1 | 7,286 | 515 | 23,330 | 462 | 1,325 |
+| Flint 1.0 | 7,077 | 518 | 23,479 | 464 | 1,307 |
+
+Tokens per second (8 sequences: summed). The architecture and kernels are the same, so the speed is
+too. SM clock 2.5-2.85 GHz, at most 54 °C. Data: `bench/flint11.jsonl`.
+
 ## Method
 
 - `quench6k bench`: the prompt is the first N tokens of `bench/context.ids` (the 256K row uses

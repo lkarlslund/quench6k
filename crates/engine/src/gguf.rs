@@ -46,6 +46,8 @@ pub enum GgmlType {
     Bf16,
     /// 64-value blocks: 4 UE4M3 scales and 32 code bytes.
     Nvfp4,
+    /// 32-value blocks: an F16 scale and 32 int8 values (read only to skip it).
+    Q8_0,
     Other(u32),
 }
 
@@ -54,6 +56,7 @@ impl GgmlType {
         match code {
             0 => Self::F32,
             30 => Self::Bf16,
+            8 => Self::Q8_0,
             40 => Self::Nvfp4,
             c => Self::Other(c),
         }
@@ -64,6 +67,7 @@ impl GgmlType {
             Self::F32 => Some(elements * 4),
             Self::Bf16 => Some(elements * 2),
             Self::Nvfp4 => Some(elements / 64 * 36),
+            Self::Q8_0 => Some(elements / 32 * 34),
             Self::Other(_) => None,
         }
     }

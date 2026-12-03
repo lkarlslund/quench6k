@@ -1,4 +1,5 @@
-//! Commands for Recursive Flint checkpoints (the vendor's NVFP4 GGUF).
+//! Commands for Recursive Flint checkpoints (the vendor's NVFP4 GGUF or a ModelOpt NVFP4 safetensors
+//! directory).
 
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -109,6 +110,19 @@ pub enum FlintCmd {
         #[arg(long, default_value_t = 12)]
         reply: usize,
     },
+    /// Checks a ModelOpt NVFP4 safetensors checkpoint against a GGUF conversion of it: every GGUF
+    /// tensor but the embedding must equal the safetensors tensor as the loader maps it, bit for bit,
+    /// and every safetensors tensor must be used. With `--device`, also loads both and compares every
+    /// device weight buffer but the embedding (address tables compared after relocation).
+    WeightsCheck {
+        /// The ModelOpt safetensors directory.
+        #[arg(long)]
+        model: PathBuf,
+        #[arg(long)]
+        gguf: PathBuf,
+        #[arg(long)]
+        device: bool,
+    },
 }
 
 pub fn run(cmd: FlintCmd) -> Result<()> {
@@ -161,7 +175,165 @@ pub fn run(cmd: FlintCmd) -> Result<()> {
             turns,
             reply,
         } => canon_check(&model, &text, system, convs, turns, reply),
+        FlintCmd::WeightsCheck { model, gguf, device } => weights_check(&model, &gguf, device),
     }
+}
+
+fn weights_check(model: &Path, gguf: &Path, device: bool) -> Result<()> {
+    use quench6k_engine::flint::Source;
+    use quench6k_engine::gguf::GgmlType;
+    let t0 = Instant::now();
+    let st = Source::open(model)?;
+    let gg = Source::open(gguf)?;
+    let (Source::Modelopt(m, _), Source::Gguf(g, _)) = (&st, &gg) else {
+        anyhow::bail!("--model must be a ModelOpt safetensors directory and --gguf a GGUF");
+    };
+    let (a, b) = (st.meta()?, gg.meta()?);
+    let same_meta = (a.layers, a.hidden, a.window, &a.sliding, &a.rope, a.dense_lead, a.max_context)
+        == (b.layers, b.hidden, b.window, &b.sliding, &b.rope, b.dense_lead, b.max_context);
+    println!(
+        "metadata: layers {} hidden {} window {} dense lead {} context {} sliding/rope patterns {}; {}",
+        a.layers,
+        a.hidden,
+        a.window,
+        a.dense_lead,
+        a.max_context,
+        if a.sliding == b.sliding && a.rope == b.rope { "equal" } else { "DIFFER" },
+        if same_meta { "equal to the GGUF's" } else { "DIFFERENT from the GGUF's" }
+    );
+    println!("stop tokens: safetensors {:?}, GGUF {:?}", a.stop_tokens, b.stop_tokens);
+    let mut names: Vec<&String> = g.tensors.keys().collect();
+    names.sort();
+    let (mut same, mut differ, mut bytes) = (0, Vec::new(), 0usize);
+    let mut by_type = std::collections::BTreeMap::<String, usize>::new();
+    for name in names {
+        let x = gg.tensor(name)?;
+        if name == "token_embd.weight" {
+            println!("skipped {name} ({:?} {:?} in the GGUF)", x.ty, x.dims);
+            continue;
+        }
+        let y = match st.tensor(name) {
+            Ok(y) => y,
+            Err(e) => {
+                println!("DIFF {name}: {e:#}");
+                differ.push(name.clone());
+                continue;
+            }
+        };
+        // A GGUF F32 tensor may hold the safetensors BF16 values widened (exactly).
+        let widened;
+        let ydata: &[u8] = if x.ty == GgmlType::F32 && y.ty == GgmlType::Bf16 {
+            widened = y.data.chunks_exact(2).flat_map(|c| [0, 0, c[0], c[1]]).collect::<Vec<u8>>();
+            &widened
+        } else {
+            &y.data
+        };
+        let ok = x.dims == y.dims
+            && (x.ty == y.ty || (x.ty, y.ty) == (GgmlType::F32, GgmlType::Bf16))
+            && x.data[..] == ydata[..];
+        if ok {
+            same += 1;
+            bytes += x.data.len();
+            *by_type.entry(format!("{:?}<-{:?}", x.ty, y.ty)).or_default() += 1;
+        } else {
+            let first = x.data.iter().zip(ydata).position(|(p, q)| p != q);
+            println!(
+                "DIFF {name}: GGUF {:?} {:?} {} bytes, safetensors {:?} {:?} {} bytes, first differing byte {first:?}",
+                x.ty,
+                x.dims,
+                x.data.len(),
+                y.ty,
+                y.dims,
+                ydata.len()
+            );
+            differ.push(name.clone());
+        }
+    }
+    let unread = m.unread();
+    println!(
+        "CPU: {same} of {} GGUF tensors (all but the embedding) bit-identical to the mapped safetensors \
+         ({:.2} GB; by GGUF<-mapped type {by_type:?}), {} differ; safetensors tensors not compared: {:?} ({:.0}s)",
+        same + differ.len(),
+        bytes as f64 / 1e9,
+        differ.len(),
+        unread,
+        t0.elapsed().as_secs_f64()
+    );
+    anyhow::ensure!(
+        same_meta && differ.is_empty() && unread == ["model.embed_tokens.weight"],
+        "the checkpoints differ"
+    );
+    if !device {
+        return Ok(());
+    }
+
+    quench6k_cuda::set_device(0)?;
+    let s = quench6k_cuda::Stream::new()?;
+    let t1 = Instant::now();
+    let x = FlintModel::load_from(&gg, &s, false)?;
+    let y = FlintModel::load_from(&st, &s, true)?;
+    let (xb, yb) = (x.weight_buffers(), y.weight_buffers());
+    anyhow::ensure!(xb.len() == yb.len(), "{} vs {} device buffers", xb.len(), yb.len());
+    // Device address -> (buffer, offset) of each model, for address tables.
+    let reloc = |bufs: &[quench6k_cuda::DeviceBuffer], a: u64| -> Option<(usize, u64)> {
+        bufs.iter()
+            .position(|b| a >= b.addr() && a < b.addr() + b.bytes() as u64)
+            .map(|i| (i, a - bufs[i].addr()))
+    };
+    let (mut identical, mut tables, mut dbytes) = (0, 0, 0usize);
+    let mut bad = Vec::new();
+    const CHUNK: usize = 64 << 20;
+    for i in 1..xb.len() {
+        anyhow::ensure!(
+            xb[i].bytes() == yb[i].bytes(),
+            "buffer {i}: {} vs {} bytes",
+            xb[i].bytes(),
+            yb[i].bytes()
+        );
+        let n = xb[i].bytes();
+        let mut eq = true;
+        let mut at = 0;
+        while at < n {
+            let len = CHUNK.min(n - at);
+            let p: Vec<u8> = s.download(xb[i].addr() + at as u64, len)?;
+            let q: Vec<u8> = s.download(yb[i].addr() + at as u64, len)?;
+            if p != q {
+                eq = false;
+                break;
+            }
+            at += len;
+        }
+        if eq {
+            identical += 1;
+            dbytes += n;
+            continue;
+        }
+        // An address table: equal if every entry points at the same buffer and offset.
+        let ok = n % 8 == 0 && n <= CHUNK && {
+            let p: Vec<u64> = s.download(xb[i].addr(), n / 8)?;
+            let q: Vec<u64> = s.download(yb[i].addr(), n / 8)?;
+            p.iter().zip(&q).all(|(&a, &b)| {
+                let (ra, rb) = (reloc(xb, a), reloc(yb, b));
+                ra.is_some() && ra == rb
+            })
+        };
+        if ok {
+            tables += 1;
+        } else {
+            bad.push(i);
+        }
+    }
+    println!(
+        "device: {} weight buffers but the embedding: {identical} byte-identical ({:.2} GB), {tables} address \
+         tables equal after relocation, {} differ {:?} ({:.0}s)",
+        xb.len() - 1,
+        dbytes as f64 / 1e9,
+        bad.len(),
+        &bad[..bad.len().min(8)],
+        t1.elapsed().as_secs_f64()
+    );
+    anyhow::ensure!(bad.is_empty(), "device weights differ");
+    Ok(())
 }
 
 fn bench(
@@ -262,7 +434,13 @@ fn bench(
         );
         if let Some(path) = json {
             use std::io::Write;
-            let rec = serde_json::json!({"engine": "quench6k", "model": "flint-nvfp4", "mode": "plain", "kv": if seq.fp8 { "fp8" } else { "bf16" }, "ctx": ctx, "generate": generate,
+            // The 1.0 GGUF keeps its record name; a safetensors checkpoint is named by its directory.
+            let name = if quench6k_engine::flint::modelopt::detect(dir) {
+                dir.file_name().map_or("flint".into(), |n| n.to_string_lossy().into_owned())
+            } else {
+                "flint-nvfp4".to_string()
+            };
+            let rec = serde_json::json!({"engine": "quench6k", "model": name, "mode": "plain", "kv": if seq.fp8 { "fp8" } else { "bf16" }, "ctx": ctx, "generate": generate,
                 "prefill_tok_s": (pf * 10.0).round() / 10.0, "decode_tok_s": (tg * 10.0).round() / 10.0, "copied": copied});
             writeln!(
                 std::fs::OpenOptions::new()
