@@ -1254,7 +1254,8 @@ fn chat_once(
 ) -> Result<()> {
     use std::io::Write;
     let chat = chat::Chat::load(model_dir, None)?;
-    let (mut model, stream) = load(model_dir, Precision::Int8Group, true)?;
+    let precision = quench6k_engine::model::Dims::of_checkpoint(model_dir)?.precision;
+    let (mut model, stream) = load(model_dir, precision, true)?;
     let strength = steer.attach(&mut model, &stream)?;
     let t0 = std::time::Instant::now();
     let mut session = quench6k_engine::session::Session::new(

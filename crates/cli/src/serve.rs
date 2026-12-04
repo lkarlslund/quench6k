@@ -15,7 +15,6 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use quench6k_engine::model::Precision;
 use quench6k_engine::session::{Finish, GenParams, Progress, Session, prompt_key};
 use serde_json::{Value, json};
 use tokio::sync::mpsc as tmpsc;
@@ -544,7 +543,8 @@ pub fn run(opts: ServeOptions) -> Result<()> {
                 })
             } else {
                 let setup = (|| -> Result<_> {
-                    let (mut model, stream) = crate::load(&model_dir, Precision::Int8Group, true)?;
+                    let precision = quench6k_engine::model::Dims::of_checkpoint(&model_dir)?.precision;
+                    let (mut model, stream) = crate::load(&model_dir, precision, true)?;
                     let strength = steer.attach(&mut model, &stream)?;
                     let mut session =
                         Session::new(&model, &stream, context, 8192, drafts, store.clone())?;

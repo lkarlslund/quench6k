@@ -37,6 +37,8 @@ pub struct Dims {
     pub gdn_heads: usize,
     /// Width of a PLE table row (one n-gram head's slice of the PLE embedding).
     pub ple_width: usize,
+    /// The projection profile the server and `chat` load (the commands' `--precision` default is 8-bit).
+    pub precision: Precision,
 }
 
 pub const FLASH_NEXT: Dims = Dims {
@@ -53,6 +55,7 @@ pub const FLASH_NEXT: Dims = Dims {
     qsa_heads: 24,
     gdn_heads: 48,
     ple_width: 160,
+    precision: Precision::Int8Group,
 };
 
 pub const QWEN4_A3B: Dims = Dims {
@@ -69,6 +72,7 @@ pub const QWEN4_A3B: Dims = Dims {
     qsa_heads: 16,
     gdn_heads: 32,
     ple_width: 128,
+    precision: Precision::Int8Group,
 };
 
 /// GDN key heads and head size.
