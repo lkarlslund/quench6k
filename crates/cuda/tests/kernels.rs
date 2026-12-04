@@ -336,7 +336,11 @@ fn expert_gate_up_small_matches_cpu() {
             };
         }
         let row_token = [0i32, 0, (t - 1) as i32];
-        let active = [7i32, 300];
+        // The active list, then the chained kernels' per-slot completion counters at 256 .. 512
+        // (moe.cu CHAIN_AT): the gate/up kernel counts its finished blocks there, so the buffer must be
+        // as large as the engine's (a 2-entry buffer let those atomics write into other allocations).
+        let mut active = vec![0i32; 512];
+        active[..2].copy_from_slice(&[7, 300]);
         let (d_off, d_rt, d_act, d_na) = (
             upload(&s, &offsets),
             upload(&s, &row_token),
