@@ -234,7 +234,7 @@ pub fn run(model_dir: &Path, o: &Options) -> Result<()> {
         ..Default::default()
     };
     let (model, stats) =
-        quench6k_engine::model::load_text(&ckpt, Precision::Int8Group, false, opts, &s)?;
+        quench6k_engine::model::load_text(&ckpt, Precision::Default, false, opts, &s)?;
     println!(
         "loaded {} layers: {:.2} GiB in {:.1}s",
         o.layers,

@@ -37,7 +37,7 @@ pub struct Dims {
     pub gdn_heads: usize,
     /// Width of a PLE table row (one n-gram head's slice of the PLE embedding).
     pub ple_width: usize,
-    /// The projection profile the server and `chat` load (the commands' `--precision` default is 8-bit).
+    /// The projection profile loaded by default (never [`Precision::Default`]).
     pub precision: Precision,
 }
 
@@ -72,7 +72,7 @@ pub const QWEN4_A3B: Dims = Dims {
     qsa_heads: 16,
     gdn_heads: 32,
     ple_width: 128,
-    precision: Precision::Int8Group,
+    precision: Precision::Bf16,
 };
 
 /// GDN key heads and head size.
@@ -1031,6 +1031,9 @@ pub enum Precision {
     /// INT8 with a scale per 64 weights of a row for the projections in `selection::eight_bit`.
     /// (FP8 E4M3 and per-row INT8 were measured and fail the correctness gate.)
     Int8Group,
+    /// The model's profile ([`Dims::precision`]): 8-bit for Flash-Next, BF16 for Qwen4-35B-A3B (its 8-bit
+    /// profile fails the correctness gate).
+    Default,
 }
 
 /// Uploads the text model (and with `mtp`, the MTP drafter) in the given precision and binds it.
@@ -1050,6 +1053,10 @@ pub fn load_text(
     let format = match precision {
         Precision::Bf16 => WeightFormat::Bf16,
         Precision::Int8Group => WeightFormat::Int8Group,
+        Precision::Default => match dims().precision {
+            Precision::Int8Group => WeightFormat::Int8Group,
+            _ => WeightFormat::Bf16,
+        },
     };
     // A truncated model (opts.layers < dims().layers) leaves out the later layers' tensors.
     let in_layers = |n: &str| match n

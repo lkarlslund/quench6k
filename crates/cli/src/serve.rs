@@ -543,8 +543,8 @@ pub fn run(opts: ServeOptions) -> Result<()> {
                 })
             } else {
                 let setup = (|| -> Result<_> {
-                    let precision = quench6k_engine::model::Dims::of_checkpoint(&model_dir)?.precision;
-                    let (mut model, stream) = crate::load(&model_dir, precision, true)?;
+                    let (mut model, stream) =
+                        crate::load(&model_dir, quench6k_engine::model::Precision::Default, true)?;
                     let strength = steer.attach(&mut model, &stream)?;
                     let mut session =
                         Session::new(&model, &stream, context, 8192, drafts, store.clone())?;
