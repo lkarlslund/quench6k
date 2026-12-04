@@ -80,6 +80,8 @@ fn taps(i: usize, size: usize) -> [(usize, f32); 2] {
 
 impl VisionModel {
     pub fn load(ckpt: &Checkpoint, opts: LoadOptions, s: &Stream) -> Result<Self> {
+        // The merger's output width is the text model's hidden size.
+        crate::model::set_dims(crate::model::Dims::of_checkpoint(&ckpt.dir)?)?;
         // Quantized projections (NVIDIA's FP4-Local stores MXFP8 attention and NVFP4 MLP weights) are
         // dequantized to BF16 on the host; the tower runs in BF16.
         let mut quantized = Vec::new();
