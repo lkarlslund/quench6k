@@ -3066,10 +3066,10 @@ cudaError_t quench6k_ink_rms(int sets, const float* const* x, const void* const*
 
 // out (null: none) F32 [nq][T, D]; norm_o[q] (null: none) BF16 rows at stride ldo = norm_w[q] * rmsnorm(out q).
 // cv_sq (null: no convolution): the convolution's ring is slot cv_slot of table visit cv_visit of each row's
-// sequence. small: the cluster kernel (small steps; a token's sums do not depend on the step's rows).
+// sequence. small_step: the cluster kernel (small steps; a token's sums do not depend on the step's rows).
 cudaError_t quench6k_ink_attn_res(const float* const* src, int ns, const float* queries, int nq, int T, float* out, const void* const* norm_w,
                                   void* const* norm_o, int ldo, const float* cv_src, const float* cv_cy, const float* cv_cw, const void* cv_sq,
-                                  int cv_visit, int cv_slot, int cv_ring_rows, const void* cv_conv, const float* cv_base, int small,
+                                  int cv_visit, int cv_slot, int cv_ring_rows, const void* cv_conv, const float* cv_base, int small_step,
                                   cudaStream_t st) {
     if (T == 0) return cudaSuccess;
     if (ns < 1 || ns > MAX_SRC || nq < 1 || nq > MAX_Q) return cudaErrorInvalidValue;
@@ -3100,7 +3100,7 @@ cudaError_t quench6k_ink_attn_res(const float* const* src, int ns, const float* 
         SQ_CHECK_LAUNCH(sq_launch(attn_res_cl_kernel<S_, Q_>, T * CL, CL_T, 0, st, s, queries, out, (size_t)T * D, n, cv)); \
         SQ_RETURN_LAUNCH();                                                                                          \
     }
-    if (cluster && small) {
+    if (cluster && small_step) {
         if (T > SMALL_ROWS) return cudaErrorInvalidValue;
         SQ_ARC(1, 1) SQ_ARC(2, 1) SQ_ARC(3, 1) SQ_ARC(4, 1) SQ_ARC(5, 1) SQ_ARC(6, 1)
         SQ_ARC(1, 3) SQ_ARC(2, 3) SQ_ARC(3, 3) SQ_ARC(4, 3) SQ_ARC(5, 3) SQ_ARC(6, 3)
@@ -3171,15 +3171,15 @@ cudaError_t quench6k_ink_hidden_conv(const float* src, const float* cy, const fl
 
 size_t quench6k_ink_attn_part_floats(int T, int splits) { return (size_t)T * H * splits * (2 + HD); }
 
-// Caches: table visit `visit` of each row's sequence (sq). small: the split kernels (a token's result does
+// Caches: table visit `visit` of each row's sequence (sq). small_step: the split kernels (a token's result does
 // not depend on the step's rows), else (prefill, one sequence) the tensor-core kernel where it applies.
 cudaError_t quench6k_ink_attention(const void* q, const float* rel, const float* sink, const void* sq, int visit, const void* proj, int window,
                                    int block, int T, int splits, int min_keys, const float* lin, int ld, int gate_off, float* part, void* out,
-                                   int small, cudaStream_t st) {
+                                   int small_step, cudaStream_t st) {
     if (T == 0) return cudaSuccess;
     const AttnArgs a{static_cast<const bf16*>(q), rel, static_cast<const Seqs*>(sq), visit, static_cast<const bf16*>(proj), window, block,
                      min_keys, part};
-    if (rel && sink && lin && block == 0 && !small) {
+    if (rel && sink && lin && block == 0 && !small_step) {
         static bool configured = false;
         if (!configured) {
             const cudaError_t e = cudaFuncSetAttribute(attn_tc_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)TC_SMEM);
@@ -3191,7 +3191,7 @@ cudaError_t quench6k_ink_attention(const void* q, const float* rel, const float*
         SQ_RETURN_LAUNCH();
     }
     // Small steps of several rows: the rows of a sequence share their key tiles (ink.attn_rows=0: per row).
-    if (small && T > 1 && sq_variant("ink.attn_rows", 1)) {
+    if (small_step && T > 1 && sq_variant("ink.attn_rows", 1)) {
         static bool configured = false;
         if (!configured) {
             const cudaError_t e = cudaFuncSetAttribute(attn_rows_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)AR_SMEM);

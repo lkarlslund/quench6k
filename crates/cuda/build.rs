@@ -127,6 +127,8 @@ fn main() {
             cuda.join("lib").join("x64").display()
         );
         println!("cargo:rustc-link-lib=static=cudart_static");
+        // The driver API, for growable buffers (nvcuda.dll, part of the NVIDIA driver).
+        println!("cargo:rustc-link-lib=dylib=cuda");
     } else {
         for dir in [
             "lib64",
@@ -140,7 +142,14 @@ fn main() {
             );
         }
         println!("cargo:rustc-link-lib=static=cudart_static");
-        // The driver API, for growable buffers (part of the NVIDIA driver).
+        // The driver API, for growable buffers (part of the NVIDIA driver). The toolkit's stub library stands in
+        // at link time, so machines without a driver (build machines) link too; the driver's loads at run time.
+        for dir in ["lib64/stubs", "lib/stubs", "targets/sbsa-linux/lib/stubs", "targets/x86_64-linux/lib/stubs"] {
+            let stubs = cuda.join(dir);
+            if stubs.join("libcuda.so").exists() {
+                println!("cargo:rustc-link-search=native={}", stubs.display());
+            }
+        }
         for lib in ["cuda", "stdc++", "dl", "pthread", "rt"] {
             println!("cargo:rustc-link-lib=dylib={lib}");
         }
