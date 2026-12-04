@@ -48,8 +48,25 @@ impl Chat {
         } else {
             model_dir
         };
-        let tokenizer = tokenizers::Tokenizer::from_file(tok_dir.join("tokenizer.json"))
-            .map_err(|e| anyhow!("tokenizer.json: {e}"))?;
+        let tokenizer = if qwen4 {
+            // Qwen4's compatibility tokenizer marks the reasoning and tool-call tags special, so decoding
+            // without special tokens would drop them; they are text the server parses, as in Flash-Next's.
+            let path = tok_dir.join("tokenizer.json");
+            let mut json: Value = serde_json::from_slice(
+                &std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?,
+            )?;
+            for t in json["added_tokens"].as_array_mut().into_iter().flatten() {
+                let tag = t["content"].as_str().unwrap_or("");
+                if ["<think>", "</think>", "<tool_call>", "</tool_call>", "<tool_response>", "</tool_response>"].contains(&tag) {
+                    t["special"] = Value::Bool(false);
+                }
+            }
+            tokenizers::Tokenizer::from_bytes(serde_json::to_vec(&json)?)
+                .map_err(|e| anyhow!("tokenizer.json: {e}"))?
+        } else {
+            tokenizers::Tokenizer::from_file(tok_dir.join("tokenizer.json"))
+                .map_err(|e| anyhow!("tokenizer.json: {e}"))?
+        };
         let template_path = template
             .map(Path::to_path_buf)
             .unwrap_or_else(|| tok_dir.join("chat_template.jinja"));
@@ -707,6 +724,9 @@ mod tests {
         }
         let ids = chat.encode(&text).unwrap();
         assert_eq!(chat.decode(&ids, false).unwrap(), text);
+        // The reasoning and tool-call tags survive decoding without special tokens (the server parses them).
+        let out = chat.encode("Use it.</think><tool_call>\n<function=f>\n</function>\n</tool_call><|im_end|>").unwrap();
+        assert_eq!(chat.decode(&out, true).unwrap(), "Use it.</think><tool_call>\n<function=f>\n</function>\n</tool_call>");
         for t in ["<|im_end|>", "<|endoftext|>"] {
             assert!(chat.stop_tokens.contains(&chat.token_id(t).unwrap()), "{t} stops generation");
         }
