@@ -58,6 +58,7 @@ fn floats(dtype: &str, data: &[u8]) -> Result<Vec<f32>> {
 
 impl Adapter {
     pub fn load(dir: &Path, model: &Model, stream: &Stream) -> Result<Self> {
+        crate::model::require_flash_next("a rank-1 adapter")?;
         let config: serde_json::Value = serde_json::from_slice(
             &std::fs::read(dir.join("adapter_config.json"))
                 .with_context(|| format!("reading {}/adapter_config.json", dir.display()))?,

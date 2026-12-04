@@ -1461,14 +1461,17 @@ fn render_chat(
         .get("reasoning_effort")
         .or_else(|| req.get("reasoning_effort"))
         .and_then(Value::as_str);
-    let (enable_thinking, effort) = reasoning(
-        thinking_choice(
-            app.thinking,
-            kwargs.get("enable_thinking").and_then(Value::as_bool),
-            effort,
-        ),
+    let choice = thinking_choice(
+        app.thinking,
+        kwargs.get("enable_thinking").and_then(Value::as_bool),
         effort,
     );
+    // Qwen4's template has its own effort levels (Chat maps the others to them).
+    let (enable_thinking, effort) = if app.chat.qwen4 {
+        (choice, effort)
+    } else {
+        reasoning(choice, effort)
+    };
     let t0 = std::time::Instant::now();
     let (messages, images, videos) = extract_images(app, messages)?;
     let text = app

@@ -84,6 +84,7 @@ pub struct DFlash {
 impl DFlash {
     /// Loads the drafter from `dir` (config.json and BF16 safetensors) and checks it fits this engine.
     pub fn load(dir: &Path) -> Result<Self> {
+        crate::model::require_flash_next("the DFlash 2 drafter")?;
         let cfg: serde_json::Value = serde_json::from_slice(
             &std::fs::read(dir.join("config.json"))
                 .with_context(|| format!("reading {}/config.json", dir.display()))?,

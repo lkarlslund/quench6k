@@ -28,6 +28,7 @@ pub struct Steering {
 
 impl Steering {
     pub fn load(path: &Path, stream: &Stream) -> Result<Self> {
+        crate::model::require_flash_next("a steering pack")?;
         let max_rank = quench6k_cuda::kernels::steer_max_rank();
         let bytes = std::fs::read(path)
             .with_context(|| format!("reading steering pack {}", path.display()))?;

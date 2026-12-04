@@ -924,15 +924,7 @@ fn main() -> Result<()> {
                 "{} is inside a git checkout; conversation data must not get near a repository",
                 dir.display()
             );
-            let tokenizer = tokenizers::Tokenizer::from_file(model.join("tokenizer.json"))
-                .map_err(|e| anyhow::anyhow!("tokenizer.json: {e}"))?;
-            let turn: Vec<i32> = tokenizer
-                .encode("<|im_start|>assistant\n", false)
-                .map_err(|e| anyhow::anyhow!("{e}"))?
-                .get_ids()
-                .iter()
-                .map(|&t| t as i32)
-                .collect();
+            let turn: Vec<i32> = chat::Chat::load(&model, None)?.encode("<|im_start|>assistant\n")?;
             let ids = quench6k_engine::context_store::file_tokens(&file)?;
             // Image spans carry negative content keys (session::ImageInput) and need their pixels.
             ensure!(

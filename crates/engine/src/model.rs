@@ -148,6 +148,18 @@ pub fn dims() -> &'static Dims {
     DIMS.get_or_init(|| FLASH_NEXT)
 }
 
+/// Fails unless the process runs Qwen3.8 Flash-Next: `feature` (a steering pack, an adapter, the DFlash
+/// drafter) is made for its weights.
+pub fn require_flash_next(feature: &str) -> Result<()> {
+    let d = dims();
+    ensure!(
+        d.shape == QwenShape::FlashNext,
+        "{feature} is made for Qwen3.8 Flash-Next and does not apply to {}",
+        d.name
+    );
+    Ok(())
+}
+
 /// Makes `d` the process's model sizes, and the Qwen kernels' shape. A process runs one model: setting
 /// other sizes once they are in use fails.
 pub fn set_dims(d: Dims) -> Result<()> {
@@ -1027,11 +1039,15 @@ pub fn load_text(
 ) -> Result<(Model, crate::loader::LoadStats)> {
     use crate::{loader, selection};
     set_dims(Dims::of_checkpoint(&ckpt.dir)?)?;
+    let opts = crate::loader::LoadOptions {
+        layers: opts.layers.min(dims().layers),
+        ..opts
+    };
     let format = match precision {
         Precision::Bf16 => WeightFormat::Bf16,
         Precision::Int8Group => WeightFormat::Int8Group,
     };
-    // A truncated model (opts.layers < LAYERS) leaves out the later layers' tensors.
+    // A truncated model (opts.layers < dims().layers) leaves out the later layers' tensors.
     let in_layers = |n: &str| match n
         .strip_prefix("model.language_model.layers.")
         .and_then(|r| r.split('.').next())
