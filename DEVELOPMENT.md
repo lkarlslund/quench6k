@@ -184,6 +184,7 @@ commits on `main`. The CUDA runtime is linked statically.
 | `QUENCH6K_PREFILL_FP4`, `QUENCH6K_GDN_MXFP8`, `QUENCH6K_GDN_TC`, `QUENCH6K_DEQUANT_GEMM` | Turn off (0) individual prefill precision or kernel choices |
 | `QUENCH6K_HC_UNFUSED`, `QUENCH6K_YD_BF16`, `QUENCH6K_SCORE_FP32` | Alternative code paths for comparisons |
 | `QUENCH6K_CHECK_ENCODE`, `QUENCH6K_CHECK_ROUTE` | Cross-check cached tokenization and MoE routing |
+| `QUENCH6K_ADAPTER_SCALE=s`, `QUENCH6K_BENCH_ADAPTER=DIR` | Commands with `--adapter`: another scale (0: the base model with the adapter loaded); `bench`: the adapted model |
 | `QUENCH6K_TEST_TOOL_RETRY` | Treats the first tool call as invalid (exercises regeneration) |
 | `QUENCH6K_BENCH_IDS=FILE` | Benchmark corpus other than `bench/context.ids` |
 | `QUENCH6K_DUP=op` | Launches one op (its profiler name) twice: its marginal in-graph cost (kbench; results are wrong) |

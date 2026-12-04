@@ -59,8 +59,9 @@ prefills 1.4-2.1x faster ([below](#recursive-flint-against-llamacpp)).
 - Images and video for Qwen, with image content included in prefix-cache identity.
 - Context cache: prefix reuse per slot, and for Qwen GPU snapshots plus a disk tier that survives
   restarts.
-- Qwen: rank-1 adapters served alongside the base model under a separate model name, sharing its
-  weights; direction-removal steering packs with a per-request strength; activation capture.
+- Qwen: adapters served alongside the base model under a separate model name, sharing its weights
+  (Flash-Next rank-1 adapters; abliteration LoRAs such as Qwen4-35B-A3B's uncensored adapter);
+  direction-removal steering packs with a per-request strength; activation capture.
 - [Built-in web dashboard](#dashboard), JSON statistics and per-slot Prometheus metrics.
 
 ## Install

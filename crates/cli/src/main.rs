@@ -54,8 +54,9 @@ pub struct SteerArgs {
     /// Steering strength (default: the pack's default_steering_strength).
     #[arg(long)]
     strength: Option<f32>,
-    /// Rank-1 output-projection adapter (a PEFT directory: adapter_config.json and
-    /// adapter_model.safetensors). Applied to every sequence; `serve` serves it as a second model.
+    /// Adapter (a PEFT directory: adapter_config.json and adapter_model.safetensors): rank 1 on the output
+    /// projections, or a projection (abliteration) of every residual writer. Applied to every sequence;
+    /// `serve` serves it as a second model.
     #[arg(long)]
     adapter: Option<PathBuf>,
 }
@@ -90,7 +91,9 @@ impl SteerArgs {
 
     /// The adapter scale for new sequences (1 with an adapter).
     pub fn adapter_scale(&self) -> f32 {
-        if self.adapter.is_some() { 1.0 } else { 0.0 }
+        // QUENCH6K_ADAPTER_SCALE (checks): another scale, e.g. 0 for the base model with the adapter loaded.
+        let set = std::env::var("QUENCH6K_ADAPTER_SCALE").ok().and_then(|v| v.parse().ok());
+        if self.adapter.is_some() { set.unwrap_or(1.0) } else { 0.0 }
     }
 }
 
@@ -355,6 +358,10 @@ enum Command {
         /// Sequences decoded together (2 to 8); speculative group rounds run every size from 2 up.
         #[arg(long, default_value_t = 4)]
         seqs: usize,
+        /// With this adapter loaded, the odd-numbered sequences decode the adapted model and the even ones
+        /// the base model (mixed in every batched step); each must match its single-sequence decoding.
+        #[arg(long)]
+        adapter: Option<PathBuf>,
     },
     /// Vision tower check: encodes reference pixels (tools/ref/vision_ref.py output) and compares the
     /// merged embeddings with the HF reference.
@@ -780,7 +787,8 @@ fn main() -> Result<()> {
             fixture,
             n,
             seqs,
-        } => batch_check(&model, &fixture, n, seqs)?,
+            adapter,
+        } => batch_check(&model, &fixture, n, seqs, adapter.as_deref())?,
         Command::Chat {
             model,
             prompt,
@@ -1358,6 +1366,7 @@ fn batch_check(
     fixtures: &[PathBuf],
     n: usize,
     seqs: usize,
+    adapter: Option<&std::path::Path>,
 ) -> Result<()> {
     use quench6k_engine::forward::{self, HeadWorkspace, SequenceState, Workspace};
     #[derive(serde::Deserialize)]
@@ -1370,7 +1379,14 @@ fn batch_check(
         "--seqs: 2 to {}",
         forward::MAX_SEGMENTS
     );
-    let (model, s) = load(model_dir, Precision::Default, true)?;
+    let (mut model, s) = load(model_dir, Precision::Default, true)?;
+    if let Some(dir) = adapter {
+        let a = quench6k_engine::adapter::Adapter::load(dir, &model, &s)?;
+        println!("adapter {}: layers {:?}; odd sequences adapted", dir.display(), a.layer_indices());
+        model.adapter = Some(a);
+    }
+    // Sequence i's adapter scale (1: the adapted model).
+    let scale_of = |i: usize| if adapter.is_some() && i % 2 == 1 { 1.0f32 } else { 0.0 };
     let distinct: Vec<Vec<i32>> = fixtures
         .iter()
         .map(|f| -> Result<Vec<i32>> {
@@ -1378,15 +1394,17 @@ fn batch_check(
             Ok(seq.tokens[..seq.prompt_len].to_vec())
         })
         .collect::<Result<_>>()?;
-    // Sequence i decodes fixture i mod the fixture count.
+    // Sequence i decodes fixture i mod the fixture count (with its adapter scale: a variant of its own).
     let fixture_of = |i: usize| i % distinct.len();
+    let variant_of = |i: usize| (fixture_of(i), scale_of(i) != 0.0);
     let cap = distinct.iter().map(|p| p.len()).max().unwrap() + 2 * n + 16;
     let mut ws = Workspace::for_model(&model, 2048, cap)?;
     let hw = HeadWorkspace::new(seqs, 1)?;
     let out = quench6k_cuda::DeviceBuffer::new(4 * seqs)?;
     // Prefill each sequence; returns (state, first token).
-    let prefill = |ws: &mut Workspace, p: &[i32]| -> Result<(SequenceState, i32)> {
+    let prefill = |ws: &mut Workspace, p: &[i32], scale: f32| -> Result<(SequenceState, i32)> {
         let mut st = SequenceState::new(cap)?;
+        st.set_adapter_scale(&s, scale)?;
         for c in p.chunks(2048) {
             forward::forward(&model, &mut st, ws, &s, c)?;
         }
@@ -1394,10 +1412,14 @@ fn batch_check(
         forward::head_argmax_into(&model, &hw, &s, last, 1, out.addr())?;
         Ok((st, s.download::<i32>(out.addr(), 1)?[0]))
     };
-    // Single-sequence reference, per fixture.
-    let mut single = Vec::new();
-    for p in &distinct {
-        let (mut st, mut tok) = prefill(&mut ws, p)?;
+    // Single-sequence reference, per (fixture, adapted).
+    let mut single = std::collections::HashMap::new();
+    let mut variants: Vec<(usize, bool)> = (0..seqs).map(variant_of).collect();
+    variants.sort();
+    variants.dedup();
+    for &(f, adapted) in &variants {
+        let p = &distinct[f];
+        let (mut st, mut tok) = prefill(&mut ws, p, if adapted { 1.0 } else { 0.0 })?;
         let mut got = vec![tok];
         let t1 = std::time::Instant::now();
         for _ in 1..n {
@@ -1410,13 +1432,13 @@ fn batch_check(
             "single: {:.1} tok/s eager",
             (n - 1) as f64 / t1.elapsed().as_secs_f64()
         );
-        single.push(got);
+        single.insert((f, adapted), got);
     }
     // Batched plain steps, eager.
     let mut states = Vec::new();
     let mut toks = Vec::new();
     for i in 0..seqs {
-        let (st, t) = prefill(&mut ws, &distinct[fixture_of(i)])?;
+        let (st, t) = prefill(&mut ws, &distinct[fixture_of(i)], scale_of(i))?;
         states.push(st);
         toks.push(t);
     }
@@ -1451,7 +1473,7 @@ fn batch_check(
     for (i, b) in batched.iter().enumerate() {
         let same = b
             .iter()
-            .zip(&single[fixture_of(i)])
+            .zip(&single[&variant_of(i)])
             .take_while(|(x, y)| x == y)
             .count();
         println!("sequence {i}: {same}/{n} tokens identical to single-sequence decoding");
@@ -1470,6 +1492,7 @@ fn batch_check(
         let mut decs = Vec::new();
         for i in 0..k {
             let mut st = SequenceState::with_mtp(cap, true)?;
+            st.set_adapter_scale(&s, scale_of(i))?;
             decs.push(SpecDecoder::prefill(
                 &model,
                 &mut st,
@@ -1510,7 +1533,7 @@ fn batch_check(
             .enumerate()
             .map(|(i, x)| {
                 x.iter()
-                    .zip(&single[fixture_of(i)])
+                    .zip(&single[&variant_of(i)])
                     .take_while(|(a, b)| a == b)
                     .count()
                     .min(n)
