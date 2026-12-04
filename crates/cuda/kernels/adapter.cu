@@ -2,7 +2,7 @@
 // projection's input, row stride ldx), y [T, 2560] FP32 (its output), a [K] and b [2560] FP32. The scale
 // s is device data (the sequence's variant); a zero scale writes nothing.
 
-#include "common.cuh"
+#include "qwen_shape.cuh"
 
 namespace {
 
@@ -33,6 +33,7 @@ __global__ void __launch_bounds__(THREADS) adapter_rank1_kernel(const __nv_bfloa
 
 extern "C" cudaError_t quench6k_adapter_rank1(const __nv_bfloat16* x, int ldx, int k, int T, float* y, const float* a,
                                             const float* b, const float* scale, cudaStream_t st) {
+    SQ_FLASH_NEXT_ONLY();  // Flash-Next sizes
     if (T == 0) return cudaSuccess;
     SQ_CHECK_LAUNCH(sq_launch(adapter_rank1_kernel, dim3(T), THREADS, 0, st, x, ldx, k, y, a, b, scale));
     SQ_RETURN_LAUNCH();

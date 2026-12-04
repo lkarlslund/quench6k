@@ -362,7 +362,7 @@ fn recurrent_pieces(state: &SequenceState, pending: u64) -> Vec<(u64, usize)> {
         })
         .collect();
     v.push((state.ple_conv.addr(), state.ple_conv.bytes()));
-    v.push((pending, crate::model::H * 4));
+    v.push((pending, crate::model::dims().h * 4));
     v
 }
 
@@ -489,7 +489,6 @@ impl Penalties {
     }
 }
 
-const CAPTURE_LAYER_BYTES: usize = forward::CaptureLayout::BYTES;
 
 /// A request in progress on a slot (0: the main slot; 1: the second slot).
 pub struct Run {
@@ -640,7 +639,7 @@ impl Session {
     fn capture_buf(&mut self) -> Result<u64> {
         if self.capture_buf.is_none() {
             self.capture_buf = Some(DeviceBuffer::zeroed(
-                2 * crate::model::LAYERS * CAPTURE_LAYER_BYTES,
+                2 * crate::model::dims().layers * forward::CaptureLayout::bytes(),
             )?);
         }
         Ok(self.capture_buf.as_ref().unwrap().addr())
@@ -655,7 +654,7 @@ impl Session {
         token: i32,
         logits: u64,
     ) -> Result<CaptureSite> {
-        let records: Vec<u8> = s.download(buf, crate::model::LAYERS * CAPTURE_LAYER_BYTES)?;
+        let records: Vec<u8> = s.download(buf, crate::model::dims().layers * forward::CaptureLayout::bytes())?;
         let row: Vec<f32> = s.download(logits, VOCAB)?;
         let (top_ids, top_logprobs) = top20(&row);
         Ok(CaptureSite {
@@ -682,7 +681,7 @@ impl Session {
         if !run.params.capture || run.spec {
             return Ok(None);
         }
-        let buf = self.capture_buf()? + (crate::model::LAYERS * CAPTURE_LAYER_BYTES) as u64;
+        let buf = self.capture_buf()? + (crate::model::dims().layers * forward::CaptureLayout::bytes()) as u64;
         let lane = &mut self.lanes[run.slot];
         let pos = lane.state.len();
         self.ws.capture = Some(forward::CaptureTarget { pos, buf });
@@ -760,10 +759,10 @@ impl Session {
             }
             forward::head_logits(model, &self.hw, s, self.ws.out)?;
             Ok::<_, anyhow::Error>(crate::inspect::Raw {
-                records: s.download(buf, crate::model::LAYERS * CAPTURE_LAYER_BYTES)?,
-                h: s.download(self.ws.h, crate::model::H)?,
+                records: s.download(buf, crate::model::dims().layers * forward::CaptureLayout::bytes())?,
+                h: s.download(self.ws.h, crate::model::dims().h)?,
                 u: forward::final_gates(model, &self.ws, s)?,
-                out: s.download(self.ws.out, crate::model::D)?,
+                out: s.download(self.ws.out, crate::model::dims().d)?,
                 logits: s.download(self.hw.logits_addr(), VOCAB)?,
             })
         })();
@@ -1641,7 +1640,7 @@ impl Session {
                 pos
             }
             None => {
-                s.memset(lane.dec.pending_addr(), 0, crate::model::H * 4)?;
+                s.memset(lane.dec.pending_addr(), 0, crate::model::dims().h * 4)?;
                 0
             }
         };

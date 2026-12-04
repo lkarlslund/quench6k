@@ -11,7 +11,7 @@ use quench6k_cuda::{DeviceBuffer, Event, Graph, Stream, variants};
 use quench6k_engine::checkpoint::Checkpoint;
 use quench6k_engine::forward::{self, Part, SequenceState, Workspace};
 use quench6k_engine::loader::LoadOptions;
-use quench6k_engine::model::{D, H, Model, Precision};
+use quench6k_engine::model::{Model, Precision, dims};
 
 pub struct Options {
     pub layers: usize,
@@ -129,8 +129,8 @@ impl Bench<'_> {
         let mut ok = true;
         for _ in 0..self.steps {
             g.launch(self.s)?;
-            let o: Vec<u8> = self.s.download(self.ws.out, self.rows * D * 2)?;
-            let h: Vec<u8> = self.s.download(self.ws.h, self.rows * H * 4)?;
+            let o: Vec<u8> = self.s.download(self.ws.out, self.rows * dims().d * 2)?;
+            let h: Vec<u8> = self.s.download(self.ws.h, self.rows * dims().h * 4)?;
             ok &= finite(&o, &h);
             out.push((fnv(&o), fnv(&h)));
         }
@@ -234,7 +234,7 @@ pub fn run(model_dir: &Path, o: &Options) -> Result<()> {
         ..Default::default()
     };
     let (model, stats) =
-        quench6k_engine::model::load_text(&ckpt, Precision::Int8Group, false, opts, &s)?;
+        quench6k_engine::model::load_text(&ckpt, Precision::Default, false, opts, &s)?;
     println!(
         "loaded {} layers: {:.2} GiB in {:.1}s",
         o.layers,
@@ -343,10 +343,16 @@ pub fn run(model_dir: &Path, o: &Options) -> Result<()> {
         base_us,
         base_us / o.layers as f64
     );
-    // Bandwidth floor of the step: static weights plus 10 routed experts per layer and row (2.76 MB
-    // each in NVFP4, an upper bound when rows share experts), at the measured 1.647 TB/s read rate.
+    // Bandwidth floor of the step: static weights plus the routed experts per layer and row (Flash-Next:
+    // 10 of 2.76 MB each in NVFP4, an upper bound when rows share experts), at the measured 1.647 TB/s
+    // read rate.
     let static_bytes: u64 = ws.layer_weight_bytes.iter().sum();
-    let expert_bytes = (o.layers * o.rows.min(4) * 10) as f64 * 3.0 * 640.0 * 2560.0 * 0.5625;
+    let dm = dims();
+    let expert_bytes = (o.layers * o.rows.min(4) * dm.top_k) as f64
+        * 3.0
+        * dm.expert_width as f64
+        * dm.d as f64
+        * 0.5625;
     let floor = (static_bytes as f64 + expert_bytes) / 1.647e6;
     println!(
         "weights per step: {:.1} MB static ({:?} MB per layer) + {:.1} MB experts; floor {:.1} us ({:.0}% of it reached)",

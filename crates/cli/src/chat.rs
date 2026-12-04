@@ -1,4 +1,5 @@
-//! Tokenizer and chat template of the checkpoint (`tokenizer.json`, `chat_template.jinja`).
+//! Tokenizer and chat template of the checkpoint (`tokenizer.json`, `chat_template.jinja`; for Qwen4, whose
+//! own encoder is Python code, the compatibility versions in `tokenizer-compat/`).
 
 use std::path::Path;
 
@@ -20,6 +21,9 @@ pub struct Chat {
     /// Nemotron-H (`nemotron_h` in config.json): the template takes enable_thinking, low_effort and
     /// truncate_history_thinking (see [`nemotron_vars`]).
     pub nemotron: bool,
+    /// Qwen4 (`qwen4_moe`): the template takes enable_thinking and reasoning_effort xhigh, high, low or
+    /// off (see [`qwen4_vars`]).
+    pub qwen4: bool,
     /// Encodings of `<|im_start|>`-delimited prompt segments (see [`Chat::encode`]) and their total
     /// text bytes.
     segments: std::sync::Mutex<(std::collections::HashMap<String, Vec<i32>>, usize)>,
@@ -31,11 +35,41 @@ const SEGMENT_CACHE_BYTES: usize = 64 << 20;
 impl Chat {
     /// `template`: a chat template file overriding the model's `chat_template.jinja`.
     pub fn load(model_dir: &Path, template: Option<&Path>) -> Result<Self> {
-        let tokenizer = tokenizers::Tokenizer::from_file(model_dir.join("tokenizer.json"))
-            .map_err(|e| anyhow!("tokenizer.json: {e}"))?;
+        let model_type = std::fs::read(model_dir.join("config.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+            .and_then(|v| v.get("model_type").and_then(Value::as_str).map(String::from));
+        let qwen4 = model_type.as_deref() == Some("qwen4_moe");
+        // Qwen4 ships its tokenizer and chat encoding as Python code (tiktoken); the tokenizer.json and
+        // Jinja template of tokenizer-compat/ are the same vocabulary and the same rendered text.
+        let compat = model_dir.join("tokenizer-compat");
+        let tok_dir = if !model_dir.join("tokenizer.json").exists() && compat.join("tokenizer.json").exists() {
+            compat.as_path()
+        } else {
+            model_dir
+        };
+        let tokenizer = if qwen4 {
+            // Qwen4's compatibility tokenizer marks the reasoning and tool-call tags special, so decoding
+            // without special tokens would drop them; they are text the server parses, as in Flash-Next's.
+            let path = tok_dir.join("tokenizer.json");
+            let mut json: Value = serde_json::from_slice(
+                &std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?,
+            )?;
+            for t in json["added_tokens"].as_array_mut().into_iter().flatten() {
+                let tag = t["content"].as_str().unwrap_or("");
+                if ["<think>", "</think>", "<tool_call>", "</tool_call>", "<tool_response>", "</tool_response>"].contains(&tag) {
+                    t["special"] = Value::Bool(false);
+                }
+            }
+            tokenizers::Tokenizer::from_bytes(serde_json::to_vec(&json)?)
+                .map_err(|e| anyhow!("tokenizer.json: {e}"))?
+        } else {
+            tokenizers::Tokenizer::from_file(tok_dir.join("tokenizer.json"))
+                .map_err(|e| anyhow!("tokenizer.json: {e}"))?
+        };
         let template_path = template
             .map(Path::to_path_buf)
-            .unwrap_or_else(|| model_dir.join("chat_template.jinja"));
+            .unwrap_or_else(|| tok_dir.join("chat_template.jinja"));
         let source = std::fs::read_to_string(&template_path)
             .with_context(|| format!("chat template {}", template_path.display()))?;
         // transformers' {% generation %} marks the assistant tokens for training masks; it renders its body.
@@ -54,9 +88,9 @@ impl Chat {
                 ))
             },
         );
-        if source.contains("ensure_ascii") {
-            // Templates written for Python's json.dumps (Flint's): ", " and ": " separators, non-ASCII
-            // kept, keyword arguments accepted.
+        if source.contains("ensure_ascii") || qwen4 {
+            // Templates written for Python's json.dumps (Flint's, Qwen4's): ", " and ": " separators,
+            // non-ASCII kept, keyword arguments accepted.
             env.add_filter(
                 "tojson",
                 |v: minijinja::Value,
@@ -92,10 +126,7 @@ impl Chat {
                 },
             );
         }
-        let nemotron = std::fs::read(model_dir.join("config.json"))
-            .ok()
-            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-            .is_some_and(|v| v.get("model_type").and_then(Value::as_str) == Some("nemotron_h"));
+        let nemotron = model_type.as_deref() == Some("nemotron_h");
         if nemotron {
             // transformers renders chat templates with trim_blocks and lstrip_blocks; the Nemotron-H template
             // relies on them (block tags without `-`).
@@ -126,6 +157,7 @@ impl Chat {
             hy4,
             inkling,
             nemotron,
+            qwen4,
             tokenizer,
             env,
             stop_tokens,
@@ -188,6 +220,8 @@ impl Chat {
             }
         } else if self.nemotron {
             ctx.extend(nemotron_vars(enable_thinking, reasoning_effort));
+        } else if self.qwen4 {
+            ctx.extend(qwen4_vars(enable_thinking, reasoning_effort));
         } else {
             if let Some(e) = enable_thinking {
                 ctx.insert("enable_thinking".into(), Value::Bool(e));
@@ -394,7 +428,9 @@ impl Chat {
 
     /// Whether a rendered prompt ends inside an open reasoning block.
     pub fn opens_thinking(&self, text: &str) -> bool {
-        text.ends_with("<think>\n") || (self.hy4 && text.ends_with("<think:opensource>"))
+        text.ends_with("<think>\n")
+            || (self.hy4 && text.ends_with("<think:opensource>"))
+            || (self.qwen4 && text.ends_with("<think>"))
     }
 }
 
@@ -466,6 +502,25 @@ fn sorted_json(v: &Value) -> Value {
 }
 
 /// JSON as Python's `json.dumps(v, ensure_ascii=False)` writes it.
+/// Qwen4 template variables: reasoning_effort xhigh, high (its default with thinking on), low or off
+/// (thinking off). Efforts of other templates map to the nearest: none/minimal to off, medium to high,
+/// max to xhigh; thinking off wins over an effort.
+fn qwen4_vars(enable_thinking: Option<bool>, reasoning_effort: Option<&str>) -> serde_json::Map<String, Value> {
+    let effort = match (enable_thinking, reasoning_effort) {
+        (Some(false), _) | (_, Some("off" | "none" | "minimal")) => Some("off"),
+        (_, Some("xhigh" | "max")) => Some("xhigh"),
+        (_, Some("high" | "medium")) => Some("high"),
+        (_, Some("low")) => Some("low"),
+        (_, Some(other)) => Some(other), // the template rejects it with its own message
+        (_, None) => None,
+    };
+    let mut vars = serde_json::Map::new();
+    if let Some(e) = effort {
+        vars.insert("reasoning_effort".into(), Value::String(e.into()));
+    }
+    vars
+}
+
 fn py_json(v: &Value) -> String {
     match v {
         Value::Array(a) => format!("[{}]", a.iter().map(py_json).collect::<Vec<_>>().join(", ")),
@@ -618,11 +673,61 @@ mod tests {
         assert!(text.ends_with("<|im_start|>user\nThanks<|im_end|>\n<|im_start|>assistant\n<think>\n"), "{text}");
         let off = chat.render(&msgs, None, Some(false), None).unwrap();
         assert!(off.ends_with("<|im_start|>assistant\n<think></think>"), "{off}");
+        assert!(chat.opens_thinking(&text) && !chat.opens_thinking(&off));
         let low = chat.render(&msgs, None, None, Some("low")).unwrap();
         assert!(low.contains("Thanks\n\n{reasoning effort: low}<|im_end|>"), "{low}");
         let ids = chat.encode(&text).unwrap();
         assert_eq!(chat.decode(&ids, false).unwrap(), text);
         for t in ["<|im_end|>"] {
+            assert!(chat.stop_tokens.contains(&chat.token_id(t).unwrap()), "{t} stops generation");
+        }
+    }
+
+    /// The Qwen4 compatibility template renders conversations with tool calls in the form the server
+    /// parses (as transformers renders it), with each thinking setting.
+    #[test]
+    fn qwen4_template_renders() {
+        let Some(dir) = std::env::var_os("QUENCH6K_TEST_QWEN4").map(std::path::PathBuf::from) else {
+            return;
+        };
+        let chat = Chat::load(&dir, None).unwrap();
+        assert!(chat.qwen4 && !chat.nemotron && !chat.hy4 && !chat.inkling);
+        let msgs = serde_json::json!([
+            {"role": "system", "content": "Be brief."},
+            {"role": "user", "content": "Weather in Århus?"},
+            {"role": "assistant", "content": "", "reasoning_content": "Use the tool.",
+             "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "weather", "arguments": "{\"city\": \"Århus\", \"days\": 2}"}}]},
+            {"role": "tool", "tool_call_id": "c1", "content": "12 C"},
+            {"role": "user", "content": "Thanks"}
+        ]);
+        let tools = serde_json::json!([{"type": "function", "function": {"name": "weather", "description": "Weather now",
+            "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}}]);
+        let text = chat.render(&msgs, Some(&tools), None, None).unwrap();
+        let want = "<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to \
+            assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n\
+            {\"function\": {\"description\": \"Weather now\", \"name\": \"weather\", \"parameters\": {\"properties\": {\"city\": \
+            {\"type\": \"string\"}}, \"required\": [\"city\"], \"type\": \"object\"}}, \"type\": \"function\"}\n</tools>\n\n\
+            If you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n\
+            <parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n\
+            <|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nWeather in Århus?<|im_end|>\n\
+            <|im_start|>assistant\n<think>Use the tool.</think><tool_call>\n<function=weather>\n<parameter=city>\nÅrhus\n\
+            </parameter>\n<parameter=days>\n2\n</parameter>\n</function>\n</tool_call><|im_end|>\n\
+            <|im_start|>tool\n12 C\n<|im_end|>\n<|im_start|>user\nThanks<|im_end|>\n<|im_start|>assistant\n<think>";
+        assert_eq!(text, want);
+        let off = chat.render(&msgs, None, Some(false), None).unwrap();
+        assert!(off.starts_with("<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n"), "{off}");
+        assert!(off.ends_with("<|im_start|>assistant\n<think></think>"), "{off}");
+        assert!(chat.opens_thinking(&text) && !chat.opens_thinking(&off));
+        for (effort, set) in [("low", "low"), ("medium", "high"), ("xhigh", "xhigh"), ("none", "off")] {
+            let t = chat.render(&msgs, None, None, Some(effort)).unwrap();
+            assert!(t.starts_with(&format!("<|im_start|>system\nReasoning effort is set to {set}.")), "{effort}: {t}");
+        }
+        let ids = chat.encode(&text).unwrap();
+        assert_eq!(chat.decode(&ids, false).unwrap(), text);
+        // The reasoning and tool-call tags survive decoding without special tokens (the server parses them).
+        let out = chat.encode("Use it.</think><tool_call>\n<function=f>\n</function>\n</tool_call><|im_end|>").unwrap();
+        assert_eq!(chat.decode(&out, true).unwrap(), "Use it.</think><tool_call>\n<function=f>\n</function>\n</tool_call>");
+        for t in ["<|im_end|>", "<|endoftext|>"] {
             assert!(chat.stop_tokens.contains(&chat.token_id(t).unwrap()), "{t} stops generation");
         }
     }

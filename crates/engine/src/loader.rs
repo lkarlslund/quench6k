@@ -367,7 +367,8 @@ pub struct LoadOptions {
     pub chunk_bytes: usize,
     /// Read with `O_DIRECT`, bypassing the page cache (falls back to buffered reads if unsupported).
     pub direct: bool,
-    /// Text layers to load (the first `layers` of 48; fewer give a truncated model for kernel work).
+    /// Text layers to load: the first `layers` (all by default; fewer give a truncated model for kernel
+    /// work).
     pub layers: usize,
 }
 
@@ -377,7 +378,7 @@ impl Default for LoadOptions {
             threads: 8,
             chunk_bytes: 32 << 20,
             direct: true,
-            layers: crate::model::LAYERS,
+            layers: usize::MAX,
         }
     }
 }

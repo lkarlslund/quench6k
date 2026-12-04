@@ -12,11 +12,14 @@
 #include <cuda_fp8.h>
 
 #include "mma.cuh"
+#include "qwen_shape.cuh"
 #include "variants.cuh"
 
 namespace {
 
-constexpr int QH = 24, KVH = 2, HD = 256, ROT = 64, IH = 4, ID = 128, GROUP = 4, TOPG = 512;
+constexpr int KVH = 2, HD = 256, ROT = 64, IH = 4, ID = 128, GROUP = 4, TOPG = 512;
+// Query heads (QH: 24 for Flash-Next, 16 for Qwen4-35B-A3B), QPG of them per KV head.
+#define SQ_QSA_DIMS [[maybe_unused]] constexpr int QH = M::QH, QPG = QH / KVH
 constexpr float EPS = 1e-6f;
 constexpr int KV8_ROW = HD + 16;  // bytes per FP8 (position, KV head) row
 
@@ -62,12 +65,14 @@ SQ_DEVICE void rope_inplace(float* x, const int* pos3) {
     }
 }
 
-// Blocks (t, j): j < 24 normalizes and rotates query head j into q; j = 24, 25 normalize/rotate key head
-// j - 24 into the K cache and store the matching V. 256 threads.
+// Blocks (t, j): j < QH normalizes and rotates query head j into q; j = QH, QH + 1 normalize/rotate key
+// head j - QH into the K cache and store the matching V. 256 threads.
+template <class M>
 __global__ void qkv_prep_kernel(const float* __restrict__ qg, const float* __restrict__ kv, int ld,
                                 const __nv_bfloat16* __restrict__ q_norm, const __nv_bfloat16* __restrict__ k_norm,
                                 float* q, void* kcache, void* vcache, const int* __restrict__ pos3,
                                 const int* __restrict__ start_ptr, int fp8) {
+    SQ_QSA_DIMS;
     pdl_launch_dependents();
     pdl_wait();
     __shared__ float x[HD];
@@ -320,7 +325,7 @@ __global__ void __launch_bounds__(256) index_score_small_kernel(const float* __r
     }
 }
 
-constexpr int ATT_THREADS = 256, KT = 32, QPG = QH / KVH;  // 12 query heads per KV head
+constexpr int ATT_THREADS = 256, KT = 32;
 
 constexpr int CHUNK = 32, SPLITS = (TOPG * GROUP + GROUP - 1 + CHUNK - 1) / CHUNK;
 
@@ -330,12 +335,13 @@ SQ_DEVICE int key_at(int i, bool dense, const int* sel_row, int tail_begin) {
 
 // Partial attention of one (query t, KV head, key chunk): writes the chunk's running max and sum per
 // head and the unnormalized output [12, 256] to part[(t, kvh, split)].
-template <bool FP8>
+template <class M, bool FP8>
 __global__ void __launch_bounds__(ATT_THREADS) attention_split_kernel(const float* __restrict__ q,
                                                                        const void* __restrict__ kcache,
                                                                        const void* __restrict__ vcache,
                                                                        const int* __restrict__ sel,
                                                                        const int* __restrict__ start_ptr, float* part) {
+    SQ_QSA_DIMS;
     pdl_launch_dependents();
     pdl_wait();
     __shared__ float sq[QPG][HD];
@@ -440,11 +446,13 @@ __global__ void __launch_bounds__(ATT_THREADS) attention_split_kernel(const floa
 // from shared memory once per column instead of once per key, and reduces the 48 dot products with two
 // slot reductions; the PV loop reads probabilities four keys at a time. Every sum keeps its operands and
 // order, so outputs are bitwise identical.
+template <class M>
 __global__ void __launch_bounds__(ATT_THREADS, 3) attention_split_raw8_kernel(const float* __restrict__ q,
                                                                               const void* __restrict__ kcache,
                                                                               const void* __restrict__ vcache,
                                                                               const int* __restrict__ sel,
                                                                               const int* __restrict__ start_ptr, float* part) {
+    SQ_QSA_DIMS;
     pdl_launch_dependents();
     pdl_wait();
     constexpr int KPW = KT / (ATT_THREADS / 32);  // keys per warp
@@ -513,19 +521,23 @@ __global__ void __launch_bounds__(ATT_THREADS, 3) attention_split_raw8_kernel(co
                 for (int h = 0; h < QPG; ++h) partv[i][h] += qd[h] * kf;
             }
         }
-        // Slots i * 12 + h: 0..31 in one reduction (lane l holds slot l), 32..47 in another (lane l, slot l / 2).
+        // Slots i * QPG + h: 0..31 in one reduction (lane l holds slot l), and with 12 heads per KV head
+        // 32..47 in another (lane l, slot l / 2).
+        constexpr int SLOTS = KPW * QPG;
+        static_assert(SLOTS == 32 || SLOTS == 48, "32 or 48 dot products per warp");
         float a[32], b[16];
 #pragma unroll
         for (int s = 0; s < 32; ++s) a[s] = partv[s / QPG][s % QPG];
+        if constexpr (SLOTS == 48)
 #pragma unroll
-        for (int s = 0; s < 16; ++s) b[s] = partv[(32 + s) / QPG][(32 + s) % QPG];
+            for (int s = 0; s < 16; ++s) b[s] = partv[(32 + s) / QPG][(32 + s) % QPG];
         const float sa = warp_sum_slots(a);
-        const float sb = warp_sum_slots(b);
+        const float sb = SLOTS == 48 ? warp_sum_slots(b) : 0.0f;
         {
             const int r = warp + 8 * (lane / QPG);
             if (r < nk) sp[lane % QPG][r] = sa * (1.0f / 16.0f);
         }
-        if ((lane & 1) == 0) {
+        if (SLOTS == 48 && (lane & 1) == 0) {
             const int s = 32 + lane / 2, r = warp + 8 * (s / QPG);
             if (r < nk) sp[s % QPG][r] = sb * (1.0f / 16.0f);
         }
@@ -573,11 +585,13 @@ __global__ void __launch_bounds__(ATT_THREADS, 3) attention_split_raw8_kernel(co
     for (int h = 0; h < QPG; ++h) out[2 * QPG + h * HD + tid] = acc[h];
 }
 
-// Merges the splits of (t, head) in split order and applies the output gate. grid (T, 24), 256 threads:
+// Merges the splits of (t, head) in split order and applies the output gate. grid (T, QH), 256 threads:
 // warp 0 turns the used splits' (max, sum) pairs into weights in shared memory, then every thread sums
 // its output dimension over the splits.
+template <class M>
 __global__ void attention_merge_kernel(const float* __restrict__ part, const float* __restrict__ qg, int ld,
                                        const int* __restrict__ start_ptr, __nv_bfloat16* out) {
+    SQ_QSA_DIMS;
     pdl_launch_dependents();
     pdl_wait();
     __shared__ float weight[SPLITS];
@@ -615,10 +629,15 @@ __global__ void attention_merge_kernel(const float* __restrict__ part, const flo
 extern "C" cudaError_t quench6k_qsa_qkv_prep(const float* qg, const float* kv, int ld, const void* q_norm, const void* k_norm,
                                            float* q, void* kcache, void* vcache, const int* pos3, const int* start, int T,
                                            int fp8, cudaStream_t st) {
-    if (T == 0) return cudaSuccess;
-    SQ_CHECK_LAUNCH(sq_launch(qkv_prep_kernel, T * (QH + KVH), HD, 0, st, qg, kv, ld, static_cast<const __nv_bfloat16*>(q_norm),
-                                                   static_cast<const __nv_bfloat16*>(k_norm), q, kcache, vcache, pos3, start, fp8));
-    SQ_RETURN_LAUNCH();
+    return sq_with_shape([&](auto sq_shape_) -> cudaError_t {
+        using M = decltype(sq_shape_);
+        [[maybe_unused]] constexpr int QH = M::QH;
+        [[maybe_unused]] constexpr int QPG = M::QH / KVH;
+        if (T == 0) return cudaSuccess;
+        SQ_CHECK_LAUNCH(sq_launch(qkv_prep_kernel<M>, T * (QH + KVH), HD, 0, st, qg, kv, ld, static_cast<const __nv_bfloat16*>(q_norm),
+                                                       static_cast<const __nv_bfloat16*>(k_norm), q, kcache, vcache, pos3, start, fp8));
+        SQ_RETURN_LAUNCH();
+    });
 }
 
 extern "C" cudaError_t quench6k_qsa_index_prep(const float* idx, int ld, const void* q_ln, float* iq, void* raw, const int* pos3,
@@ -665,7 +684,7 @@ extern "C" cudaError_t quench6k_qsa_index_scores(const float* iq, const void* po
 
 namespace {
 
-// Tensor-core selected attention for prefill: one block (4 warps) per (query t, KV head). The 12
+// Tensor-core selected attention for prefill: one block (4 warps) per (query t, KV head). The 12 (or 8)
 // query heads form the MMA rows (padded to 16); keys are streamed in tiles of 64 (the same key list
 // as attention_kernel). FP32 values that meet BF16 tensor cores (q, the probabilities) are split
 // into hi + lo BF16 parts, so products keep about 16 mantissa bits; accumulation is FP32.
@@ -682,12 +701,13 @@ SQ_DEVICE void split_bf16(float x, __nv_bfloat16& hi, __nv_bfloat16& lo) {
     lo = f2bf(x - bf2f(hi));
 }
 
-template <bool FP8>
+template <class M, bool FP8>
 __global__ void __launch_bounds__(MW * 32) attention_mma_kernel(const float* __restrict__ q, const float* __restrict__ qg, int ld,
                                                                 const void* __restrict__ kcache,
                                                                 const void* __restrict__ vcache,
                                                                 const int* __restrict__ sel,
                                                                 const int* __restrict__ start_ptr, __nv_bfloat16* out) {
+    SQ_QSA_DIMS;
     pdl_launch_dependents();
     pdl_wait();
     extern __shared__ __align__(16) unsigned char smem_raw[];
@@ -910,29 +930,38 @@ __global__ void __launch_bounds__(MW * 32) attention_mma_kernel(const float* __r
 
 namespace {
 
-// Multi-query selected attention for prefill: one block (12 warps) per 4 consecutive queries and KV
-// head. The rows are the 4 queries x 12 query heads (48 = three m16 tiles); the keys are the union of
+// Multi-query selected attention for prefill: one block (MQ_W warps) per 4 consecutive queries and KV
+// head. The rows are the 4 queries x QPG query heads (Flash-Next: 48 = three m16 tiles and 12 warps;
+// Qwen4-35B-A3B: 32 = two m16 tiles and 8 warps); the keys are the union of
 // the 4 queries' selected groups (each query masks the groups it did not select and keys past its
 // position), so neighbouring queries share their K/V gathers. The union is built with one bitmap per
 // query over the complete groups (in the K/V tile buffers, before the attention loop).
-constexpr int QB = 4, MQ_ROWS = QB * 12, MQ_W = 12, MQ_T = 32, MQ_MAXU = QB * (TOPG + 1);
-constexpr size_t MQ_SMEM = (size_t)(MQ_ROWS * MPAD + 2 * MQ_T * MPAD + MQ_ROWS * (MQ_T + 8)) * 2 + MQ_ROWS * (MQ_T + 4) * 4 +
+constexpr int QB = 4, MQ_T = 32, MQ_MAXU = QB * (TOPG + 1);
+// Rows (queries x query heads per KV head) and warps (4 per m16 row tile) of the shape's block.
+template <class M>
+constexpr int MQ_ROWS_OF = QB * (M::QH / KVH);
+template <class M>
+constexpr int MQ_W_OF = MQ_ROWS_OF<M> / 16 * 4;
+template <class M>
+constexpr size_t MQ_SMEM_OF = (size_t)(MQ_ROWS_OF<M> * MPAD + 2 * MQ_T * MPAD + MQ_ROWS_OF<M> * (MQ_T + 8)) * 2 + MQ_ROWS_OF<M> * (MQ_T + 4) * 4 +
                            MQ_MAXU * 4;
 constexpr int MQ_KV8 = MQ_T * HD / 16;  // 16-value chunks per FP8 tile
 
-template <bool FP8>
-__global__ void __launch_bounds__(MQ_W * 32) attention_mq_kernel(const float* __restrict__ q, const float* __restrict__ qg, int ld,
+template <class M, bool FP8>
+__global__ void __launch_bounds__(MQ_W_OF<M> * 32) attention_mq_kernel(const float* __restrict__ q, const float* __restrict__ qg, int ld,
                                                                  const void* __restrict__ kcache, const void* __restrict__ vcache,
                                                                  const int* __restrict__ sel, const int* __restrict__ start_ptr,
                                                                  int T, __nv_bfloat16* out) {
+    SQ_QSA_DIMS;
+    constexpr int MQ_ROWS = MQ_ROWS_OF<M>, MQ_W = MQ_W_OF<M>, MT_ROWS = MQ_ROWS / 16;  // m16 row tiles
     pdl_launch_dependents();
     pdl_wait();
     extern __shared__ __align__(16) unsigned char smem_raw[];
-    __nv_bfloat16* Qs = reinterpret_cast<__nv_bfloat16*>(smem_raw);  // [48][MPAD]
+    __nv_bfloat16* Qs = reinterpret_cast<__nv_bfloat16*>(smem_raw);  // [MQ_ROWS][MPAD]
     __nv_bfloat16* Ks = Qs + MQ_ROWS * MPAD;                          // [MQ_T][MPAD]
     __nv_bfloat16* Vs = Ks + MQ_T * MPAD;                             // [MQ_T][MPAD]
-    __nv_bfloat16* Ps = Vs + MQ_T * MPAD;                             // [48][MQ_T + 8]
-    float* Ss = reinterpret_cast<float*>(Ps + MQ_ROWS * (MQ_T + 8));  // [48][MQ_T + 4]
+    __nv_bfloat16* Ps = Vs + MQ_T * MPAD;                             // [MQ_ROWS][MQ_T + 8]
+    float* Ss = reinterpret_cast<float*>(Ps + MQ_ROWS * (MQ_T + 8));  // [MQ_ROWS][MQ_T + 4]
     int* ulist = reinterpret_cast<int*>(Ss + MQ_ROWS * (MQ_T + 4));    // union groups: g | mask << 24
     __shared__ int keys[2][MQ_T];
     __shared__ unsigned char kmask[2][MQ_T];
@@ -1003,8 +1032,8 @@ __global__ void __launch_bounds__(MQ_W * 32) attention_mq_kernel(const float* __
     const int nkeys = s_count * GROUP, tiles = (nkeys + MQ_T - 1) / MQ_T;
 
     for (int i = tid; i < MQ_ROWS * HD; i += MQ_W * 32) {
-        const int r = i / HD, d = i % HD, qi = r / 12, h = r % 12;
-        Qs[r * MPAD + d] = live[qi] ? f2bf(q[(size_t)(t0 + qi) * QH * HD + (kvh * 12 + h) * HD + d]) : f2bf(0.0f);
+        const int r = i / HD, d = i % HD, qi = r / QPG, h = r % QPG;
+        Qs[r * MPAD + d] = live[qi] ? f2bf(q[(size_t)(t0 + qi) * QH * HD + (kvh * QPG + h) * HD + d]) : f2bf(0.0f);
     }
     if (tid < MQ_ROWS) {
         rmax[tid] = -INFINITY;
@@ -1089,9 +1118,9 @@ __global__ void __launch_bounds__(MQ_W * 32) attention_mq_kernel(const float* __
     load_rows(0, Vs, vcache);
     cp_async_commit();
 
-    const int mt = warp % 3, g = lane >> 2, t4 = lane & 3;
-    const int snt = warp / 3;            // S: key n-tile of this warp (4 x 8 keys)
-    const int oc0 = (warp / 3) * 64;     // O: 64 output columns of this warp
+    const int mt = warp % MT_ROWS, g = lane >> 2, t4 = lane & 3;
+    const int snt = warp / MT_ROWS;          // S: key n-tile of this warp (4 x 8 keys)
+    const int oc0 = (warp / MT_ROWS) * 64;   // O: 64 output columns of this warp
     float o[8][4] = {};
     for (int tile = 0; tile < tiles; ++tile) {
         cp_async_wait<1>();  // K of this tile
@@ -1110,7 +1139,7 @@ __global__ void __launch_bounds__(MQ_W * 32) attention_mq_kernel(const float* __
 #pragma unroll
             for (int x = 0; x < 2; ++x) {
                 const int row = mt * 16 + g + h * 8, col = snt * 8 + t4 * 2 + x;
-                const bool ok = (kmask[tile & 1][col] >> (row / 12)) & 1;
+                const bool ok = (kmask[tile & 1][col] >> (row / QPG)) & 1;
                 Ss[row * (MQ_T + 4) + col] = ok ? sacc[h * 2 + x] * (1.0f / 16.0f) : -INFINITY;
             }
         __syncthreads();
@@ -1182,7 +1211,7 @@ __global__ void __launch_bounds__(MQ_W * 32) attention_mq_kernel(const float* __
     cp_async_wait<0>();
 #pragma unroll
     for (int h = 0; h < 2; ++h) {
-        const int r = mt * 16 + g + h * 8, qi = r / 12, head = kvh * 12 + r % 12;
+        const int r = mt * 16 + g + h * 8, qi = r / QPG, head = kvh * QPG + r % QPG;
         if (!live[qi]) continue;
         const int t = t0 + qi;
         const float inv = 1.0f / rsum[r];
@@ -1201,31 +1230,38 @@ __global__ void __launch_bounds__(MQ_W * 32) attention_mq_kernel(const float* __
 
 extern "C" cudaError_t quench6k_qsa_attention(const float* q, const float* qg, int ld, const void* kcache, const void* vcache,
                                             const int* sel, const int* start, int T, int fp8, void* out, cudaStream_t st) {
-    if (T == 0) return cudaSuccess;
-    static bool configured = false;
-    if (!configured) {
-        for (const void* kern : {(const void*)attention_mma_kernel<false>, (const void*)attention_mma_kernel<true>}) {
-            const cudaError_t e = cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)MMA_ATT_SMEM);
-            if (e != cudaSuccess) return e;
-        }
-        configured = true;
-    }
-    if (std::getenv("QUENCH6K_ATT_SINGLE") == nullptr) {
-        static bool mq_configured = false;
-        if (!mq_configured) {
-            for (const void* kern : {(const void*)attention_mq_kernel<false>, (const void*)attention_mq_kernel<true>}) {
-                const cudaError_t e = cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)MQ_SMEM);
+    return sq_with_shape([&](auto sq_shape_) -> cudaError_t {
+        using M = decltype(sq_shape_);
+        [[maybe_unused]] constexpr int QH = M::QH;
+        [[maybe_unused]] constexpr int QPG = M::QH / KVH;
+        [[maybe_unused]] constexpr int MQ_W = MQ_W_OF<M>;
+        [[maybe_unused]] constexpr size_t MQ_SMEM = MQ_SMEM_OF<M>;
+        if (T == 0) return cudaSuccess;
+        static bool configured = false;
+        if (!configured) {
+            for (const void* kern : {(const void*)attention_mma_kernel<M, false>, (const void*)attention_mma_kernel<M, true>}) {
+                const cudaError_t e = cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)MMA_ATT_SMEM);
                 if (e != cudaSuccess) return e;
             }
-            mq_configured = true;
+            configured = true;
         }
-        SQ_CHECK_LAUNCH(sq_launch(fp8 ? attention_mq_kernel<true> : attention_mq_kernel<false>, dim3((T + QB - 1) / QB, KVH), MQ_W * 32,
-                                  MQ_SMEM, st, q, qg, ld, kcache, vcache, sel, start, T, static_cast<__nv_bfloat16*>(out)));
+        if (std::getenv("QUENCH6K_ATT_SINGLE") == nullptr) {
+            static bool mq_configured = false;
+            if (!mq_configured) {
+                for (const void* kern : {(const void*)attention_mq_kernel<M, false>, (const void*)attention_mq_kernel<M, true>}) {
+                    const cudaError_t e = cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)MQ_SMEM);
+                    if (e != cudaSuccess) return e;
+                }
+                mq_configured = true;
+            }
+            SQ_CHECK_LAUNCH(sq_launch(fp8 ? attention_mq_kernel<M, true> : attention_mq_kernel<M, false>, dim3((T + QB - 1) / QB, KVH), MQ_W * 32,
+                                      MQ_SMEM, st, q, qg, ld, kcache, vcache, sel, start, T, static_cast<__nv_bfloat16*>(out)));
+            SQ_RETURN_LAUNCH();
+        }
+        SQ_CHECK_LAUNCH(sq_launch(fp8 ? attention_mma_kernel<M, true> : attention_mma_kernel<M, false>, dim3(T, KVH), MW * 32, MMA_ATT_SMEM, st,
+                                  q, qg, ld, kcache, vcache, sel, start, static_cast<__nv_bfloat16*>(out)));
         SQ_RETURN_LAUNCH();
-    }
-    SQ_CHECK_LAUNCH(sq_launch(fp8 ? attention_mma_kernel<true> : attention_mma_kernel<false>, dim3(T, KVH), MW * 32, MMA_ATT_SMEM, st,
-                              q, qg, ld, kcache, vcache, sel, start, static_cast<__nv_bfloat16*>(out)));
-    SQ_RETURN_LAUNCH();
+    });
 }
 
 namespace {
@@ -1246,17 +1282,27 @@ extern "C" cudaError_t quench6k_store_positions(const int* src, int* pos3, const
     SQ_RETURN_LAUNCH();
 }
 
-extern "C" size_t quench6k_qsa_split_floats(int T) { return (size_t)T * KVH * SPLITS * (2 * QPG + QPG * HD); }
+extern "C" size_t quench6k_qsa_split_floats(int T) {
+    return sq_with_shape([&](auto m) {
+        constexpr int QPG = decltype(m)::QH / KVH;
+        return (size_t)T * KVH * SPLITS * (2 * QPG + QPG * HD);
+    });
+}
 
 // Attention for small batches: key-split partials into `part` (quench6k_qsa_split_floats(T) floats), then merge.
 extern "C" cudaError_t quench6k_qsa_attention_split(const float* q, const float* qg, int ld, const void* kcache, const void* vcache,
                                                   const int* sel, const int* start, int T, int fp8, float* part, void* out,
                                                   cudaStream_t st) {
-    if (T == 0) return cudaSuccess;
-    // qsa.raw8 (kbench): FP8 K/V staged raw, three blocks per SM; 0 = the BF16-staging kernel.
-    const auto split = !fp8 ? attention_split_kernel<false>
-                       : sq_variant("qsa.raw8", 1) ? attention_split_raw8_kernel : attention_split_kernel<true>;
-    SQ_CHECK_LAUNCH(sq_launch(split, dim3(T, KVH, SPLITS), ATT_THREADS, 0, st, q, kcache, vcache, sel, start, part));
-    SQ_CHECK_LAUNCH(sq_launch(attention_merge_kernel, dim3(T, QH), HD, 0, st, part, qg, ld, start, static_cast<__nv_bfloat16*>(out)));
-    SQ_RETURN_LAUNCH();
+    return sq_with_shape([&](auto sq_shape_) -> cudaError_t {
+        using M = decltype(sq_shape_);
+        [[maybe_unused]] constexpr int QH = M::QH;
+        [[maybe_unused]] constexpr int QPG = M::QH / KVH;
+        if (T == 0) return cudaSuccess;
+        // qsa.raw8 (kbench): FP8 K/V staged raw, three blocks per SM; 0 = the BF16-staging kernel.
+        const auto split = !fp8 ? attention_split_kernel<M, false>
+                           : sq_variant("qsa.raw8", 1) ? attention_split_raw8_kernel<M> : attention_split_kernel<M, true>;
+        SQ_CHECK_LAUNCH(sq_launch(split, dim3(T, KVH, SPLITS), ATT_THREADS, 0, st, q, kcache, vcache, sel, start, part));
+        SQ_CHECK_LAUNCH(sq_launch(attention_merge_kernel<M>, dim3(T, QH), HD, 0, st, part, qg, ld, start, static_cast<__nv_bfloat16*>(out)));
+        SQ_RETURN_LAUNCH();
+    });
 }

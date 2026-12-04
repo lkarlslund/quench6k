@@ -14,16 +14,23 @@
 // it: without the MMAs it takes 40% of the time.
 
 #include "mma.cuh"
+#include "qwen_shape.cuh"
+#include "variants.cuh"
 
 namespace {
 
-constexpr int C = 10240, KH = 16, VH = 48, DK = 128, DV = 128;
+constexpr int KH = 16, DK = 128, DV = 128;
+// Shape-dependent: VH value heads (G = VH / KH per key head), C = 2 KH DK + VH DV channels per token.
+#define SQ_GDN_DIMS                                                                                 \
+    [[maybe_unused]] constexpr int VH = M::VH, G = VH / KH, C = 2 * KH * DK + VH * DV
 constexpr int L = 32;                // chunk length
 constexpr int LDK = DK + 4;          // padded 128-wide rows
 constexpr int CW = 32, LDS = CW + 4;  // state columns per CTA; padded 32-wide rows
 constexpr int THREADS = 256;
 constexpr int CH_W = L * DK, CH_U = L * DV, CH_P = L * L, CH_FLOATS = CH_W + CH_U + CH_P;
 constexpr bool TF32X3 = true;
+// Default state slabs for Qwen4-35B-A3B (gdn.slabs).
+constexpr int SLABS_Q4 = 4;
 
 SQ_DEVICE uint32_t tf32(float x) {
     uint32_t r;
@@ -134,7 +141,9 @@ SQ_DEVICE void cp_async4(void* smem, const void* gmem, bool valid) {
 }
 
 // Rows t0 .. t0 + L - 1 (zero past `len`) of `cols` floats at column `col` of the qkv rows into dst [L][ld].
+template <class M>
 SQ_DEVICE void async_rows(float* dst, int ld, const float* __restrict__ qkv, int t0, int len, int col, int cols) {
+    SQ_GDN_DIMS;
     const int per = cols / 4;
     for (int e = threadIdx.x; e < L * per; e += THREADS) {
         const int r = e / per, c4 = (e % per) * 4;
@@ -158,8 +167,10 @@ SQ_DEVICE float warp_scan(float gv) {
 // TB), Tm, Tv [L][L+1].
 constexpr int LT = L + 1;
 constexpr size_t PREP_SMEM = (2 * L * LDK + 3 * L * LT) * sizeof(float);
+template <class M>
 __global__ void __launch_bounds__(THREADS) prep_tc_kernel(const float* __restrict__ qkv, const float* __restrict__ beta,
                                                           const float* __restrict__ g, float* scratch, int T) {
+    SQ_GDN_DIMS;
     pdl_launch_dependents();
     pdl_wait();
     extern __shared__ float sm[];
@@ -169,13 +180,13 @@ __global__ void __launch_bounds__(THREADS) prep_tc_kernel(const float* __restric
     float* Tm = Am + L * LT;
     float* Tv = Tm + L * LT;
     __shared__ float Gs[L], Bs[L];
-    const int ch = blockIdx.x, vh = blockIdx.y, kh = vh / 3, t0 = ch * L, len = min(L, T - t0);
+    const int ch = blockIdx.x, vh = blockIdx.y, kh = vh / G, t0 = ch * L, len = min(L, T - t0);
     const int tid = threadIdx.x, warp = tid >> 5;
     float* outw = scratch + ((size_t)ch * VH + vh) * CH_FLOATS;
     float* outu = outw + CH_W;
     float* outp = outu + CH_U;
-    async_rows(Kb, LDK, qkv, t0, len, KH * DK + kh * DK, DK);
-    async_rows(Qb, LDK, qkv, t0, len, kh * DK, DK);
+    async_rows<M>(Kb, LDK, qkv, t0, len, KH * DK + kh * DK, DK);
+    async_rows<M>(Qb, LDK, qkv, t0, len, kh * DK, DK);
     cp_async_commit();
     if (warp == 0) {
         const int r = tid;
@@ -200,7 +211,7 @@ __global__ void __launch_bounds__(THREADS) prep_tc_kernel(const float* __restric
     }
     __syncthreads();
     // V into Qb (asynchronously) while T = (I + A)^-1 is solved: thread j owns column j of T.
-    async_rows(Qb, LDK, qkv, t0, len, 2 * KH * DK + vh * DV, DV);
+    async_rows<M>(Qb, LDK, qkv, t0, len, 2 * KH * DK + vh * DV, DV);
     cp_async_commit();
     if (tid < L) {
         const int j = tid;
@@ -241,12 +252,16 @@ __global__ void __launch_bounds__(THREADS) prep_tc_kernel(const float* __restric
     }
 }
 
-// grid (VH, 3), ST_THREADS threads: the chunks in order, state columns [c0, c0 + nc) with slabs of 48, 40
-// and 40 columns (144 CTAs: one wave).
+// grid (VH, SLABS), ST_THREADS threads: the chunks in order, state columns [c0, c0 + nc) in SLABS slabs of
+// whole 8-column tiles, the first 16 % SLABS slabs one tile wider (3 slabs: 48, 40 and 40 columns, 144
+// CTAs for Flash-Next's 48 value heads: one wave). The columns of the state are independent, so the
+// slabs do not change any result.
 constexpr int ST_THREADS = 384, NCMAX = 48, LDN = NCMAX + 4, LDP = L + 4;
 constexpr size_t STATE_SMEM = (DK * LDN + 3 * L * LDK + L * LDP + 2 * L * LDN) * sizeof(float);
+template <class M, int SLABS>
 __global__ void __launch_bounds__(ST_THREADS) state_tc_kernel(const float* __restrict__ qkv, const float* __restrict__ g,
                                                               const float* __restrict__ scratch, float* state, float* out, int T) {
+    SQ_GDN_DIMS;
     pdl_launch_dependents();
     pdl_wait();
     extern __shared__ float sm[];
@@ -259,8 +274,19 @@ __global__ void __launch_bounds__(ST_THREADS) state_tc_kernel(const float* __res
     float* Vn = Ub + L * LDN;     // [L][LDN]
     __shared__ float gbuf[2][L];
     __shared__ float Gs[L], Kd[L];
-    const int vh = blockIdx.x, kh = vh / 3, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
-    const int c0 = blockIdx.y == 0 ? 0 : 8 + 40 * blockIdx.y, nc = blockIdx.y == 0 ? 48 : 40, nt = nc / 8;
+    const int vh = blockIdx.x, kh = vh / G, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    int c0, nc;
+    if constexpr (SLABS == 3) {
+        c0 = blockIdx.y == 0 ? 0 : 8 + 40 * blockIdx.y;
+        nc = blockIdx.y == 0 ? 48 : 40;
+    } else {
+        static_assert(DV / 8 / SLABS + 1 <= NCMAX / 8, "slab wider than the shared buffers");
+        constexpr int TILES = DV / 8, PER = TILES / SLABS, WIDE = TILES % SLABS;
+        const int y = blockIdx.y;
+        c0 = 8 * (y * PER + min(y, WIDE));
+        nc = 8 * (PER + (y < WIDE ? 1 : 0));
+    }
+    const int nt = nc / 8;
     float* st = state + (size_t)vh * DK * DV;
     for (int e = tid; e < DK * nc; e += ST_THREADS) Ss[(e / nc) * LDN + e % nc] = st[(e / nc) * DV + c0 + e % nc];
     const int chunks = (T + L - 1) / L;
@@ -401,21 +427,44 @@ __global__ void __launch_bounds__(ST_THREADS) state_tc_kernel(const float* __res
 
 }  // namespace
 
-extern "C" size_t quench6k_gdn_tc_scratch_floats(int T) { return (size_t)((T + L - 1) / L) * VH * CH_FLOATS; }
+extern "C" size_t quench6k_gdn_tc_scratch_floats(int T) {
+    return sq_with_shape([&](auto m) { return (size_t)((T + L - 1) / L) * decltype(m)::VH * CH_FLOATS; });
+}
 
 extern "C" cudaError_t quench6k_gdn_chunked_tc(const float* qkv, const float* beta, const float* g, float* state, float* out, int T,
                                              float* scratch, cudaStream_t st) {
-    if (T == 0) return cudaSuccess;
-    static bool configured = false;
-    if (!configured) {
-        cudaError_t e = cudaFuncSetAttribute(prep_tc_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)PREP_SMEM);
-        if (e == cudaSuccess) e = cudaFuncSetAttribute(state_tc_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)STATE_SMEM);
-        if (e != cudaSuccess) return e;
-        configured = true;
-    }
-    const int chunks = (T + L - 1) / L;
-    SQ_CHECK_LAUNCH(sq_launch(prep_tc_kernel, dim3(chunks, VH), THREADS, PREP_SMEM, st, qkv, beta, g, scratch, T));
-    SQ_CHECK_LAUNCH(sq_launch(state_tc_kernel, dim3(VH, 3), ST_THREADS, STATE_SMEM, st, qkv, g, static_cast<const float*>(scratch),
-                              state, out, T));
-    SQ_RETURN_LAUNCH();
+    return sq_with_shape([&](auto sq_shape_) -> cudaError_t {
+        using M = decltype(sq_shape_);
+        [[maybe_unused]] constexpr int VH = M::VH;
+        if (T == 0) return cudaSuccess;
+        // State column slabs per value head (gdn.slabs): Flash-Next 3 (144 CTAs); Qwen4-35B-A3B's 32 value
+        // heads take SLABS_Q4 = 4 (128 CTAs; A/B at 8K and 64K: prefill +2.7-2.9%, 5 slabs +2.4%, 6 slower).
+        constexpr bool FN = std::is_same_v<M, FlashNextShape>;
+        const int slabs = FN ? 3 : sq_variant("gdn.slabs", SLABS_Q4);
+        auto state_kernel = [&]() -> void (*)(const float*, const float*, const float*, float*, float*, int) {
+            if constexpr (FN) return state_tc_kernel<M, 3>;
+            else {
+                switch (slabs) {
+                    case 3: return state_tc_kernel<M, 3>;
+                    case 4: return state_tc_kernel<M, 4>;
+                    case 5: return state_tc_kernel<M, 5>;
+                    case 6: return state_tc_kernel<M, 6>;
+                    default: return nullptr;
+                }
+            }
+        }();
+        if (!state_kernel) return cudaErrorInvalidValue;
+        static bool configured[7] = {};
+        if (!configured[slabs]) {
+            cudaError_t e = cudaFuncSetAttribute(prep_tc_kernel<M>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)PREP_SMEM);
+            if (e == cudaSuccess) e = cudaFuncSetAttribute(state_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)STATE_SMEM);
+            if (e != cudaSuccess) return e;
+            configured[slabs] = true;
+        }
+        const int chunks = (T + L - 1) / L;
+        SQ_CHECK_LAUNCH(sq_launch(prep_tc_kernel<M>, dim3(chunks, VH), THREADS, PREP_SMEM, st, qkv, beta, g, scratch, T));
+        SQ_CHECK_LAUNCH(sq_launch(state_kernel, dim3(VH, slabs), ST_THREADS, STATE_SMEM, st, qkv, g, static_cast<const float*>(scratch),
+                                  state, out, T));
+        SQ_RETURN_LAUNCH();
+    });
 }

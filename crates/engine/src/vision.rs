@@ -22,7 +22,6 @@ const FF: usize = 4304;
 /// FF rounded up to the GEMM's K tile (fc2's weight is zero-padded to it).
 const FF_PAD: usize = 4320;
 const DEPTH: usize = 27;
-const OUT: usize = 2560;
 const GRID_SIDE: usize = 48;
 const ROPE_THETA: f64 = 10000.0;
 
@@ -81,6 +80,8 @@ fn taps(i: usize, size: usize) -> [(usize, f32); 2] {
 
 impl VisionModel {
     pub fn load(ckpt: &Checkpoint, opts: LoadOptions, s: &Stream) -> Result<Self> {
+        // The merger's output width is the text model's hidden size.
+        crate::model::set_dims(crate::model::Dims::of_checkpoint(&ckpt.dir)?)?;
         // Quantized projections (NVIDIA's FP4-Local stores MXFP8 attention and NVFP4 MLP weights) are
         // dequantized to BF16 on the host; the tower runs in BF16.
         let mut quantized = Vec::new();
@@ -327,7 +328,7 @@ impl VisionModel {
         // multiples of 4 patches).
         let tokens = n / (MERGE * MERGE);
         let mw = W * MERGE * MERGE;
-        let out = f32buf(tokens * OUT)?;
+        let out = f32buf(tokens * crate::model::dims().d)?;
         for (r0, m) in blocks() {
             let (t0, tm) = (r0 / (MERGE * MERGE), m / (MERGE * MERGE));
             k::vit_layernorm(
@@ -362,17 +363,17 @@ impl VisionModel {
                 self.w("merger.linear_fc2.weight")?,
                 y.addr(),
                 tm,
-                OUT,
+                crate::model::dims().d,
                 mw,
             )?;
             k::vit_residual(
                 s,
-                f32_at(&out, t0, OUT),
+                f32_at(&out, t0, crate::model::dims().d),
                 y.addr(),
                 self.w("merger.linear_fc2.bias")?,
                 0,
                 tm,
-                OUT,
+                crate::model::dims().d,
                 true,
             )?;
         }

@@ -2,22 +2,180 @@
 
 use anyhow::{Context, Result, ensure};
 use memmap2::Mmap;
-use quench6k_cuda::kernels::WeightFormat;
+use quench6k_cuda::kernels::{QwenShape, WeightFormat};
 use quench6k_cuda::{DeviceBuffer, Stream};
 
 use crate::checkpoint::{Checkpoint, DType};
 use crate::loader::DeviceWeights;
 
-pub const LAYERS: usize = 48;
-pub const D: usize = 2560;
+/// Residual streams (HyperConnection count).
 pub const S: usize = 4;
-pub const H: usize = S * D;
 pub const VOCAB: usize = 248_320;
-pub const EXPERTS: usize = 512;
-pub const TOP_K: usize = 10;
-pub const EXPERT_WIDTH: usize = 640;
-pub const HC_RANK: usize = 320;
 pub const EOS: i32 = 248_044;
+
+/// The sizes of a Qwen text model this engine runs: Qwen3.8 Flash-Next (`qwen4_exp`) or Qwen4-35B-A3B
+/// (`qwen4_moe`), one architecture at two sizes. A process runs one of them ([`dims`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Dims {
+    pub name: &'static str,
+    /// The `model_type` of its config.json.
+    pub model_type: &'static str,
+    pub shape: QwenShape,
+    pub layers: usize,
+    /// Hidden size of one residual stream.
+    pub d: usize,
+    /// The residual: S streams of `d`.
+    pub h: usize,
+    pub experts: usize,
+    pub top_k: usize,
+    /// Routed and shared experts' intermediate width.
+    pub expert_width: usize,
+    pub hc_rank: usize,
+    /// Attention query heads (2 KV heads of 256).
+    pub qsa_heads: usize,
+    /// GDN value heads (16 key heads of 128; each serves `gdn_heads / 16` consecutive value heads).
+    pub gdn_heads: usize,
+    /// Width of a PLE table row (one n-gram head's slice of the PLE embedding).
+    pub ple_width: usize,
+    /// The projection profile loaded by default (never [`Precision::Default`]).
+    pub precision: Precision,
+}
+
+pub const FLASH_NEXT: Dims = Dims {
+    name: "Qwen3.8 Flash-Next",
+    model_type: "qwen4_exp",
+    shape: QwenShape::FlashNext,
+    layers: 48,
+    d: 2560,
+    h: S * 2560,
+    experts: 512,
+    top_k: 10,
+    expert_width: 640,
+    hc_rank: 320,
+    qsa_heads: 24,
+    gdn_heads: 48,
+    ple_width: 160,
+    precision: Precision::Int8Group,
+};
+
+pub const QWEN4_A3B: Dims = Dims {
+    name: "Qwen4-35B-A3B",
+    model_type: "qwen4_moe",
+    shape: QwenShape::Qwen4A3B,
+    layers: 40,
+    d: 2048,
+    h: S * 2048,
+    experts: 256,
+    top_k: 8,
+    expert_width: 512,
+    hc_rank: 256,
+    qsa_heads: 16,
+    gdn_heads: 32,
+    ple_width: 128,
+    precision: Precision::Bf16,
+};
+
+/// GDN key heads and head size.
+pub const GDN_KEY_HEADS: usize = 16;
+pub const GDN_DIM: usize = 128;
+
+impl Dims {
+    /// GDN z (output gate) width: one row of 128 per value head.
+    pub const fn gdn_z(&self) -> usize {
+        self.gdn_heads * GDN_DIM
+    }
+
+    /// GDN conv channels: q and k of the key heads, v of the value heads.
+    pub const fn gdn_conv(&self) -> usize {
+        2 * GDN_KEY_HEADS * GDN_DIM + self.gdn_z()
+    }
+
+    /// Widest projection group: GDN in_proj (qkv | z | a | b).
+    pub const fn proj_width(&self) -> usize {
+        self.gdn_conv() + self.gdn_z() + 2 * self.gdn_heads
+    }
+
+    /// The Qwen model a checkpoint directory holds, from its config.json (`model_type`; the sizes in its
+    /// text config must be the ones this engine knows). A directory without config.json is Flash-Next.
+    pub fn of_checkpoint(dir: &std::path::Path) -> Result<Self> {
+        let path = dir.join("config.json");
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            return Ok(FLASH_NEXT);
+        };
+        let cfg: serde_json::Value =
+            serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+        let model_type = cfg.get("model_type").and_then(|v| v.as_str()).unwrap_or("");
+        let Some(dims) = [FLASH_NEXT, QWEN4_A3B].into_iter().find(|d| d.model_type == model_type) else {
+            anyhow::bail!(
+                "{}: model_type {model_type:?} is not a Qwen model this engine runs (qwen4_exp, qwen4_moe)",
+                path.display()
+            );
+        };
+        let t = cfg.get("text_config").unwrap_or(&cfg);
+        let n = |k: &str| t.get(k).and_then(|v| v.as_u64()).map(|v| v as usize);
+        for (key, want) in [
+            ("num_hidden_layers", dims.layers),
+            ("hidden_size", dims.d),
+            ("num_experts", dims.experts),
+            ("num_experts_per_tok", dims.top_k),
+            ("moe_intermediate_size", dims.expert_width),
+            ("shared_expert_intermediate_size", dims.expert_width),
+            ("hc_lowrank", dims.hc_rank),
+            ("hc_count", S),
+            ("num_attention_heads", dims.qsa_heads),
+            ("num_key_value_heads", 2),
+            ("head_dim", 256),
+            ("linear_num_key_heads", GDN_KEY_HEADS),
+            ("linear_num_value_heads", dims.gdn_heads),
+            ("linear_key_head_dim", GDN_DIM),
+            ("linear_value_head_dim", GDN_DIM),
+            ("vocab_size", VOCAB),
+        ] {
+            if let Some(got) = n(key) {
+                ensure!(
+                    got == want,
+                    "{}: {key} = {got}, but {} has {want}",
+                    path.display(),
+                    dims.name
+                );
+            }
+        }
+        Ok(dims)
+    }
+}
+
+static DIMS: std::sync::OnceLock<Dims> = std::sync::OnceLock::new();
+
+/// The sizes of the model this process runs: those set by [`set_dims`] (when a model loads), Flash-Next
+/// until then.
+pub fn dims() -> &'static Dims {
+    DIMS.get_or_init(|| FLASH_NEXT)
+}
+
+/// Fails unless the process runs Qwen3.8 Flash-Next: `feature` (a steering pack, an adapter, the DFlash
+/// drafter) is made for its weights.
+pub fn require_flash_next(feature: &str) -> Result<()> {
+    let d = dims();
+    ensure!(
+        d.shape == QwenShape::FlashNext,
+        "{feature} is made for Qwen3.8 Flash-Next and does not apply to {}",
+        d.name
+    );
+    Ok(())
+}
+
+/// Makes `d` the process's model sizes, and the Qwen kernels' shape. A process runs one model: setting
+/// other sizes once they are in use fails.
+pub fn set_dims(d: Dims) -> Result<()> {
+    let cur = *DIMS.get_or_init(|| d);
+    ensure!(
+        cur == d,
+        "this process already runs {} and cannot also run {}",
+        cur.name,
+        d.name
+    );
+    quench6k_cuda::kernels::set_qwen_shape(d.shape)
+}
 
 pub fn is_attention(layer: usize) -> bool {
     layer % 4 == 3
@@ -85,7 +243,7 @@ pub enum Block {
     Qsa(Qsa),
 }
 
-/// Per-projection device tables over the 512 experts: code and scale addresses, and `weight_scale_2`.
+/// Per-projection device tables over the experts: code and scale addresses, and `weight_scale_2`.
 pub struct ExpertProj {
     pub weights: u64,
     pub scales: u64,
@@ -139,6 +297,8 @@ pub struct PleTable {
     maps: Vec<(Mmap, usize, Option<(Mmap, usize)>)>,
     rows_per_shard: usize,
     format: PleFormat,
+    /// Values per row (the model's `ple_width`).
+    width: usize,
 }
 
 /// E2M1 values by code.
@@ -147,9 +307,8 @@ const FP4: [f32; 16] = [
 ];
 
 impl PleTable {
-    pub const WIDTH: usize = 160;
-
     fn open(ckpt: &Checkpoint) -> Result<Self> {
+        let row_width = dims().ple_width;
         let prefix = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.";
         let mut shards: Vec<(usize, &str)> = ckpt
             .tensors
@@ -174,19 +333,19 @@ impl PleTable {
             })
         };
         let (format, width) = match dtype {
-            DType::BF16 => (PleFormat::Bf16, Self::WIDTH),
+            DType::BF16 => (PleFormat::Bf16, row_width),
             DType::F8E4M3 => {
                 let scale = read_scalar(&format!("{prefix}weight_scale"))
                     .context("FP8 PLE table without a weight_scale")?;
                 (
                     PleFormat::Fp8(Box::new(std::array::from_fn(|c| e4m3(c as u8) * scale))),
-                    Self::WIDTH,
+                    row_width,
                 )
             }
             DType::U8 => {
                 let scale2 = read_scalar(&format!("{prefix}weight_scale_2"))
                     .context("NVFP4 PLE table without a weight_scale_2")?;
-                (PleFormat::Nvfp4 { scale2 }, Self::WIDTH / 2)
+                (PleFormat::Nvfp4 { scale2 }, row_width / 2)
             }
             other => anyhow::bail!("PLE table: {other:?} is not supported (BF16, F8_E4M3 or NVFP4)"),
         };
@@ -218,7 +377,7 @@ impl PleTable {
                     let sname = format!("{prefix}shard_{i}.weight_scale");
                     let s = ckpt.get(&sname)?;
                     ensure!(
-                        s.dtype == DType::F8E4M3 && s.shape == [rows_per_shard, Self::WIDTH / 16],
+                        s.dtype == DType::F8E4M3 && s.shape == [rows_per_shard, row_width / 16],
                         "{sname}: unexpected NVFP4 scale layout"
                     );
                     Some(map(s)?)
@@ -232,15 +391,16 @@ impl PleTable {
             maps,
             rows_per_shard,
             format,
+            width: row_width,
         })
     }
 
     /// Bytes per row of codes.
     fn row_bytes(&self) -> usize {
         match self.format {
-            PleFormat::Bf16 => 2 * Self::WIDTH,
-            PleFormat::Fp8(_) => Self::WIDTH,
-            PleFormat::Nvfp4 { .. } => Self::WIDTH / 2,
+            PleFormat::Bf16 => 2 * self.width,
+            PleFormat::Fp8(_) => self.width,
+            PleFormat::Nvfp4 { .. } => self.width / 2,
         }
     }
 
@@ -251,8 +411,8 @@ impl PleTable {
         let start = base + i * self.row_bytes();
         let codes = &map[start..start + self.row_bytes()];
         let scales = scales.as_ref().map(|(m, b)| {
-            let s = b + i * (Self::WIDTH / 16);
-            &m[s..s + Self::WIDTH / 16]
+            let s = b + i * (self.width / 16);
+            &m[s..s + self.width / 16]
         });
         (codes, scales)
     }
@@ -272,8 +432,8 @@ impl PleTable {
             if let Some((m, b)) = scales {
                 let _ = m.advise_range(
                     memmap2::Advice::WillNeed,
-                    b + i * (Self::WIDTH / 16),
-                    Self::WIDTH / 16,
+                    b + i * (self.width / 16),
+                    self.width / 16,
                 );
             }
         }
@@ -294,7 +454,7 @@ impl PleTable {
         x
     }
 
-    /// Appends row `r` (160 BF16 values) to `out`.
+    /// Appends row `r` (`ple_width` BF16 values) to `out`.
     pub fn gather(&self, r: usize, out: &mut Vec<u16>) {
         let (bytes, scales) = self.row(r);
         match &self.format {
@@ -404,7 +564,7 @@ pub struct Mtp {
     pub final_hc: Hc,
 }
 
-/// Device pointer tables over the 512 experts of one MoE block, plus any buffers they point into.
+/// Device pointer tables over the experts of one MoE block, plus any buffers they point into.
 pub struct ExpertTables {
     pub gate: ExpertProj,
     pub up: ExpertProj,
@@ -416,9 +576,9 @@ impl ExpertTables {
     /// Tables over the NVFP4 experts of layer `prefix` as stored per expert in the checkpoint (codes,
     /// block scales and `weight_scale_2`), already on the device in `weights`.
     pub fn bind(ckpt: &Checkpoint, weights: &DeviceWeights, prefix: &str, stream: &Stream) -> Result<Self> {
-        let mut addrs = [[0u64; EXPERTS]; 6];
-        let mut scale2 = [[0f32; EXPERTS]; 3];
-        for e in 0..EXPERTS {
+        let mut addrs = vec![vec![0u64; dims().experts]; 6];
+        let mut scale2 = vec![vec![0f32; dims().experts]; 3];
+        for e in 0..dims().experts {
             for (j, proj) in ["gate_proj", "up_proj", "down_proj"].iter().enumerate() {
                 let base = format!("{prefix}.mlp.experts.{e}.{proj}");
                 addrs[2 * j][e] = weights.get(&format!("{base}.weight"))?.addr;
@@ -433,8 +593,8 @@ impl ExpertTables {
     /// `addrs`: [gate codes, gate scales, up codes, up scales, down codes, down scales][expert];
     /// `scale2`: [gate, up, down][expert].
     pub fn upload(
-        addrs: &[[u64; EXPERTS]; 6],
-        scale2: &[[f32; EXPERTS]; 3],
+        addrs: &[Vec<u64>],
+        scale2: &[Vec<f32>],
         mut buffers: Vec<DeviceBuffer>,
         stream: &Stream,
     ) -> Result<Self> {
@@ -443,8 +603,8 @@ impl ExpertTables {
         let tables = DeviceBuffer::new(flat_a.len() * 8 + flat_s.len() * 4)?;
         stream.upload_to(tables.addr(), &flat_a)?;
         stream.upload_to(tables.addr() + (flat_a.len() * 8) as u64, &flat_s)?;
-        let t = |k: usize| tables.addr() + (k * EXPERTS * 8) as u64;
-        let s2 = |j: usize| tables.addr() + (flat_a.len() * 8 + j * EXPERTS * 4) as u64;
+        let t = |k: usize| tables.addr() + (k * dims().experts * 8) as u64;
+        let s2 = |j: usize| tables.addr() + (flat_a.len() * 8 + j * dims().experts * 4) as u64;
         let (gate, up, down) = (
             ExpertProj {
                 weights: t(0),
@@ -519,8 +679,9 @@ impl Model {
         stream: &Stream,
     ) -> Result<Self> {
         ensure!(
-            (2..=LAYERS).contains(&layers),
-            "{layers} layers: between 2 (layer 1 holds the PLE) and {LAYERS}"
+            (2..=dims().layers).contains(&layers),
+            "{layers} layers: between 2 (layer 1 holds the PLE) and {}",
+            dims().layers
         );
         let w = |name: &str| -> Result<u64> { Ok(weights.get(name)?.addr) };
         let lin = |name: &str| -> Result<Linear> {
@@ -782,8 +943,8 @@ fn load_draft_head(
 ) -> Result<((u64, u64, u64), u64, Vec<DeviceBuffer>)> {
     let (staged, _) = crate::loader::upload(ckpt, |t| t == "lm_head.weight", opts)?;
     let src = staged.get("lm_head.weight")?;
-    let codes = DeviceBuffer::new(VOCAB * D / 2)?;
-    let scales = DeviceBuffer::new(VOCAB * D / 16)?;
+    let codes = DeviceBuffer::new(VOCAB * dims().d / 2)?;
+    let scales = DeviceBuffer::new(VOCAB * dims().d / 16)?;
     let s2 = DeviceBuffer::new(4)?;
     let amax = DeviceBuffer::new(4)?;
     quench6k_cuda::kernels::quantize_nvfp4(
@@ -791,7 +952,7 @@ fn load_draft_head(
         src.addr,
         1,
         VOCAB,
-        D,
+        dims().d,
         codes.addr(),
         scales.addr(),
         s2.addr(),
@@ -815,23 +976,23 @@ fn load_mtp_experts(
     stream: &Stream,
 ) -> Result<ExpertTables> {
     use quench6k_cuda::kernels as k;
-    let mut addrs = [[0u64; EXPERTS]; 6];
-    let mut scale2 = [[0f32; EXPERTS]; 3];
+    let mut addrs = vec![vec![0u64; dims().experts]; 6];
+    let mut scale2 = vec![vec![0f32; dims().experts]; 3];
     let mut buffers = Vec::new();
     // (tensor, matrices per expert, rows, cols, first projection index)
     for (name, per_expert, n, kk, proj) in [
         (
             "mtp.layers.0.mlp.experts.gate_up_proj",
             2,
-            EXPERT_WIDTH,
-            D,
+            dims().expert_width,
+            dims().d,
             0,
         ),
-        ("mtp.layers.0.mlp.experts.down_proj", 1, D, EXPERT_WIDTH, 2),
+        ("mtp.layers.0.mlp.experts.down_proj", 1, dims().d, dims().expert_width, 2),
     ] {
         let (staged, _) = crate::loader::upload(ckpt, |t| t == name, opts)?;
         let src = staged.get(name)?;
-        let count = EXPERTS * per_expert;
+        let count = dims().experts * per_expert;
         let codes = DeviceBuffer::new(count * n * kk / 2)?;
         let scales = DeviceBuffer::new(count * n * kk / 16)?;
         let s2 = DeviceBuffer::new(count * 4)?;
@@ -848,7 +1009,7 @@ fn load_mtp_experts(
             amax.addr(),
         )?;
         let s2_host: Vec<f32> = stream.download(s2.addr(), count)?;
-        for e in 0..EXPERTS {
+        for e in 0..dims().experts {
             for j in 0..per_expert {
                 let m = e * per_expert + j;
                 addrs[2 * (proj + j)][e] = codes.addr() + (m * n * kk / 2) as u64;
@@ -870,6 +1031,9 @@ pub enum Precision {
     /// INT8 with a scale per 64 weights of a row for the projections in `selection::eight_bit`.
     /// (FP8 E4M3 and per-row INT8 were measured and fail the correctness gate.)
     Int8Group,
+    /// The model's profile ([`Dims::precision`]): 8-bit for Flash-Next, BF16 for Qwen4-35B-A3B (its 8-bit
+    /// profile fails the correctness gate).
+    Default,
 }
 
 /// Uploads the text model (and with `mtp`, the MTP drafter) in the given precision and binds it.
@@ -881,11 +1045,20 @@ pub fn load_text(
     stream: &Stream,
 ) -> Result<(Model, crate::loader::LoadStats)> {
     use crate::{loader, selection};
+    set_dims(Dims::of_checkpoint(&ckpt.dir)?)?;
+    let opts = crate::loader::LoadOptions {
+        layers: opts.layers.min(dims().layers),
+        ..opts
+    };
     let format = match precision {
         Precision::Bf16 => WeightFormat::Bf16,
         Precision::Int8Group => WeightFormat::Int8Group,
+        Precision::Default => match dims().precision {
+            Precision::Int8Group => WeightFormat::Int8Group,
+            _ => WeightFormat::Bf16,
+        },
     };
-    // A truncated model (opts.layers < LAYERS) leaves out the later layers' tensors.
+    // A truncated model (opts.layers < dims().layers) leaves out the later layers' tensors.
     let in_layers = |n: &str| match n
         .strip_prefix("model.language_model.layers.")
         .and_then(|r| r.split('.').next())

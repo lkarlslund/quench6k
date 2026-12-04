@@ -34,6 +34,36 @@ Not supported: NVFP4 shared experts or FP8 block-scaled MTP experts (e.g.
 [nvidia/Qwen3.8-Flash-Next-NVFP4-QAD](https://huggingface.co/nvidia/Qwen3.8-Flash-Next-NVFP4-QAD)),
 compressed-tensors exports, GGUF.
 
+### Qwen4-35B-A3B
+
+Qwen4-35B-A3B (`qwen4_moe`) is Flash-Next's architecture at a smaller size: 40 layers of hidden size
+2048, 256 routed experts of width 512 with 8 per token plus a shared expert of 512, 16 query heads (2
+key/value heads of 256), 32 GDN value heads (two per key head), HyperConnection rank 256, a PLE table
+of 128-wide rows, one MTP layer. The same engine runs it: `--model` detects it from config.json
+(`model_type`), and the Qwen kernels exist for both sizes.
+
+| Checkpoint | |
+|---|---|
+| [RadixArk/Qwen4-35B-A3B-NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) | ModelOpt NVFP4 routed experts, BF16 elsewhere, BF16 MTP experts (quantized to NVFP4 at load), FP8 PLE table (44 GB) |
+
+Its BF16 projections stay BF16 (`--precision` defaults to the model's profile): quantized to 8 bits as
+for Flash-Next they fail the correctness gate (the gate's references and fixtures are described in
+[DEVELOPMENT.md](DEVELOPMENT.md#correctness)). About 22 GiB go to the GPU; the PLE table (20 GB) stays
+in host memory, memory-mapped. One sequence's attention caches take 22.5 KiB per position in BF16 (10
+attention layers and the MTP layer), so `serve` serves the model's full 1,048,576 positions.
+
+Qwen4 ships its chat encoding as Python code (`encoding_qwen4.py`, a tiktoken tokenizer); the server
+renders conversations with the checkpoint's compatibility template and tokenizer
+(`tokenizer-compat/`), which give the same text and vocabulary. Unlike Qwen's encoder, the flat
+rendering lets message text that spells a control token become that token (as with Flash-Next). The
+template takes `reasoning_effort` xhigh, high (the default with thinking on), low or off; other efforts
+map to the nearest (none and minimal to off, medium to high, max to xhigh), and `enable_thinking: false`
+is off. Tool calls use Flash-Next's format, tool results the `tool` role.
+
+Steering packs, rank-1 adapters and the DFlash drafter are made for Flash-Next's weights and are
+refused for this model; vision (the same tower with a 2048-wide merger output), edits, capture and
+stored contexts work as for Flash-Next.
+
 ### Hy4-flash
 
 Tencent's Hy4-flash (`hy_v4_flash`: 42 layers of gated MLA attention, sliding-window or indexer-selected,

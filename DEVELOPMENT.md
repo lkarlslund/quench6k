@@ -71,6 +71,27 @@ quench6k nemotron score --model $M --fixture out/nemotron-fixtures/* --out out/n
 quench6k gate --fixtures out/nemotron-fixtures --candidates out/nemotron-eng --ref-a ref-bf16 --ref-b ref-fp32
 ```
 
+Qwen4-35B-A3B is gated against `tools/ref/ref.py` on the RadixArk checkpoint, in FP32 on the CPU (one
+layer of weights at a time): reference A with the NVFP4 experts' inputs unquantized (W4A16), reference
+B with the checkpoint's static-scale NVFP4 W4A4 activations (`--act-quant`), the activation precisions
+the engine's decode and prefill paths sit between. The fixtures are the oracle conversations rendered
+with the checkpoint's compatibility template and tokenizer:
+
+```
+Q=/path/to/Qwen4-35B-A3B-NVFP4
+python3 -I tools/ref/qwen4_fixtures.py --model $Q --qwen $SWIFT --out out/qwen4-fixtures
+python3 -I tools/ref/ref.py --model $Q --device cpu --fixture out/qwen4-fixtures/code --out out/qwen4-ref/code-a16
+python3 -I tools/ref/ref.py --model $Q --device cpu --act-quant --fixture out/qwen4-fixtures/code --out out/qwen4-ref/code-a4
+# (each fixture) copy <fixture>-a16 / -a4 into its fixture directory as ref-a16 / ref-a4, then
+quench6k score --model $Q --fixture out/qwen4-fixtures/* --out out/qwen4-eng --decode
+quench6k gate --fixtures out/qwen4-fixtures --candidates out/qwen4-eng --ref-a ref-a16 --ref-b ref-a4
+```
+
+The Qwen kernels are templates over a model shape (`crates/cuda/kernels/qwen_shape.cuh`) instantiated
+for Flash-Next and Qwen4-35B-A3B; a change meant for one model must leave the other's instances
+unchanged. `cargo test -p quench6k-cuda --test qwen4_shape` runs the code paths only Qwen4's shape takes
+(it sets the process's shape, so it is a test binary of its own).
+
 ## Kernel iteration
 
 `quench6k kbench` loads the first few layers only, replays decode steps from a snapshot, checks

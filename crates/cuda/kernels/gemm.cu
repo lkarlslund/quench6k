@@ -9,6 +9,7 @@
 #include <cuda_fp8.h>
 
 #include "mma.cuh"
+#include "qwen_shape.cuh"
 
 namespace {
 
@@ -38,8 +39,9 @@ SQ_DEVICE void store_out<__nv_bfloat16>(__nv_bfloat16* p, float v, bool accumula
 // HyperConnection up-projection with the mix fused into the epilogue (MIX): the CTA's 128 columns are
 // 32 features d0 .. d0 + 31 of each of the 4 streams (warp_n = stream), so
 //   m[t, d] = mean_s sigmoid(u[t, s, d]) * n[t, s, d] * (1 + g[s, d])
-// is reduced in shared memory (streams in order, as hc_mix) without writing u.
-constexpr int HC_D = 2560, HC_S = 4;
+// is reduced in shared memory (streams in order, as hc_mix) without writing u. HC_D: the model's hidden
+// size (template argument of the MIX instances).
+constexpr int HC_S = 4;
 
 struct MixArgs {
     const __nv_bfloat16* n;
@@ -55,7 +57,7 @@ struct BatchArgs {
 
 // BMT x BNT: CTA tile, 128 x 128 (warps 2 x 4 of 64 x 32), 256 x 128 (warps 4 x 2 of 64 x 64: each
 // staged weight tile serves twice the rows, fewer fragment loads per MMA) or 128 x 256.
-template <typename OutT, int WF, bool MIX = false, int STAGES = 3, int BNT = 128, int BMT = 128>
+template <typename OutT, int WF, bool MIX = false, int STAGES = 3, int BNT = 128, int BMT = 128, int HC_D = 2560>
 __global__ void __launch_bounds__(THREADS, BMT * BNT <= 128 * 128 ? 2 : 1) gemm_kernel(const __nv_bfloat16* __restrict__ X, int ldx,
                                                        const void* __restrict__ Wv, int ldw,
                                                        const float* __restrict__ row_scale, OutT* Y, int ldy,
@@ -503,32 +505,35 @@ extern "C" cudaError_t quench6k_gemm_bf16_f32_split(int fmt, const void* X, int 
     SQ_RETURN_LAUNCH();
 }
 
-// HyperConnection up-projection (W [10240, K]) fused with the mix: m [M, 2560] BF16 from
-// z [M, K] BF16, n [M, 10240] BF16 and the optional norm weight g [10240] (see MIX above).
+// HyperConnection up-projection (W [4 D, K]) fused with the mix: m [M, D] BF16 from
+// z [M, K] BF16, n [M, 4 D] BF16 and the optional norm weight g [4 D] (see MIX above).
 extern "C" cudaError_t quench6k_gemm_hc_up_mix(int fmt, const void* X, int ldx, const void* W, int ldw, const float* scale,
                                              const void* n, const void* g, void* m, int M, int K, cudaStream_t stream) {
-    if (K % BK != 0 || ldx % 8 != 0 || ldw % 16 != 0) return cudaErrorInvalidValue;
-    if (M == 0) return cudaSuccess;
-    static bool configured = false;
-    if (!configured) {
-        for (const void* kern : {(const void*)gemm_kernel<float, 0, true, 3>, (const void*)gemm_kernel<float, 3, true, 3>}) {
-            const cudaError_t e = cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)GEMM_SMEM);
-            if (e != cudaSuccess) return e;
+    return sq_with_shape([&](auto sq_shape_) -> cudaError_t {
+        using Q = decltype(sq_shape_);
+        if (K % BK != 0 || ldx % 8 != 0 || ldw % 16 != 0) return cudaErrorInvalidValue;
+        if (M == 0) return cudaSuccess;
+        static bool configured = false;
+        if (!configured) {
+            for (const void* kern : {(const void*)gemm_kernel<float, 0, true, 3, 128, 128, Q::D>, (const void*)gemm_kernel<float, 3, true, 3, 128, 128, Q::D>}) {
+                const cudaError_t e = cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)GEMM_SMEM);
+                if (e != cudaSuccess) return e;
+            }
+            configured = true;
         }
-        configured = true;
-    }
-    const MixArgs mix{static_cast<const __nv_bfloat16*>(n), static_cast<const __nv_bfloat16*>(g), static_cast<__nv_bfloat16*>(m)};
-    const dim3 grid(HC_D / 32, (M + BM - 1) / BM);
-    const __nv_bfloat16* x = static_cast<const __nv_bfloat16*>(X);
-    if (fmt == 3)
-        SQ_CHECK_LAUNCH(sq_launch(gemm_kernel<float, 3, true, 3>, grid, THREADS, GEMM_SMEM, stream, x, ldx, W, ldw, scale, (float*)nullptr, 0, M,
-                                  HC_S * HC_D, K, 1.0f, false, mix, (float*)nullptr, BatchArgs{}));
-    else if (fmt == 0)
-        SQ_CHECK_LAUNCH(sq_launch(gemm_kernel<float, 0, true, 3>, grid, THREADS, GEMM_SMEM, stream, x, ldx, W, ldw, (const float*)nullptr,
-                                  (float*)nullptr, 0, M, HC_S * HC_D, K, 1.0f, false, mix, (float*)nullptr, BatchArgs{}));
-    else
-        return cudaErrorInvalidValue;
-    SQ_RETURN_LAUNCH();
+        const MixArgs mix{static_cast<const __nv_bfloat16*>(n), static_cast<const __nv_bfloat16*>(g), static_cast<__nv_bfloat16*>(m)};
+        const dim3 grid(Q::D / 32, (M + BM - 1) / BM);
+        const __nv_bfloat16* x = static_cast<const __nv_bfloat16*>(X);
+        if (fmt == 3)
+            SQ_CHECK_LAUNCH(sq_launch(gemm_kernel<float, 3, true, 3, 128, 128, Q::D>, grid, THREADS, GEMM_SMEM, stream, x, ldx, W, ldw, scale, (float*)nullptr, 0, M,
+                                      HC_S * Q::D, K, 1.0f, false, mix, (float*)nullptr, BatchArgs{}));
+        else if (fmt == 0)
+            SQ_CHECK_LAUNCH(sq_launch(gemm_kernel<float, 0, true, 3, 128, 128, Q::D>, grid, THREADS, GEMM_SMEM, stream, x, ldx, W, ldw, (const float*)nullptr,
+                                      (float*)nullptr, 0, M, HC_S * Q::D, K, 1.0f, false, mix, (float*)nullptr, BatchArgs{}));
+        else
+            return cudaErrorInvalidValue;
+        SQ_RETURN_LAUNCH();
+    });
 }
 
 // fmt 0: BF16 weights; 3: INT8 weights with an FP32 scale per 64 weights of a row.

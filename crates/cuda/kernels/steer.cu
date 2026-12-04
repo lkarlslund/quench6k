@@ -3,7 +3,7 @@
 // products taken from x_s, optionally rescaled to the norm of x_s. Strength, rank and lane mask are
 // device data; a zero strength, zero rank or masked lane writes nothing.
 
-#include "common.cuh"
+#include "qwen_shape.cuh"
 
 namespace {
 
@@ -57,6 +57,7 @@ extern "C" int quench6k_steer_max_rank() { return MAX_RANK; }
 
 extern "C" cudaError_t quench6k_steer(float* h, int T, const float* directions, const int* ranks, const int* masks,
                                     int norm_preserve, const float* strength, int layer, cudaStream_t st) {
+    SQ_FLASH_NEXT_ONLY();  // Flash-Next sizes
     if (T == 0) return cudaSuccess;
     SQ_CHECK_LAUNCH(sq_launch(steer_kernel, dim3(T, S), THREADS, 0, st, h, directions, ranks, masks, norm_preserve, strength, layer));
     SQ_RETURN_LAUNCH();

@@ -1,6 +1,7 @@
 // Sparse MoE (SPEC §7): routing, expert grouping, NVFP4 grouped GEMM (W4A16) and the combine.
 //
-// A step routes T tokens to 10 experts each: P = 10 T (token, slot) pairs, pair = t * 10 + slot.
+// A step routes T tokens to TOPK experts each (10 of 512 for Flash-Next, 8 of 256 for Qwen4-35B-A3B):
+// P = TOPK T (token, slot) pairs, pair = t * TOPK + slot.
 // Pairs are grouped by expert into "rows" (row order within an expert is arbitrary); every expert
 // GEMM writes one output row per pair, and the combine reads them back in fixed slot order, so the
 // result does not depend on that arbitrary order.
@@ -9,15 +10,16 @@
 #include <cuda_fp8.h>
 
 #include "mma.cuh"
+#include "qwen_shape.cuh"
 #include "variants.cuh"
 #include "wfmt.cuh"
 
 namespace {
 
-constexpr int E = 512, TOPK = 10, D = 2560;
-
 // One warp per token: softmax over 512 router logits, top 10 (ties: lower expert), renormalized.
+template <class M>
 __global__ void route_kernel(const float* __restrict__ logits, int ld, int T, int* top_i, float* top_w) {
+    constexpr int E = M::E, TOPK = M::TOPK;
     pdl_launch_dependents();
     pdl_wait();
     const int t = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32, lane = threadIdx.x & 31;
@@ -78,8 +80,10 @@ __global__ void count_kernel(const int* __restrict__ top_i, int pairs, int* coun
 }
 
 // One block of 512 threads: expert row offsets, and the list of BM-row tiles (expert, first row).
+template <class M>
 __global__ void plan_kernel(const int* __restrict__ counts, int* offsets, int* cursor, int* tile_expert, int* tile_row,
                             int* num_tiles, int bm) {
+    constexpr int E = M::E;
     pdl_launch_dependents();
     pdl_wait();
     __shared__ int s_rows[E], s_tiles[E];
@@ -117,8 +121,10 @@ __global__ void scatter_kernel(const int* __restrict__ top_i, int pairs, int* cu
 }
 
 // xs[pair_row[pair]] = m[pair / 10]
+template <class M>
 __global__ void gather_kernel(const __nv_bfloat16* __restrict__ m, const int* __restrict__ pair_row, int pairs,
                               __nv_bfloat16* xs) {
+    constexpr int TOPK = M::TOPK, D = M::D;
     pdl_launch_dependents();
     pdl_wait();
     const int pair = blockIdx.x;
@@ -268,10 +274,11 @@ __global__ void swiglu_kernel(const float* __restrict__ gate, const float* __res
 }
 
 // y[t, d] = sum_k w[t, k] * Yd[pair_row[t*10+k], d] + sigmoid(sg[t]) * sh[t, d]
-template <typename YT>
+template <class M, typename YT>
 __global__ void combine_kernel(const YT* __restrict__ yd, const int* __restrict__ pair_row,
                                const float* __restrict__ top_w, const float* __restrict__ sg, int ld_sg,
                                const float* __restrict__ sh, float* y) {
+    constexpr int TOPK = M::TOPK, D = M::D;
     pdl_launch_dependents();
     pdl_wait();
     const int t = blockIdx.x;
@@ -286,7 +293,9 @@ __global__ void combine_kernel(const YT* __restrict__ yd, const int* __restrict_
 
 
 // Compacts the experts with at least one routed row into active[0 .. *num_active). One block of 512.
+template <class M>
 __global__ void active_kernel(const int* __restrict__ counts, int* active, int* num_active) {
+    constexpr int E = M::E;
     pdl_launch_dependents();
     pdl_wait();
     __shared__ int s[E];
@@ -304,22 +313,27 @@ __global__ void active_kernel(const int* __restrict__ counts, int* active, int* 
     if (e == E - 1) *num_active = s[e];
 }
 
-constexpr int SMALL_T = 16, SMALL_PAIRS = SMALL_T * TOPK;
+constexpr int SMALL_T = 16;
 // Chained small experts: active[CHAIN_AT + slot] counts the gate/up blocks of that slot that finished.
 constexpr int CHAIN_AT = 256, CHAIN_SLOTS = 256;
 
-// One block of 512 threads for T <= 16 tokens: routing (softmax, top 10, renormalize) and grouping of
-// the pairs by expert. Outputs top_i/top_w [T, 10], offsets [513], pair_row [10 T], row_token [10 T],
-// active [<= 10 T] and num_active.
+// One block of 512 threads for T <= 16 tokens: routing (softmax, top TOPK, renormalize) and grouping of
+// the pairs by expert. Outputs top_i/top_w [T, TOPK], offsets [E + 1], pair_row [TOPK T], row_token
+// [TOPK T], active [<= TOPK T] and num_active.
+template <class M>
 __global__ void __launch_bounds__(512) route_small_kernel(const float* __restrict__ logits, int ld, int T, int* top_i,
                                                           float* top_w, int* offsets, int* pair_row, int* row_token,
                                                           int* active, int* num_active) {
+    constexpr int E = M::E, TOPK = M::TOPK, SMALL_PAIRS = SMALL_T * TOPK;
+    static_assert(E % 32 == 0 && E <= 512 && SMALL_PAIRS <= 512, "one block of 512 threads");
     pdl_launch_dependents();
     pdl_wait();
     __shared__ int s_top[SMALL_PAIRS];
     __shared__ int s_count[E], s_scan[E];
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
-    s_count[tid] = 0;
+    // Threads past E (fewer experts than threads) take no part in the expert scans.
+    const bool expert = E >= 512 || tid < E;
+    if (expert) s_count[tid] = 0;
     // Per-slot completion counters of chained gate/up -> down (moe.chain), after the slots.
     if (tid < CHAIN_SLOTS) active[CHAIN_AT + tid] = 0;
     __syncthreads();
@@ -383,9 +397,9 @@ __global__ void __launch_bounds__(512) route_small_kernel(const float* __restric
         }
     }
     __syncthreads();
-    // Inclusive scans over the 512 experts (counts -> offsets; 0/1 flags -> active list): warp
+    // Inclusive scans over the E experts (counts -> offsets; 0/1 flags -> active list): warp
     // scans, then the warp totals (integer sums: the same results as any scan order).
-    const int c = s_count[tid];
+    const int c = expert ? s_count[tid] : 0;
     const int flag = c > 0;
     __shared__ int s_wc[E / 32], s_wf[E / 32];
     int ic = c, ifl = flag;
@@ -394,7 +408,7 @@ __global__ void __launch_bounds__(512) route_small_kernel(const float* __restric
         const int yc = __shfl_up_sync(0xffffffff, ic, o), yf = __shfl_up_sync(0xffffffff, ifl, o);
         if (lane >= o) ic += yc, ifl += yf;
     }
-    if (lane == 31) s_wc[warp] = ic, s_wf[warp] = ifl;
+    if (lane == 31 && expert) s_wc[warp] = ic, s_wf[warp] = ifl;
     __syncthreads();
     if (warp == 0) {
         int wc = lane < E / 32 ? s_wc[lane] : 0, wf = lane < E / 32 ? s_wf[lane] : 0;
@@ -406,13 +420,15 @@ __global__ void __launch_bounds__(512) route_small_kernel(const float* __restric
         if (lane < E / 32) s_wc[lane] = wc - s_wc[lane], s_wf[lane] = wf - s_wf[lane];  // exclusive
     }
     __syncthreads();
-    ic += s_wc[warp];
-    ifl += s_wf[warp];
-    s_scan[tid] = ic;
-    offsets[tid] = ic - c;
-    if (tid == E - 1) offsets[E] = ic;
-    if (flag) active[ifl - 1] = tid;
-    if (tid == E - 1) *num_active = ifl;
+    if (expert) {
+        ic += s_wc[warp];
+        ifl += s_wf[warp];
+        s_scan[tid] = ic;
+        offsets[tid] = ic - c;
+        if (tid == E - 1) offsets[E] = ic;
+        if (flag) active[ifl - 1] = tid;
+        if (tid == E - 1) *num_active = ifl;
+    }
     __syncthreads();
     // rows: pairs ordered by (expert, token, slot) deterministically
     const int pairs = T * TOPK;
@@ -467,7 +483,7 @@ SQ_DEVICE void chunk_dot(const float* w, const __nv_bfloat16* xrow, float& acc) 
 // x = m[row_token[row]]. grid (640 / 16, active slots). Warp w owns features 2w, 2w + 1 of the block:
 // lanes 0-15 stream the gate rows and lanes 16-31 the up rows, five 32-weight chunks per row per lane,
 // all loads issued before any arithmetic.
-template <int MAXR, int FEAT>
+template <class M, int MAXR, int FEAT>
 __global__ void __launch_bounds__(EW * 32) gate_up_kernel(const __nv_bfloat16* __restrict__ m,
                                                           const int* __restrict__ row_token,
                                                           const uint64_t* __restrict__ gw, const uint64_t* __restrict__ gs,
@@ -475,8 +491,9 @@ __global__ void __launch_bounds__(EW * 32) gate_up_kernel(const __nv_bfloat16* _
                                                           const uint64_t* __restrict__ us, const float* __restrict__ u2,
                                                           const int* __restrict__ offsets, const int* __restrict__ active,
                                                           const int* __restrict__ num_active, __nv_bfloat16* act) {
+    constexpr int D = M::D;
     pdl_wait();
-    constexpr int N = 640, K = D, CHUNKS = K / 32 / 16;
+    constexpr int N = M::EW, K = D, CHUNKS = K / 32 / 16;
     if ((int)blockIdx.y >= *num_active) return;
     const int e = active[blockIdx.y];
     const int r0 = offsets[e], rows = min(offsets[e + 1] - r0, MAXR);
@@ -530,7 +547,7 @@ __global__ void __launch_bounds__(EW * 32) gate_up_kernel(const __nv_bfloat16* _
 // Multi-row variant of gate_up_kernel: half-warp h of warp w owns feature 2w + h and streams both its
 // gate and up rows, so each activation chunk it loads serves two weight rows. Same per-row arithmetic
 // and reduction order as gate_up_kernel (chunk k = (hl + 16 c) * 32; lanes 0..15 sum, gate then up).
-template <int MAXR, bool CHAIN, bool NL1>
+template <class M, int MAXR, bool CHAIN, bool NL1>
 __global__ void __launch_bounds__(EW * 32) gate_up_pair_kernel(const __nv_bfloat16* __restrict__ m,
                                                                const int* __restrict__ row_token,
                                                                const uint64_t* __restrict__ gw,
@@ -540,7 +557,8 @@ __global__ void __launch_bounds__(EW * 32) gate_up_pair_kernel(const __nv_bfloat
                                                                const int* __restrict__ offsets,
                                                                const int* __restrict__ active,
                                                                const int* __restrict__ num_active, __nv_bfloat16* act) {
-    constexpr int N = 640, K = D, CHUNKS = K / 32 / 16;
+    constexpr int D = M::D;
+    constexpr int N = M::EW, K = D, CHUNKS = K / 32 / 16;
     pdl_wait();
     // Chained: the down kernel may start now; its blocks wait on this slot's counter instead.
     if constexpr (CHAIN) pdl_launch_dependents();
@@ -623,14 +641,15 @@ __global__ void __launch_bounds__(EW * 32) gate_up_pair_kernel(const __nv_bfloat
 // each warp owns 8 features with 4 lanes per feature, five 32-weight chunks per lane loaded up front.
 // CHAIN (launched while gate/up runs, see gate_up_pair_kernel): routing is complete, so the block loads
 // its weights at once and then waits until the `parts` gate/up blocks of its slot have finished.
-template <int MAXR, bool CHAIN, bool NL1>
+template <class M, int MAXR, bool CHAIN, bool NL1>
 __global__ void __launch_bounds__(EW * 32) down_kernel(const __nv_bfloat16* __restrict__ act,
                                                        const uint64_t* __restrict__ dw, const uint64_t* __restrict__ ds,
                                                        const float* __restrict__ d2, const int* __restrict__ offsets,
                                                        const int* __restrict__ active, const int* __restrict__ num_active,
                                                        float* yd, int parts) {
+    constexpr int D = M::D;
     if constexpr (!CHAIN) pdl_wait();
-    constexpr int K = 640, CHUNKS = K / 32 / 4;  // 5 chunks per lane
+    constexpr int K = M::EW, CHUNKS = K / 32 / 4;  // 5 chunks per lane (Flash-Next)
     if ((int)blockIdx.y >= *num_active) return;
     const int e = active[blockIdx.y];
     const int r0 = offsets[e], rows = min(offsets[e + 1] - r0, MAXR);
@@ -689,15 +708,16 @@ __global__ void __launch_bounds__(EW * 32) down_kernel(const __nv_bfloat16* __re
 // and the routed combine in the epilogue:
 //   y[t, n] = sum_k w[t, k] * yd[pair_row[t, k], n] + sigmoid(sg[t]) * (down_s[n] . swiglu(t)).
 // One warp per output feature n; K = 640 = 40 chunks of 16, two per lane, loaded before the PDL wait.
-template <WFmt F, int MAXT>
+template <class M, WFmt F, int MAXT>
 __global__ void __launch_bounds__(256) shared_combine_kernel(const float* __restrict__ proj, int ld, int GATE, int UP, int SG, int T,
                                                               const uint8_t* __restrict__ W,
                                                               const float* __restrict__ scale,
                                                               const float* __restrict__ yd,
                                                               const int* __restrict__ pair_row,
                                                               const float* __restrict__ top_w, float* y) {
+    constexpr int TOPK = M::TOPK, D = M::D;
     pdl_launch_dependents();
-    constexpr int K = 640;
+    constexpr int K = M::EW;
     const int lane = threadIdx.x & 31, n = blockIdx.x * 8 + (threadIdx.x >> 5);
     const uint8_t* row = W + (size_t)n * K * elem_bytes<F>();
     Raw16<F> pre[2];
@@ -771,7 +791,9 @@ __global__ void __launch_bounds__(256) shared_combine_kernel(const float* __rest
 
 // Softmax over the 512 router logits and top-10 (ties: lower expert), renormalized; computed by one
 // warp, results in shared memory. Identical in every block that calls it.
+template <class M>
 SQ_DEVICE void route_one(const float* logits, int lane, int* s_top, float* s_w) {
+    constexpr int E = M::E, TOPK = M::TOPK;
     float v[E / 32];
     float mx = -INFINITY;
 #pragma unroll
@@ -822,7 +844,7 @@ SQ_DEVICE void route_one(const float* logits, int lane, int* s_top, float* s_w) 
 // act[slot, n] = silu(gate_e . m) * (up_e . m) for expert e = top[slot]; block (0, 0) publishes
 // top_i/top_w and pair_row[k] = k for the down and combine kernels. EARLY: the dependent kernel may
 // launch right after the routing (down_t1_kernel<true> routes itself and prefetches its weights).
-template <bool EARLY>
+template <class M, bool EARLY>
 __global__ void __launch_bounds__(EW * 32) gate_up_t1_kernel(const __nv_bfloat16* __restrict__ m,
                                                              const float* __restrict__ logits,
                                                              const uint64_t* __restrict__ gw, const uint64_t* __restrict__ gs,
@@ -830,12 +852,13 @@ __global__ void __launch_bounds__(EW * 32) gate_up_t1_kernel(const __nv_bfloat16
                                                              const uint64_t* __restrict__ us, const float* __restrict__ u2,
                                                              int* top_i, float* top_w, int* pair_row,
                                                              __nv_bfloat16* act) {
-    constexpr int N = 640, K = D, CHUNKS = K / 32 / 16, FEAT = 2;
+    constexpr int D = M::D, TOPK = M::TOPK;
+    constexpr int N = M::EW, K = D, CHUNKS = K / 32 / 16, FEAT = 2;
     __shared__ int s_top[TOPK];
     __shared__ float s_w[TOPK];
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, half = lane >> 4, hl = lane & 15;
     pdl_wait();
-    if (warp == 0) route_one(logits, lane, s_top, s_w);
+    if (warp == 0) route_one<M>(logits, lane, s_top, s_w);
     __syncthreads();
     if (EARLY) pdl_launch_dependents();
     if (blockIdx.x == 0 && blockIdx.y == 0 && threadIdx.x < TOPK) {
@@ -883,16 +906,17 @@ __global__ void __launch_bounds__(EW * 32) gate_up_t1_kernel(const __nv_bfloat16
 // grid (2560 / 64, 10 slots): yd[slot, n] = down_e[n] . act[slot] with e = top_i[slot]. PRE: the
 // block routes the token itself from the router logits (final: the gate/up kernel passed its own wait
 // on their producer before launching this one), so the expert's weights load before the wait.
-template <bool PRE>
+template <class M, bool PRE>
 __global__ void __launch_bounds__(EW * 32) down_t1_kernel(const __nv_bfloat16* __restrict__ act,
                                                           const uint64_t* __restrict__ dw, const uint64_t* __restrict__ ds,
                                                           const float* __restrict__ d2, const int* __restrict__ top_i,
                                                           float* yd, const float* __restrict__ logits) {
-    constexpr int K = 640, CHUNKS = K / 32 / 4;
+    constexpr int D = M::D, TOPK = M::TOPK;
+    constexpr int K = M::EW, CHUNKS = K / 32 / 4;
     __shared__ int s_top[TOPK];
     __shared__ float s_w[TOPK];
     if constexpr (PRE) {
-        if (threadIdx.x < 32) route_one(logits, threadIdx.x, s_top, s_w);
+        if (threadIdx.x < 32) route_one<M>(logits, threadIdx.x, s_top, s_w);
         __syncthreads();
     } else {
         pdl_wait();
@@ -929,10 +953,12 @@ __global__ void __launch_bounds__(EW * 32) down_t1_kernel(const __nv_bfloat16* _
 // Dense NVFP4 GEMV for one token over K = 2560: y[n] = scale2 * W[n] . x, W in the checkpoint NVFP4
 // layout (codes [N, 1280], block scales [N, 160]). Used for the drafter's quantized LM head. A warp
 // owns two rows; lanes 0-15 and 16-31 each stream one row, five 32-weight chunks per lane.
+template <class M>
 __global__ void __launch_bounds__(EW * 32) nvfp4_dense_kernel(const __nv_bfloat16* __restrict__ x,
                                                               const uint8_t* __restrict__ codes,
                                                               const uint8_t* __restrict__ scales, const float* scale2,
                                                               float* y, int N) {
+    constexpr int D = M::D;
     constexpr int K = D, CHUNKS = K / 32 / 16;
     pdl_launch_dependents();
     const int lane = threadIdx.x & 31, half = lane >> 4, hl = lane & 15;
@@ -967,29 +993,50 @@ __global__ void __launch_bounds__(EW * 32) nvfp4_dense_kernel(const __nv_bfloat1
 extern "C" int quench6k_moe_tile_rows() { return BM; }
 
 extern "C" cudaError_t quench6k_moe_route(const float* logits, int ld, int T, int* top_i, float* top_w, cudaStream_t st) {
-    if (T == 0) return cudaSuccess;
-    SQ_CHECK_LAUNCH(sq_launch(route_kernel, (T + 7) / 8, 256, 0, st, logits, ld, T, top_i, top_w));
-    SQ_RETURN_LAUNCH();
+    return sq_with_shape([&](auto sq_shape_) -> cudaError_t {
+        using M = decltype(sq_shape_);
+        [[maybe_unused]] constexpr int E = M::E;
+        [[maybe_unused]] constexpr int TOPK = M::TOPK;
+        [[maybe_unused]] constexpr int D = M::D;
+        [[maybe_unused]] constexpr int EWID = M::EW;
+        if (T == 0) return cudaSuccess;
+        SQ_CHECK_LAUNCH(sq_launch(route_kernel<M>, (T + 7) / 8, 256, 0, st, logits, ld, T, top_i, top_w));
+        SQ_RETURN_LAUNCH();
+    });
 }
 
 // Groups the T*10 routed pairs by expert. Scratch: counts/cursor [512], offsets [513],
 // tile_expert/tile_row [max tiles], num_tiles [1], pair_row [T*10].
 extern "C" cudaError_t quench6k_moe_plan(const int* top_i, int T, int* counts, int* cursor, int* offsets, int* tile_expert,
                                        int* tile_row, int* num_tiles, int* pair_row, int tile_rows, cudaStream_t st) {
-    const int pairs = T * TOPK;
-    cudaError_t err = cudaMemsetAsync(counts, 0, E * sizeof(int), st);
-    if (err != cudaSuccess) return err;
-    if (pairs > 0) SQ_CHECK_LAUNCH(sq_launch(count_kernel, (pairs + 255) / 256, 256, 0, st, top_i, pairs, counts));
-    SQ_CHECK_LAUNCH(sq_launch(plan_kernel, 1, E, 0, st, counts, offsets, cursor, tile_expert, tile_row, num_tiles, tile_rows));
-    if (pairs > 0) SQ_CHECK_LAUNCH(sq_launch(scatter_kernel, (pairs + 255) / 256, 256, 0, st, top_i, pairs, cursor, pair_row));
-    SQ_RETURN_LAUNCH();
+    return sq_with_shape([&](auto sq_shape_) -> cudaError_t {
+        using M = decltype(sq_shape_);
+        [[maybe_unused]] constexpr int E = M::E;
+        [[maybe_unused]] constexpr int TOPK = M::TOPK;
+        [[maybe_unused]] constexpr int D = M::D;
+        [[maybe_unused]] constexpr int EWID = M::EW;
+        const int pairs = T * TOPK;
+        cudaError_t err = cudaMemsetAsync(counts, 0, E * sizeof(int), st);
+        if (err != cudaSuccess) return err;
+        if (pairs > 0) SQ_CHECK_LAUNCH(sq_launch(count_kernel, (pairs + 255) / 256, 256, 0, st, top_i, pairs, counts));
+        SQ_CHECK_LAUNCH(sq_launch(plan_kernel<M>, 1, E, 0, st, counts, offsets, cursor, tile_expert, tile_row, num_tiles, tile_rows));
+        if (pairs > 0) SQ_CHECK_LAUNCH(sq_launch(scatter_kernel, (pairs + 255) / 256, 256, 0, st, top_i, pairs, cursor, pair_row));
+        SQ_RETURN_LAUNCH();
+    });
 }
 
 extern "C" cudaError_t quench6k_moe_gather(const void* m, const int* pair_row, int T, void* xs, cudaStream_t st) {
-    if (T == 0) return cudaSuccess;
-    SQ_CHECK_LAUNCH(sq_launch(gather_kernel, T * TOPK, 128, 0, st, static_cast<const __nv_bfloat16*>(m), pair_row, T * TOPK,
-                                            static_cast<__nv_bfloat16*>(xs)));
-    SQ_RETURN_LAUNCH();
+    return sq_with_shape([&](auto sq_shape_) -> cudaError_t {
+        using M = decltype(sq_shape_);
+        [[maybe_unused]] constexpr int E = M::E;
+        [[maybe_unused]] constexpr int TOPK = M::TOPK;
+        [[maybe_unused]] constexpr int D = M::D;
+        [[maybe_unused]] constexpr int EWID = M::EW;
+        if (T == 0) return cudaSuccess;
+        SQ_CHECK_LAUNCH(sq_launch(gather_kernel<M>, T * TOPK, 128, 0, st, static_cast<const __nv_bfloat16*>(m), pair_row, T * TOPK,
+                                                static_cast<__nv_bfloat16*>(xs)));
+        SQ_RETURN_LAUNCH();
+    });
 }
 
 extern "C" cudaError_t quench6k_moe_nvfp4_gemm(const void* xs, const uint64_t* w_ptr, const uint64_t* s_ptr,
@@ -1012,23 +1059,44 @@ extern "C" cudaError_t quench6k_swiglu(const float* gate, const float* up, int l
 
 extern "C" cudaError_t quench6k_moe_combine(const float* yd, const int* pair_row, const float* top_w, const float* sg,
                                           int ld_sg, const float* sh, float* y, int T, cudaStream_t st) {
-    if (T == 0) return cudaSuccess;
-    SQ_CHECK_LAUNCH(sq_launch(combine_kernel<float>, dim3(T, D / 256), 256, 0, st, yd, pair_row, top_w, sg, ld_sg, sh, y));
-    SQ_RETURN_LAUNCH();
+    return sq_with_shape([&](auto sq_shape_) -> cudaError_t {
+        using M = decltype(sq_shape_);
+        [[maybe_unused]] constexpr int E = M::E;
+        [[maybe_unused]] constexpr int TOPK = M::TOPK;
+        [[maybe_unused]] constexpr int D = M::D;
+        [[maybe_unused]] constexpr int EWID = M::EW;
+        if (T == 0) return cudaSuccess;
+        SQ_CHECK_LAUNCH(sq_launch(combine_kernel<M, float>, dim3(T, D / 256), 256, 0, st, yd, pair_row, top_w, sg, ld_sg, sh, y));
+        SQ_RETURN_LAUNCH();
+    });
 }
 
 // As quench6k_moe_combine with BF16 expert outputs.
 extern "C" cudaError_t quench6k_moe_combine_bf16(const void* yd, const int* pair_row, const float* top_w, const float* sg,
                                                int ld_sg, const float* sh, float* y, int T, cudaStream_t st) {
-    if (T == 0) return cudaSuccess;
-    SQ_CHECK_LAUNCH(sq_launch(combine_kernel<__nv_bfloat16>, dim3(T, D / 256), 256, 0, st, static_cast<const __nv_bfloat16*>(yd), pair_row,
-                              top_w, sg, ld_sg, sh, y));
-    SQ_RETURN_LAUNCH();
+    return sq_with_shape([&](auto sq_shape_) -> cudaError_t {
+        using M = decltype(sq_shape_);
+        [[maybe_unused]] constexpr int E = M::E;
+        [[maybe_unused]] constexpr int TOPK = M::TOPK;
+        [[maybe_unused]] constexpr int D = M::D;
+        [[maybe_unused]] constexpr int EWID = M::EW;
+        if (T == 0) return cudaSuccess;
+        SQ_CHECK_LAUNCH(sq_launch(combine_kernel<M, __nv_bfloat16>, dim3(T, D / 256), 256, 0, st, static_cast<const __nv_bfloat16*>(yd), pair_row,
+                                  top_w, sg, ld_sg, sh, y));
+        SQ_RETURN_LAUNCH();
+    });
 }
 
 extern "C" cudaError_t quench6k_moe_active(const int* counts, int* active, int* num_active, cudaStream_t st) {
-    SQ_CHECK_LAUNCH(sq_launch(active_kernel, 1, E, 0, st, counts, active, num_active));
-    SQ_RETURN_LAUNCH();
+    return sq_with_shape([&](auto sq_shape_) -> cudaError_t {
+        using M = decltype(sq_shape_);
+        [[maybe_unused]] constexpr int E = M::E;
+        [[maybe_unused]] constexpr int TOPK = M::TOPK;
+        [[maybe_unused]] constexpr int D = M::D;
+        [[maybe_unused]] constexpr int EWID = M::EW;
+        SQ_CHECK_LAUNCH(sq_launch(active_kernel<M>, 1, E, 0, st, counts, active, num_active));
+        SQ_RETURN_LAUNCH();
+    });
 }
 
 extern "C" int quench6k_moe_small_tokens() { return SMALL_T; }
@@ -1036,9 +1104,16 @@ extern "C" int quench6k_moe_small_tokens() { return SMALL_T; }
 extern "C" cudaError_t quench6k_moe_route_small(const float* logits, int ld, int T, int* top_i, float* top_w, int* offsets,
                                               int* pair_row, int* row_token, int* active, int* num_active,
                                               cudaStream_t st) {
-    if (T == 0 || T > SMALL_T) return T == 0 ? cudaSuccess : cudaErrorInvalidValue;
-    SQ_CHECK_LAUNCH(sq_launch(route_small_kernel, 1, 512, 0, st, logits, ld, T, top_i, top_w, offsets, pair_row, row_token, active, num_active));
-    SQ_RETURN_LAUNCH();
+    return sq_with_shape([&](auto sq_shape_) -> cudaError_t {
+        using M = decltype(sq_shape_);
+        [[maybe_unused]] constexpr int E = M::E;
+        [[maybe_unused]] constexpr int TOPK = M::TOPK;
+        [[maybe_unused]] constexpr int D = M::D;
+        [[maybe_unused]] constexpr int EWID = M::EW;
+        if (T == 0 || T > SMALL_T) return T == 0 ? cudaSuccess : cudaErrorInvalidValue;
+        SQ_CHECK_LAUNCH(sq_launch(route_small_kernel<M>, 1, 512, 0, st, logits, ld, T, top_i, top_w, offsets, pair_row, row_token, active, num_active));
+        SQ_RETURN_LAUNCH();
+    });
 }
 
 // gate/up tables: [codes, scales] u64 x 512 each and weight_scale_2 f32 x 512. T bounds the rows per expert.
@@ -1047,71 +1122,92 @@ extern "C" cudaError_t quench6k_moe_gate_up_small(const void* m, const int* row_
                                                 const uint64_t* us, const float* u2, const int* offsets,
                                                 const int* active, const int* num_active, int max_active, int T,
                                                 void* act, cudaStream_t st) {
-    if (max_active == 0) return cudaSuccess;
-    // Two features per warp, each half-warp streaming one feature's gate and up rows.
-    const dim3 grid(640 / (EW * 2), max_active);
-    const auto* x = static_cast<const __nv_bfloat16*>(m);
-    auto* a = static_cast<__nv_bfloat16*>(act);
-    const bool chain = sq_variant("moe.chain", 1) != 0;
-    const bool nl1 = sq_variant("moe.nl1", 1) != 0;
-#define SQ_GU(R) SQ_CHECK_LAUNCH(sq_launch(chain ? (nl1 ? gate_up_pair_kernel<R, true, true> : gate_up_pair_kernel<R, true, false>) : (nl1 ? gate_up_pair_kernel<R, false, true> : gate_up_pair_kernel<R, false, false>), grid, EW * 32, 0, st, x, row_token, gw, gs, g2, uw, us, u2, offsets, active, num_active, a))
-    // A 5-row instance (kbench rows.gu, full model: -3.5% per 5-row step); exact 3 and 7 measured slower, 6 no faster.
-    const int R = sq_rows(T, "rows.gu", 1 << 5);
-    if (R <= 1) SQ_GU(1);
-    else if (R <= 2) SQ_GU(2);
-    else if (R <= 4) SQ_GU(4);
-    else if (R <= 5) SQ_GU(5);
-    else if (R <= 8) SQ_GU(8);
-    else SQ_GU(16);
-#undef SQ_GU
-    SQ_RETURN_LAUNCH();
+    return sq_with_shape([&](auto sq_shape_) -> cudaError_t {
+        using M = decltype(sq_shape_);
+        [[maybe_unused]] constexpr int E = M::E;
+        [[maybe_unused]] constexpr int TOPK = M::TOPK;
+        [[maybe_unused]] constexpr int D = M::D;
+        [[maybe_unused]] constexpr int EWID = M::EW;
+        if (max_active == 0) return cudaSuccess;
+        // Two features per warp, each half-warp streaming one feature's gate and up rows.
+        const dim3 grid(EWID / (EW * 2), max_active);
+        const auto* x = static_cast<const __nv_bfloat16*>(m);
+        auto* a = static_cast<__nv_bfloat16*>(act);
+        const bool chain = sq_variant("moe.chain", 1) != 0;
+        const bool nl1 = sq_variant("moe.nl1", 1) != 0;
+    #define SQ_GU(R) SQ_CHECK_LAUNCH(sq_launch(chain ? (nl1 ? gate_up_pair_kernel<M, R, true, true> : gate_up_pair_kernel<M, R, true, false>) : (nl1 ? gate_up_pair_kernel<M, R, false, true> : gate_up_pair_kernel<M, R, false, false>), grid, EW * 32, 0, st, x, row_token, gw, gs, g2, uw, us, u2, offsets, active, num_active, a))
+        // A 5-row instance (kbench rows.gu, full model: -3.5% per 5-row step); exact 3 and 7 measured slower, 6 no faster.
+        const int R = sq_rows(T, "rows.gu", 1 << 5);
+        if (R <= 1) SQ_GU(1);
+        else if (R <= 2) SQ_GU(2);
+        else if (R <= 4) SQ_GU(4);
+        else if (R <= 5) SQ_GU(5);
+        else if (R <= 8) SQ_GU(8);
+        else SQ_GU(16);
+    #undef SQ_GU
+        SQ_RETURN_LAUNCH();
+    });
 }
 
 extern "C" cudaError_t quench6k_moe_down_small(const void* act, const uint64_t* dw, const uint64_t* ds, const float* d2,
                                              const int* offsets, const int* active, const int* num_active,
                                              int max_active, int T, float* yd, cudaStream_t st) {
-    if (max_active == 0) return cudaSuccess;
-    const dim3 grid(D / (EW * 8), max_active);
-    const auto* x = static_cast<const __nv_bfloat16*>(act);
-    const bool chain = sq_variant("moe.chain", 1) != 0;
-    const int parts = 640 / (EW * 2);  // gate/up blocks per slot
-    const bool nl1 = sq_variant("moe.nl1", 1) != 0;
-#define SQ_DN(R) SQ_CHECK_LAUNCH(sq_launch(chain ? (nl1 ? down_kernel<R, true, true> : down_kernel<R, true, false>) : (nl1 ? down_kernel<R, false, true> : down_kernel<R, false, false>), grid, EW * 32, 0, st, x, dw, ds, d2, offsets, active, num_active, yd, parts))
-    if (T <= 1) SQ_DN(1);
-    else if (T <= 2) SQ_DN(2);
-    else if (T <= 4) SQ_DN(4);
-    else if (T <= 8) SQ_DN(8);
-    else SQ_DN(16);
-#undef SQ_DN
-    SQ_RETURN_LAUNCH();
+    return sq_with_shape([&](auto sq_shape_) -> cudaError_t {
+        using M = decltype(sq_shape_);
+        [[maybe_unused]] constexpr int E = M::E;
+        [[maybe_unused]] constexpr int TOPK = M::TOPK;
+        [[maybe_unused]] constexpr int D = M::D;
+        [[maybe_unused]] constexpr int EWID = M::EW;
+        if (max_active == 0) return cudaSuccess;
+        const dim3 grid(D / (EW * 8), max_active);
+        const auto* x = static_cast<const __nv_bfloat16*>(act);
+        const bool chain = sq_variant("moe.chain", 1) != 0;
+        const int parts = EWID / (EW * 2);  // gate/up blocks per slot
+        const bool nl1 = sq_variant("moe.nl1", 1) != 0;
+    #define SQ_DN(R) SQ_CHECK_LAUNCH(sq_launch(chain ? (nl1 ? down_kernel<M, R, true, true> : down_kernel<M, R, true, false>) : (nl1 ? down_kernel<M, R, false, true> : down_kernel<M, R, false, false>), grid, EW * 32, 0, st, x, dw, ds, d2, offsets, active, num_active, yd, parts))
+        if (T <= 1) SQ_DN(1);
+        else if (T <= 2) SQ_DN(2);
+        else if (T <= 4) SQ_DN(4);
+        else if (T <= 8) SQ_DN(8);
+        else SQ_DN(16);
+    #undef SQ_DN
+        SQ_RETURN_LAUNCH();
+    });
 }
 
 // fmt 0 BF16, 3 INT8 (scale per 64) or 4 MXFP8 shared-expert down weights [2560, 640].
 extern "C" cudaError_t quench6k_moe_shared_combine(int fmt, const float* proj, int ld, int gate, int up, int sg, int T, const void* w,
                                                  const float* scale, const float* yd, const int* pair_row,
                                                  const float* top_w, float* y, cudaStream_t st) {
-    if (T == 0) return cudaSuccess;
-    if (T > SMALL_T) return cudaErrorInvalidValue;
-    const auto* w8 = static_cast<const uint8_t*>(w);
-#define SQ_SC(FMT, R) SQ_CHECK_LAUNCH(sq_launch(shared_combine_kernel<FMT, R>, D / 8, 256, 0, st, proj, ld, gate, up, sg, T, w8, scale, yd, pair_row, top_w, y))
-#define SQ_SC_T(FMT) \
-    if (T <= 1) SQ_SC(FMT, 1); \
-    else if (T <= 2) SQ_SC(FMT, 2); \
-    else if (T <= 4) SQ_SC(FMT, 4); \
-    else if (T <= 8) SQ_SC(FMT, 8); \
-    else SQ_SC(FMT, 16);
-    if (fmt == 0) {
-        SQ_SC_T(WFmt::BF16)
-    } else if (fmt == 3) {
-        SQ_SC_T(WFmt::INT8G)
-    } else if (fmt == 4) {
-        SQ_SC_T(WFmt::MX8)
-    } else {
-        return cudaErrorInvalidValue;
-    }
-#undef SQ_SC_T
-#undef SQ_SC
-    SQ_RETURN_LAUNCH();
+    return sq_with_shape([&](auto sq_shape_) -> cudaError_t {
+        using M = decltype(sq_shape_);
+        [[maybe_unused]] constexpr int E = M::E;
+        [[maybe_unused]] constexpr int TOPK = M::TOPK;
+        [[maybe_unused]] constexpr int D = M::D;
+        [[maybe_unused]] constexpr int EWID = M::EW;
+        if (T == 0) return cudaSuccess;
+        if (T > SMALL_T) return cudaErrorInvalidValue;
+        const auto* w8 = static_cast<const uint8_t*>(w);
+    #define SQ_SC(FMT, R) SQ_CHECK_LAUNCH(sq_launch(shared_combine_kernel<M, FMT, R>, D / 8, 256, 0, st, proj, ld, gate, up, sg, T, w8, scale, yd, pair_row, top_w, y))
+    #define SQ_SC_T(FMT) \
+        if (T <= 1) SQ_SC(FMT, 1); \
+        else if (T <= 2) SQ_SC(FMT, 2); \
+        else if (T <= 4) SQ_SC(FMT, 4); \
+        else if (T <= 8) SQ_SC(FMT, 8); \
+        else SQ_SC(FMT, 16);
+        if (fmt == 0) {
+            SQ_SC_T(WFmt::BF16)
+        } else if (fmt == 3) {
+            SQ_SC_T(WFmt::INT8G)
+        } else if (fmt == 4) {
+            SQ_SC_T(WFmt::MX8)
+        } else {
+            return cudaErrorInvalidValue;
+        }
+    #undef SQ_SC_T
+    #undef SQ_SC
+        SQ_RETURN_LAUNCH();
+    });
 }
 
 // Single-token MoE experts: routing (from the router logits row) fused into gate/up, then down.
@@ -1120,39 +1216,60 @@ extern "C" cudaError_t quench6k_moe_experts_t1(const void* m, const float* logit
                                             const float* g2, const uint64_t* uw, const uint64_t* us, const float* u2,
                                             const uint64_t* dw, const uint64_t* ds, const float* d2, int* top_i,
                                             float* top_w, int* pair_row, void* act, float* yd, cudaStream_t st) {
-    const auto* mb = static_cast<const __nv_bfloat16*>(m);
-    auto* ab = static_cast<__nv_bfloat16*>(act);
-    // moe.t1_prefetch (kbench variant): the down kernel routes itself and prefetches its weights while
-    // gate/up runs.
-    if (sq_variant("moe.t1_prefetch", 0)) {
-        SQ_CHECK_LAUNCH(sq_launch(gate_up_t1_kernel<true>, dim3(640 / (EW * 2), TOPK), EW * 32, 0, st, mb, logits, gw, gs, g2, uw, us,
-                                  u2, top_i, top_w, pair_row, ab));
-        SQ_CHECK_LAUNCH(sq_launch(down_t1_kernel<true>, dim3(D / (EW * 8), TOPK), EW * 32, 0, st, static_cast<const __nv_bfloat16*>(ab),
-                                  dw, ds, d2, static_cast<const int*>(top_i), yd, logits));
-    } else {
-        SQ_CHECK_LAUNCH(sq_launch(gate_up_t1_kernel<false>, dim3(640 / (EW * 2), TOPK), EW * 32, 0, st, mb, logits, gw, gs, g2, uw, us,
-                                  u2, top_i, top_w, pair_row, ab));
-        SQ_CHECK_LAUNCH(sq_launch(down_t1_kernel<false>, dim3(D / (EW * 8), TOPK), EW * 32, 0, st, static_cast<const __nv_bfloat16*>(ab),
-                                  dw, ds, d2, static_cast<const int*>(top_i), yd, logits));
-    }
-    SQ_RETURN_LAUNCH();
+    return sq_with_shape([&](auto sq_shape_) -> cudaError_t {
+        using M = decltype(sq_shape_);
+        [[maybe_unused]] constexpr int E = M::E;
+        [[maybe_unused]] constexpr int TOPK = M::TOPK;
+        [[maybe_unused]] constexpr int D = M::D;
+        [[maybe_unused]] constexpr int EWID = M::EW;
+        const auto* mb = static_cast<const __nv_bfloat16*>(m);
+        auto* ab = static_cast<__nv_bfloat16*>(act);
+        // moe.t1_prefetch (kbench variant): the down kernel routes itself and prefetches its weights while
+        // gate/up runs.
+        if (sq_variant("moe.t1_prefetch", 0)) {
+            SQ_CHECK_LAUNCH(sq_launch(gate_up_t1_kernel<M, true>, dim3(EWID / (EW * 2), TOPK), EW * 32, 0, st, mb, logits, gw, gs, g2, uw, us,
+                                      u2, top_i, top_w, pair_row, ab));
+            SQ_CHECK_LAUNCH(sq_launch(down_t1_kernel<M, true>, dim3(D / (EW * 8), TOPK), EW * 32, 0, st, static_cast<const __nv_bfloat16*>(ab),
+                                      dw, ds, d2, static_cast<const int*>(top_i), yd, logits));
+        } else {
+            SQ_CHECK_LAUNCH(sq_launch(gate_up_t1_kernel<M, false>, dim3(EWID / (EW * 2), TOPK), EW * 32, 0, st, mb, logits, gw, gs, g2, uw, us,
+                                      u2, top_i, top_w, pair_row, ab));
+            SQ_CHECK_LAUNCH(sq_launch(down_t1_kernel<M, false>, dim3(D / (EW * 8), TOPK), EW * 32, 0, st, static_cast<const __nv_bfloat16*>(ab),
+                                      dw, ds, d2, static_cast<const int*>(top_i), yd, logits));
+        }
+        SQ_RETURN_LAUNCH();
+    });
 }
 
 // The two halves of quench6k_moe_experts_t1, for edits of the activations between them.
 extern "C" cudaError_t quench6k_moe_t1_gate_up(const void* m, const float* logits, const uint64_t* gw, const uint64_t* gs,
                                             const float* g2, const uint64_t* uw, const uint64_t* us, const float* u2,
                                             int* top_i, float* top_w, int* pair_row, void* act, cudaStream_t st) {
-    SQ_CHECK_LAUNCH(sq_launch(gate_up_t1_kernel<false>, dim3(640 / (EW * 2), TOPK), EW * 32, 0, st,
-                              static_cast<const __nv_bfloat16*>(m), logits, gw, gs, g2, uw, us, u2, top_i, top_w, pair_row,
-                              static_cast<__nv_bfloat16*>(act)));
-    SQ_RETURN_LAUNCH();
+    return sq_with_shape([&](auto sq_shape_) -> cudaError_t {
+        using M = decltype(sq_shape_);
+        [[maybe_unused]] constexpr int E = M::E;
+        [[maybe_unused]] constexpr int TOPK = M::TOPK;
+        [[maybe_unused]] constexpr int D = M::D;
+        [[maybe_unused]] constexpr int EWID = M::EW;
+        SQ_CHECK_LAUNCH(sq_launch(gate_up_t1_kernel<M, false>, dim3(EWID / (EW * 2), TOPK), EW * 32, 0, st,
+                                  static_cast<const __nv_bfloat16*>(m), logits, gw, gs, g2, uw, us, u2, top_i, top_w, pair_row,
+                                  static_cast<__nv_bfloat16*>(act)));
+        SQ_RETURN_LAUNCH();
+    });
 }
 
 extern "C" cudaError_t quench6k_moe_t1_down(const void* act, const uint64_t* dw, const uint64_t* ds, const float* d2,
                                          const int* top_i, float* yd, const float* logits, cudaStream_t st) {
-    SQ_CHECK_LAUNCH(sq_launch(down_t1_kernel<false>, dim3(D / (EW * 8), TOPK), EW * 32, 0, st,
-                              static_cast<const __nv_bfloat16*>(act), dw, ds, d2, top_i, yd, logits));
-    SQ_RETURN_LAUNCH();
+    return sq_with_shape([&](auto sq_shape_) -> cudaError_t {
+        using M = decltype(sq_shape_);
+        [[maybe_unused]] constexpr int E = M::E;
+        [[maybe_unused]] constexpr int TOPK = M::TOPK;
+        [[maybe_unused]] constexpr int D = M::D;
+        [[maybe_unused]] constexpr int EWID = M::EW;
+        SQ_CHECK_LAUNCH(sq_launch(down_t1_kernel<M, false>, dim3(D / (EW * 8), TOPK), EW * 32, 0, st,
+                                  static_cast<const __nv_bfloat16*>(act), dw, ds, d2, top_i, yd, logits));
+        SQ_RETURN_LAUNCH();
+    });
 }
 
 namespace {
@@ -1160,10 +1277,15 @@ namespace {
 // ---- draft head shortlist: a 1-bit sketch of the head ranks the vocabulary, the exact NVFP4 rows
 // rescore each slice's best candidates ------------------------------------------------------------
 
-constexpr int SK_GROUPS = D / 64, SK_SLICE = 8192, SK_PICK = 8, SK_ROWS = 1;  // rows per sketch thread
+constexpr int SK_SLICE = 8192, SK_PICK = 8, SK_ROWS = 1;  // rows per sketch thread
+// 64-wide column groups of the head
+template <class M>
+constexpr int SK_GROUPS_OF = M::D / 64;
 
 // masks [group][row]: bit i = (w[row, 64 group + i] >= 0); scales [group][row] = mean |w| of the group.
+template <class M>
 __global__ void build_sketch_kernel(const __nv_bfloat16* __restrict__ w, unsigned long long* masks, __half* scales, int N) {
+    constexpr int D = M::D, SK_GROUPS = SK_GROUPS_OF<M>;
     const size_t item = blockIdx.x * (size_t)blockDim.x + threadIdx.x;
     if (item >= (size_t)N * SK_GROUPS) return;
     const int row = (int)(item % N), g = (int)(item / N);
@@ -1182,9 +1304,11 @@ __global__ void build_sketch_kernel(const __nv_bfloat16* __restrict__ w, unsigne
 // y[row] = sum_g scale_g (2 sum_{bits} x - sum_g x): one row per thread. The block first tabulates,
 // for each group and 4-bit position, the sum of x over each of the 16 bit patterns (40 KB), so a
 // group costs 16 lookups; every lane reads the same 16-entry table at a time (no bank conflicts).
+template <class M>
 __global__ void __launch_bounds__(256) sketch_gemv_kernel(const __nv_bfloat16* __restrict__ x,
                                                           const unsigned long long* __restrict__ masks,
                                                           const __half* __restrict__ scales, float* y, int N) {
+    constexpr int SK_GROUPS = SK_GROUPS_OF<M>;
     pdl_launch_dependents();
     pdl_wait();
     __shared__ float lut[SK_GROUPS * 16][16];  // [group * 16 + nibble position][pattern]
@@ -1233,11 +1357,13 @@ __global__ void __launch_bounds__(256) sketch_gemv_kernel(const __nv_bfloat16* _
 
 // One block per slice of SK_SLICE rows: the SK_PICK best sketch logits, each rescored exactly with its
 // NVFP4 row (one warp per candidate); writes the slice's best (exact logit, row).
+template <class M>
 __global__ void __launch_bounds__(256) draft_pick_kernel(const float* __restrict__ ys, int N,
                                                          const __nv_bfloat16* __restrict__ x,
                                                          const uint8_t* __restrict__ codes,
                                                          const uint8_t* __restrict__ scales, const float* scale2,
                                                          float* best_v, int* best_i, float* all_v, int* all_i) {
+    constexpr int D = M::D;
     pdl_launch_dependents();
     pdl_wait();
     __shared__ float wv[8];
@@ -1450,17 +1576,26 @@ __global__ void draft_final_kernel(const float* __restrict__ best_v, const int* 
 
 }  // namespace
 
-extern "C" size_t quench6k_draft_sketch_bytes(int N) { return (size_t)N * SK_GROUPS * (8 + 2); }
+extern "C" size_t quench6k_draft_sketch_bytes(int N) {
+    return sq_with_shape([&](auto m) { return (size_t)N * SK_GROUPS_OF<decltype(m)> * (8 + 2); });
+}
 extern "C" int quench6k_draft_slices(int N) { return (N + SK_SLICE - 1) / SK_SLICE; }
 extern "C" int quench6k_draft_picks() { return SK_PICK; }
 
 // sketch: quench6k_draft_sketch_bytes(N) bytes (masks, then scales), from the BF16 head w [N, 2560].
 extern "C" cudaError_t quench6k_build_draft_sketch(const void* w, void* sketch, int N, cudaStream_t st) {
-    auto* masks = static_cast<unsigned long long*>(sketch);
-    auto* sc = reinterpret_cast<__half*>(masks + (size_t)N * SK_GROUPS);
-    const size_t items = (size_t)N * SK_GROUPS;
-    build_sketch_kernel<<<(unsigned)((items + 255) / 256), 256, 0, st>>>(static_cast<const __nv_bfloat16*>(w), masks, sc, N);
-    return cudaGetLastError();
+    return sq_with_shape([&](auto sq_shape_) -> cudaError_t {
+        using M = decltype(sq_shape_);
+        [[maybe_unused]] constexpr int E = M::E;
+        [[maybe_unused]] constexpr int TOPK = M::TOPK;
+        [[maybe_unused]] constexpr int D = M::D;
+        [[maybe_unused]] constexpr int EWID = M::EW;
+        auto* masks = static_cast<unsigned long long*>(sketch);
+        auto* sc = reinterpret_cast<__half*>(masks + (size_t)N * SK_GROUPS_OF<M>);
+        const size_t items = (size_t)N * SK_GROUPS_OF<M>;
+        build_sketch_kernel<M><<<(unsigned)((items + 255) / 256), 256, 0, st>>>(static_cast<const __nv_bfloat16*>(w), masks, sc, N);
+        return cudaGetLastError();
+    });
 }
 
 // Draft token for one hidden row x: sketch ranking (logits into ys [N]), per-slice NVFP4 rescoring of
@@ -1468,30 +1603,44 @@ extern "C" cudaError_t quench6k_build_draft_sketch(const void* w, void* sketch, 
 extern "C" cudaError_t quench6k_draft_head_argmax(const void* x, const void* sketch, const void* codes, const void* scales,
                                                 const float* scale2, float* ys, void* pick, int N, int* out, void* params,
                                                 void* q, cudaStream_t st) {
-    if ((N + SK_SLICE - 1) / SK_SLICE * SK_PICK > 32 * 8) return cudaErrorInvalidValue;
-    const auto* xb = static_cast<const __nv_bfloat16*>(x);
-    const auto* masks = static_cast<const unsigned long long*>(sketch);
-    const auto* sc = reinterpret_cast<const __half*>(masks + (size_t)N * SK_GROUPS);
-    const int slices = (N + SK_SLICE - 1) / SK_SLICE;
-    float* bv = static_cast<float*>(pick);
-    int* bi = reinterpret_cast<int*>(bv + slices);
-    float* av = reinterpret_cast<float*>(bi + slices);
-    int* ai = reinterpret_cast<int*>(av + slices * SK_PICK);
-    SQ_CHECK_LAUNCH(sq_launch(sketch_gemv_kernel, (N + 256 * SK_ROWS - 1) / (256 * SK_ROWS), 256, 0, st, xb, masks, sc, ys, N));
-    // Launched without PDL: reading the sketch logits right behind their producer under PDL gave stale
-    // values (the buffer is rewritten for every draft).
-    draft_pick_kernel<<<slices, 256, 0, st>>>(static_cast<const float*>(ys), N, xb, static_cast<const uint8_t*>(codes),
-                                               static_cast<const uint8_t*>(scales), scale2, bv, bi, av, ai);
-    SQ_CHECK_LAUNCH(sq_launch(draft_final_kernel, 1, 32, 0, st, static_cast<const float*>(bv), static_cast<const int*>(bi), slices, out,
-                              static_cast<const float*>(av), static_cast<const int*>(ai), slices * SK_PICK, static_cast<SampleParams*>(params),
-                              static_cast<DraftQ*>(q)));
-    SQ_RETURN_LAUNCH();
+    return sq_with_shape([&](auto sq_shape_) -> cudaError_t {
+        using M = decltype(sq_shape_);
+        [[maybe_unused]] constexpr int E = M::E;
+        [[maybe_unused]] constexpr int TOPK = M::TOPK;
+        [[maybe_unused]] constexpr int D = M::D;
+        [[maybe_unused]] constexpr int EWID = M::EW;
+        if ((N + SK_SLICE - 1) / SK_SLICE * SK_PICK > 32 * 8) return cudaErrorInvalidValue;
+        const auto* xb = static_cast<const __nv_bfloat16*>(x);
+        const auto* masks = static_cast<const unsigned long long*>(sketch);
+        const auto* sc = reinterpret_cast<const __half*>(masks + (size_t)N * SK_GROUPS_OF<M>);
+        const int slices = (N + SK_SLICE - 1) / SK_SLICE;
+        float* bv = static_cast<float*>(pick);
+        int* bi = reinterpret_cast<int*>(bv + slices);
+        float* av = reinterpret_cast<float*>(bi + slices);
+        int* ai = reinterpret_cast<int*>(av + slices * SK_PICK);
+        SQ_CHECK_LAUNCH(sq_launch(sketch_gemv_kernel<M>, (N + 256 * SK_ROWS - 1) / (256 * SK_ROWS), 256, 0, st, xb, masks, sc, ys, N));
+        // Launched without PDL: reading the sketch logits right behind their producer under PDL gave stale
+        // values (the buffer is rewritten for every draft).
+        draft_pick_kernel<M><<<slices, 256, 0, st>>>(static_cast<const float*>(ys), N, xb, static_cast<const uint8_t*>(codes),
+                                                   static_cast<const uint8_t*>(scales), scale2, bv, bi, av, ai);
+        SQ_CHECK_LAUNCH(sq_launch(draft_final_kernel, 1, 32, 0, st, static_cast<const float*>(bv), static_cast<const int*>(bi), slices, out,
+                                  static_cast<const float*>(av), static_cast<const int*>(ai), slices * SK_PICK, static_cast<SampleParams*>(params),
+                                  static_cast<DraftQ*>(q)));
+        SQ_RETURN_LAUNCH();
+    });
 }
 
 extern "C" cudaError_t quench6k_nvfp4_dense_gemv(const void* x, const void* codes, const void* scales, const float* scale2,
                                                float* y, int N, cudaStream_t st) {
-    SQ_CHECK_LAUNCH(sq_launch(nvfp4_dense_kernel, (N + 2 * EW - 1) / (2 * EW), EW * 32, 0, st,
-                              static_cast<const __nv_bfloat16*>(x), static_cast<const uint8_t*>(codes),
-                              static_cast<const uint8_t*>(scales), scale2, y, N));
-    SQ_RETURN_LAUNCH();
+    return sq_with_shape([&](auto sq_shape_) -> cudaError_t {
+        using M = decltype(sq_shape_);
+        [[maybe_unused]] constexpr int E = M::E;
+        [[maybe_unused]] constexpr int TOPK = M::TOPK;
+        [[maybe_unused]] constexpr int D = M::D;
+        [[maybe_unused]] constexpr int EWID = M::EW;
+        SQ_CHECK_LAUNCH(sq_launch(nvfp4_dense_kernel<M>, (N + 2 * EW - 1) / (2 * EW), EW * 32, 0, st,
+                                  static_cast<const __nv_bfloat16*>(x), static_cast<const uint8_t*>(codes),
+                                  static_cast<const uint8_t*>(scales), scale2, y, N));
+        SQ_RETURN_LAUNCH();
+    });
 }

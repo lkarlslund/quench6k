@@ -32,13 +32,15 @@ agents and chat clients work against it unchanged.
 | Model | Checkpoint | Context on 96 GB | One request | Eight at once |
 |---|---|---|---|---|
 | **Qwen3.8 Flash-Next** 125B-A6B | NVFP4: [nvidia FP4-Local](https://huggingface.co/nvidia/Qwen3.8-Flash-Next-FP4-Local), [RadixArk](https://huggingface.co/RadixArk/Qwen3.8-Flash-Next-NVFP4), [Swift 1.5](https://huggingface.co/ukisai/Swift-1.5-Qwen3.8-Flash-Next-NVFP4) | 262,144 | 530-573 tok/s decode, 12-15K tok/s prefill | 8 slots (two at once: 418 tok/s greedy) |
+| **Qwen4-35B-A3B** | NVFP4: [RadixArk](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) | 1,048,576 | 206-227 tok/s decode, 362-437 with MTP; 21-26K tok/s prefill | 1,051 tok/s |
 | **Inkling 2 Mini** | [thinkingmachines/Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) | 1,048,576 | ~400 tok/s | 750-770 tok/s |
 | **Hy4-flash** | [Avifenesh/Hy4-flash-NVFP4](https://huggingface.co/Avifenesh/Hy4-flash-NVFP4) | 198,656 | 126 tok/s | 366 tok/s |
 | **Nemotron 3 Super** 120B-A12B and its Danish finetune **Munin 2.0** | NVFP4: [nvidia](https://huggingface.co/nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-NVFP4), [Munin 2.0](https://huggingface.co/danish-foundation-models/munin-2.0-nvfp4) | 262,144 | 107-130 tok/s, 179-247 with MTP drafts; prefill 4.0-7.7K tok/s | 421 tok/s, 521 with drafts |
 | **Recursive Flint** 40B-A2.5B, 1.0 and 1.1 | NVFP4: [1.0 GGUF](https://huggingface.co/RecursiveSI/flint-nvfp4-gguf), [1.1](https://huggingface.co/RecursiveSI/flint-v1.1-nvfp4) | 262,144 | 543 tok/s | 1,588 tok/s |
 
 At the card's stock 600 W. Nemotron and Munin: greedy decoding after 512 to 260K tokens of corpus text, eight at once at 8K ([BENCHMARK.md](BENCHMARK.md#nemotron-3-super--munin-20)). Qwen: one request, sampled, FP8 KV cache, 8K to 256K of context
-([BENCHMARK.md](BENCHMARK.md)). The others: served greedy requests with ~1K-token prompts, decode
+([BENCHMARK.md](BENCHMARK.md)). Qwen4-35B-A3B: one request, greedy, 512 to 260K of context; eight at once
+in speculative group rounds ([BENCHMARK.md](BENCHMARK.md#qwen4-35b-a3b)). The others: served greedy requests with ~1K-token prompts, decode
 tokens per second summed over the requests. Hy4-flash keeps its 63 GB of Engram tables in host memory
 (page cache). Checkpoint details and limits: [DOCS.md](DOCS.md#checkpoints).
 

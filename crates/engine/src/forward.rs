@@ -27,23 +27,14 @@ fn dup(name: &str) -> bool {
         == Some(name)
 }
 
-use crate::model::{
-    Block, D, EOS, EXPERT_WIDTH, EXPERTS, H, HC_RANK, Hc, LAYERS, Linear, Model, Proj, S, TOP_K,
-    VOCAB, is_attention,
-};
+use crate::model::{Block, EOS, GDN_DIM, Hc, Linear, Model, Proj, S, VOCAB, dims, is_attention};
 
-const QSA_HEADS: usize = 24;
+// Sizes both models share; the others are in `dims()`.
 const QSA_KV: usize = 2;
 const QSA_DIM: usize = 256;
 const INDEX_DIM: usize = 128;
 const TOP_GROUPS: usize = 512;
-const GDN_CONV: usize = 10240;
-const GDN_HEADS: usize = 48;
-const GDN_DIM: usize = 128;
-const GDN_Z: usize = GDN_HEADS * GDN_DIM;
 const PLE_HIST: usize = 9;
-/// Widest projection group: GDN in_proj (10240 + 6144 + 48 + 48).
-const PROJ_WIDTH: usize = GDN_CONV + GDN_Z + 2 * GDN_HEADS;
 
 /// An attention cache, position-indexed up to the sequence's capacity. Its buffers are backed by
 /// device memory only for the positions in use (see [`SequenceState::ensure_kv`]).
@@ -172,17 +163,17 @@ impl SequenceState {
                 fp8,
             })
         };
-        let mut qsa = Vec::with_capacity(LAYERS);
-        let mut gdn = Vec::with_capacity(LAYERS);
-        for layer in 0..LAYERS {
+        let mut qsa = Vec::with_capacity(dims().layers);
+        let mut gdn = Vec::with_capacity(dims().layers);
+        for layer in 0..dims().layers {
             if is_attention(layer) {
                 qsa.push(Some(qsa_cache()?));
                 gdn.push(None);
             } else {
                 qsa.push(None);
                 gdn.push(Some(GdnState {
-                    conv: DeviceBuffer::zeroed((3 * GDN_CONV + k::gdn_conv_tickets()) * 4)?,
-                    recurrent: DeviceBuffer::zeroed(GDN_HEADS * GDN_DIM * GDN_DIM * 4)?,
+                    conv: DeviceBuffer::zeroed((3 * dims().gdn_conv() + k::gdn_conv_tickets()) * 4)?,
+                    recurrent: DeviceBuffer::zeroed(dims().gdn_heads * GDN_DIM * GDN_DIM * 4)?,
                 }));
             }
         }
@@ -192,12 +183,12 @@ impl SequenceState {
             pos3: DeviceBuffer::new(capacity * 3 * 4)?,
             qsa,
             gdn,
-            ple_conv: DeviceBuffer::zeroed(PLE_HIST * H * 4)?,
+            ple_conv: DeviceBuffer::zeroed(PLE_HIST * dims().h * 4)?,
             mtp_qsa: if mtp { Some(qsa_cache()?) } else { None },
             spec: if mtp {
                 Some(Spec {
                     ctl: DeviceBuffer::zeroed(8)?,
-                    gdn_rec: (0..LAYERS)
+                    gdn_rec: (0..dims().layers)
                         .map(|l| {
                             if is_attention(l) {
                                 Ok(None)
@@ -505,8 +496,8 @@ impl Workspace {
 
     pub fn new(max_tokens: usize, capacity: usize) -> Result<Self> {
         let t = max_tokens;
-        let pairs = t * TOP_K;
-        let max_tiles = pairs.div_ceil(k::moe_tile_rows()) + EXPERTS;
+        let pairs = t * dims().top_k;
+        let max_tiles = pairs.div_ceil(k::moe_tile_rows()) + dims().experts;
         let score_cols = (capacity / 4).max(TOP_GROUPS).div_ceil(64) * 64;
         let mut bufs = Vec::new();
         let mut alloc = |bytes: usize| -> Result<u64> {
@@ -523,62 +514,63 @@ impl Workspace {
             taps: None,
             dflash: None,
             score_cols,
-            h: alloc(t * H * 4)?,
-            proj: alloc(t * PROJ_WIDTH * 4)?,
-            n: alloc(t * H * 2)?,
-            low_bf: alloc(t * HC_RANK * 2)?,
-            up: alloc(t * H * 4)?,
+            h: alloc(t * dims().h * 4)?,
+            proj: alloc(t * dims().proj_width() * 4)?,
+            n: alloc(t * dims().h * 2)?,
+            low_bf: alloc(t * dims().hc_rank * 2)?,
+            up: alloc(t * dims().h * 4)?,
             inj: alloc(t * S * 4)?,
-            m: alloc(t * D * 2)?,
-            y: alloc(t * D * 4)?,
-            conv: alloc(t * GDN_CONV * 4)?,
-            beta: alloc(t * GDN_HEADS * 4)?,
-            g: alloc(t * GDN_HEADS * 4)?,
+            m: alloc(t * dims().d * 2)?,
+            y: alloc(t * dims().d * 4)?,
+            conv: alloc(t * dims().gdn_conv() * 4)?,
+            beta: alloc(t * dims().gdn_heads * 4)?,
+            g: alloc(t * dims().gdn_heads * 4)?,
             gdn_chunks: alloc(if t >= 64 {
                 k::gdn_chunk_scratch_floats(t).max(k::gdn_tc_scratch_floats(t)) * 4
             } else {
                 4
             })?,
-            o: alloc(t * GDN_Z * 4)?,
-            o_bf: alloc(t * GDN_Z * 2)?,
-            q: alloc(t * QSA_HEADS * QSA_DIM * 4)?,
+            o: alloc(t * dims().gdn_z() * 4)?,
+            o_bf: alloc(t * dims().gdn_z() * 2)?,
+            q: alloc(t * dims().qsa_heads * QSA_DIM * 4)?,
             iq: alloc(t * 4 * INDEX_DIM * 4)?,
             scores: alloc(t * score_cols * 4)?,
             sel: alloc(t * TOP_GROUPS * 4)?,
-            att: alloc(t * QSA_HEADS * QSA_DIM * 2)?,
+            att: alloc(t * dims().qsa_heads * QSA_DIM * 2)?,
             top_i: alloc(pairs * 4)?,
             top_w: alloc(pairs * 4)?,
-            counts: alloc(EXPERTS * 4)?,
-            cursor: alloc(EXPERTS * 4)?,
-            offsets: alloc((EXPERTS + 1) * 4)?,
+            counts: alloc(dims().experts * 4)?,
+            cursor: alloc(dims().experts * 4)?,
+            offsets: alloc((dims().experts + 1) * 4)?,
             tile_expert: alloc(max_tiles * 4)?,
             tile_row: alloc(max_tiles * 4)?,
             num_tiles: alloc(4)?,
             pair_row: alloc(pairs * 4)?,
-            xs: alloc(pairs * D * 2)?,
-            eg: alloc(pairs * EXPERT_WIDTH * 4)?,
-            eu: alloc(pairs * EXPERT_WIDTH * 4)?,
-            act: alloc(pairs * EXPERT_WIDTH * 2)?,
-            yd: alloc(pairs * D * 4)?,
-            sact: alloc(t * EXPERT_WIDTH * 2)?,
-            sh: alloc(t * D * 4)?,
-            kp: alloc(t * H * 4)?,
-            pv: alloc(t * D * 4)?,
-            gv: alloc(t * H * 4)?,
-            xn: alloc(t * H * 4)?,
-            out: alloc(t * D * 2)?,
+            xs: alloc(pairs * dims().d * 2)?,
+            eg: alloc(pairs * dims().expert_width * 4)?,
+            eu: alloc(pairs * dims().expert_width * 4)?,
+            act: alloc(pairs * dims().expert_width * 2)?,
+            yd: alloc(pairs * dims().d * 4)?,
+            sact: alloc(t * dims().expert_width * 2)?,
+            sh: alloc(t * dims().d * 4)?,
+            kp: alloc(t * dims().h * 4)?,
+            pv: alloc(t * dims().d * 4)?,
+            gv: alloc(t * dims().h * 4)?,
+            xn: alloc(t * dims().h * 4)?,
+            out: alloc(t * dims().d * 2)?,
             partial: alloc(PARTIAL_FLOATS * 4)?,
-            xq: alloc((t * MX8_MAX_K).div_ceil(256) * 256 + t * MX8_MAX_K / 32)?,
-            xq_bytes: t * MX8_MAX_K,
-            active: alloc(EXPERTS * 4)?,
+            xq: alloc((t * mx8_max_k()).div_ceil(256) * 256 + t * mx8_max_k() / 32)?,
+            xq_bytes: t * mx8_max_k(),
+            // The active-expert list, then the chained small-batch MoE counters at 256 .. 512 (moe.cu CHAIN_AT).
+            active: alloc(dims().experts.max(512) * 4)?,
             num_active: alloc(4)?,
-            row_token: alloc(k::moe_small_tokens() * TOP_K * 4)?,
+            row_token: alloc(k::moe_small_tokens() * dims().top_k * 4)?,
             hc_r: alloc(t * S * 4)?,
-            e_bf: alloc(t * D * 2)?,
+            e_bf: alloc(t * dims().d * 2)?,
             ones: alloc(t * S * 4)?,
             mtp_step: alloc(StepLayout::new(t).ple)?,
             mtp_step_host: PinnedBuffer::new(StepLayout::new(t).ple)?,
-            mtp_hin: alloc(t * H * 4)?,
+            mtp_hin: alloc(t * dims().h * 4)?,
             inj2: alloc(t * S * 4)?,
             hc_scratch: alloc(k::hc_small_scratch_floats(16) * 4)?,
             att_part: alloc(k::qsa_split_floats(k::gemv_max_m()) * 4)?,
@@ -613,7 +605,7 @@ impl Workspace {
     }
 
     fn max_tiles(&self) -> usize {
-        (self.max_tokens * TOP_K).div_ceil(k::moe_tile_rows()) + EXPERTS
+        (self.max_tokens * dims().top_k).div_ceil(k::moe_tile_rows()) + dims().experts
     }
 }
 
@@ -714,10 +706,9 @@ const SMS: usize = 188;
 
 /// The largest K of a projection that may be MXFP8 (checkpoints that store the attention and GDN output
 /// projections in it): the size of the workspace's quantized-activation buffer per row.
-const MX8_MAX_K: usize = {
-    let a = if D > GDN_Z { D } else { GDN_Z };
-    if a > QSA_HEADS * QSA_DIM { a } else { QSA_HEADS * QSA_DIM }
-};
+fn mx8_max_k() -> usize {
+    dims().d.max(dims().gdn_z()).max(dims().qsa_heads * QSA_DIM)
+}
 
 fn linear(s: &Stream, ws: &Workspace, x: u64, w: &Linear, y: u64, t: usize) -> Result<()> {
     linear_ws(s, ws, x, w.k, w, y, w.n, t)
@@ -829,7 +820,7 @@ fn hyper_connection(
             (None, None) => op!(prof, "hc norm", s, k::grouped_rmsnorm(s, ws.h, 0, ws.n, t)),
         }
         if t > k::gemv_max_m() && fake_set("hc") {
-            k::fake_mxfp8(s, ws.n, t, H, H)?;
+            k::fake_mxfp8(s, ws.n, t, dims().h, dims().h)?;
         }
         op!(
             prof,
@@ -897,9 +888,9 @@ fn hyper_connection_small(
         };
         k::hc_small(
             s,
-            at(ws.h, H * 4),
+            at(ws.h, dims().h * 4),
             m.min(t - r0),
-            at(y, D * 4),
+            at(y, dims().d * 4),
             at(inj_prev, S * 4),
             down,
             inject,
@@ -909,7 +900,7 @@ fn hyper_connection_small(
             ws.low_bf,
             ws.hc_r,
             at(inj_out, S * 4),
-            at(out, D * 2),
+            at(out, dims().d * 2),
         )?;
     }
     Ok(())
@@ -980,36 +971,62 @@ pub fn ple_rows(
 }
 
 /// Where to record activations: the token at absolute position `pos`, into `buf`
-/// ([`CaptureLayout::BYTES`] per layer, 48 layers).
+/// ([`CaptureLayout::bytes`] per layer, one per layer).
 #[derive(Clone, Copy, Debug)]
 pub struct CaptureTarget {
     pub pos: usize,
     pub buf: u64,
 }
 
-/// Per-layer record of an activation capture (byte offsets): the pre-mix lane state (F32 [4, 2560],
-/// before the attention-input HyperConnection), the mixed block input (BF16 [2560]), the attention or
-/// GDN block output (F32 [2560]), the MoE output (F32 [2560]), the router logits (F32 [512]) and the
-/// routed experts (I32 [10]) with their weights (F32 [10]). Then, for inspection: the injection
-/// weights of the block and MoE outputs (F32 [4] each) and, in single-token steps only, each routed
-/// expert's output (F32 [10, 2560], before its routing weight) and activations (BF16 [10, 640]), and
-/// the shared expert's gate and up projections and gate logit (F32 [640], [640], [1]).
+/// Per-layer record of an activation capture (byte offsets; D hidden size, E experts, K routed per token,
+/// W expert width): the pre-mix lane state (F32 [4, D], before the attention-input HyperConnection), the
+/// mixed block input (BF16 [D]), the attention or GDN block output (F32 [D]), the MoE output (F32 [D]),
+/// the router logits (F32 [E]) and the routed experts (I32 [K]) with their weights (F32 [K]). Then, for
+/// inspection: the injection weights of the block and MoE outputs (F32 [4] each) and, in single-token
+/// steps only, each routed expert's output (F32 [K, D], before its routing weight) and activations
+/// (BF16 [K, W]), and the shared expert's gate and up projections and gate logit (F32 [W], [W], [1]).
 pub struct CaptureLayout;
 
 impl CaptureLayout {
-    pub const PREMIX: usize = 0;
-    pub const MIX: usize = Self::PREMIX + H * 4;
-    pub const BLOCK: usize = Self::MIX + D * 2;
-    pub const MOE: usize = Self::BLOCK + D * 4;
-    pub const ROUTER: usize = Self::MOE + D * 4;
-    pub const TOP_I: usize = Self::ROUTER + EXPERTS * 4;
-    pub const TOP_W: usize = Self::TOP_I + TOP_K * 4;
-    pub const INJ_ATTN: usize = Self::TOP_W + TOP_K * 4;
-    pub const INJ_MLP: usize = Self::INJ_ATTN + S * 4;
-    pub const YD: usize = Self::INJ_MLP + S * 4;
-    pub const ACT: usize = Self::YD + TOP_K * D * 4;
-    pub const SHARED: usize = Self::ACT + TOP_K * EXPERT_WIDTH * 2;
-    pub const BYTES: usize = Self::SHARED + (2 * EXPERT_WIDTH + 1) * 4;
+    pub fn premix() -> usize {
+        0
+    }
+    pub fn mix() -> usize {
+        Self::premix() + dims().h * 4
+    }
+    pub fn block() -> usize {
+        Self::mix() + dims().d * 2
+    }
+    pub fn moe() -> usize {
+        Self::block() + dims().d * 4
+    }
+    pub fn router() -> usize {
+        Self::moe() + dims().d * 4
+    }
+    pub fn top_i() -> usize {
+        Self::router() + dims().experts * 4
+    }
+    pub fn top_w() -> usize {
+        Self::top_i() + dims().top_k * 4
+    }
+    pub fn inj_attn() -> usize {
+        Self::top_w() + dims().top_k * 4
+    }
+    pub fn inj_mlp() -> usize {
+        Self::inj_attn() + S * 4
+    }
+    pub fn yd() -> usize {
+        Self::inj_mlp() + S * 4
+    }
+    pub fn act() -> usize {
+        Self::yd() + dims().top_k * dims().d * 4
+    }
+    pub fn shared() -> usize {
+        Self::act() + dims().top_k * dims().expert_width * 2
+    }
+    pub fn bytes() -> usize {
+        Self::shared() + (2 * dims().expert_width + 1) * 4
+    }
 }
 
 /// Byte offsets inside the step block: [start: i32 | pad][tokens: i32 x max][pos3: i32 x 3 x max][PLE rows: BF16 x D x max].
@@ -1038,13 +1055,13 @@ impl StepLayout {
             tokens,
             pos,
             ple,
-            bytes: ple + 2 * D * max_tokens,
+            bytes: ple + 2 * dims().d * max_tokens,
         }
     }
 
     /// Bytes to transfer for a step of `t` tokens.
     fn used(&self, t: usize) -> usize {
-        self.ple + 2 * D * t
+        self.ple + 2 * dims().d * t
     }
 }
 
@@ -1102,7 +1119,7 @@ pub fn prepare_ple(
     t: usize,
 ) -> Result<usize> {
     let layout = StepLayout::new(t);
-    let region = &mut ws.step_host.as_mut_slice()[layout.ple..layout.ple + 2 * D * t];
+    let region = &mut ws.step_host.as_mut_slice()[layout.ple..layout.ple + 2 * dims().d * t];
     gather_ple(model, state, t, 0, region);
     Ok(layout.used(t))
 }
@@ -1113,7 +1130,7 @@ fn gather_ple(model: &Model, state: &SequenceState, t: usize, j0: usize, out: &m
     let start = state.len() - t;
     let ple = model.layers[1].ple.as_ref().expect("layer 1 has PLE");
     let gather = |j0: usize, out: &mut [u8]| {
-        let n = out.len() / (2 * D);
+        let n = out.len() / (2 * dims().d);
         let row_ids: Vec<[usize; 16]> = (j0..j0 + n)
             .map(|j| {
                 ple_rows(
@@ -1130,24 +1147,24 @@ fn gather_ple(model: &Model, state: &SequenceState, t: usize, j0: usize, out: &m
                 model.ple_table.prefetch(r);
             }
         }
-        let mut rows = Vec::with_capacity(D);
+        let mut rows = Vec::with_capacity(dims().d);
         for (j, ids) in row_ids.iter().enumerate() {
             rows.clear();
             for &r in ids {
                 model.ple_table.gather(r, &mut rows);
             }
-            let o = 2 * D * j;
+            let o = 2 * dims().d * j;
             for (d, v) in rows.iter().enumerate() {
                 out[o + 2 * d..o + 2 * d + 2].copy_from_slice(&v.to_le_bytes());
             }
         }
     };
     const THREADS: usize = 16;
-    let n = out.len() / (2 * D);
+    let n = out.len() / (2 * dims().d);
     if n >= 256 {
         let per = n.div_ceil(THREADS);
         std::thread::scope(|sc| {
-            for (i, part) in out.chunks_mut(2 * D * per).enumerate() {
+            for (i, part) in out.chunks_mut(2 * dims().d * per).enumerate() {
                 let gather = &gather;
                 sc.spawn(move || gather(j0 + i * per, part));
             }
@@ -1166,7 +1183,7 @@ fn upload_ple(model: &Model, state: &SequenceState, ws: &mut Workspace, t: usize
     let host = ws.step_host.as_mut_slice();
     for j0 in (0..t).step_by(PIECE) {
         let n = PIECE.min(t - j0);
-        let (o, len) = (layout.ple + 2 * D * j0, 2 * D * n);
+        let (o, len) = (layout.ple + 2 * dims().d * j0, 2 * dims().d * n);
         gather_ple(model, state, t, j0, &mut host[o..o + len]);
         unsafe {
             ws.side
@@ -1192,7 +1209,7 @@ pub fn prepare_batch(
     );
     let layout = StepLayout::new(b);
     let ple = model.layers[1].ple.as_ref().expect("layer 1 has PLE");
-    let mut rows = Vec::with_capacity(D);
+    let mut rows = Vec::with_capacity(dims().d);
     for (j, (st, &tok)) in states.iter_mut().zip(tokens).enumerate() {
         let p = st.len();
         ensure!(
@@ -1214,7 +1231,7 @@ pub fn prepare_batch(
         for &r in &ids {
             model.ple_table.gather(r, &mut rows);
         }
-        let o = layout.ple + 2 * D * j;
+        let o = layout.ple + 2 * dims().d * j;
         for (d, v) in rows.iter().enumerate() {
             block[o + 2 * d..o + 2 * d + 2].copy_from_slice(&v.to_le_bytes());
         }
@@ -1414,13 +1431,13 @@ pub fn prepare_segments_ple(
     let layout = StepLayout::new(t);
     let mut r = 0;
     for (st, &n) in states.iter().zip(rows) {
-        let o = layout.ple + 2 * D * r;
+        let o = layout.ple + 2 * dims().d * r;
         gather_ple(
             model,
             st,
             n,
             0,
-            &mut ws.step_host.as_mut_slice()[o..o + 2 * D * n],
+            &mut ws.step_host.as_mut_slice()[o..o + 2 * dims().d * n],
         );
         r += n;
     }
@@ -1664,9 +1681,9 @@ pub fn forward_part(
                     .ok_or_else(|| anyhow::anyhow!("image span at {} was not encoded", sp.start))?;
                 k::embed_rows(
                     s,
-                    emb.addr() + ((sp.row + a - sp.start) * D * 4) as u64,
+                    emb.addr() + ((sp.row + a - sp.start) * dims().d * 4) as u64,
                     b - a,
-                    ws.h + ((a - first) * H * 4) as u64,
+                    ws.h + ((a - first) * dims().h * 4) as u64,
                 )?;
             }
         }
@@ -1882,7 +1899,7 @@ fn adapt(
                         ldx,
                         crate::adapter::K,
                         g.rows,
-                        ws.y + (r * D * 4) as u64,
+                        ws.y + (r * dims().d * 4) as u64,
                         a.addr(),
                         b.addr(),
                         g.state.adapter_scale.addr()
@@ -1941,7 +1958,7 @@ pub fn final_gates(model: &Model, ws: &Workspace, s: &Stream) -> Result<Vec<f32>
     project(s, ws, ws.n, &hc.down, ws.proj, 1)?;
     k::hc_act(s, ws.proj, hc.down.n, ws.low_bf, 0, 1)?;
     linear(s, ws, ws.low_bf, &hc.up, ws.up, 1)?;
-    s.download(ws.up, H)
+    s.download(ws.up, dims().h)
 }
 
 /// One decoder layer (SPEC §3) over the step's tokens, with the layer's own GDN or QSA state.
@@ -1976,7 +1993,7 @@ fn layer_forward(
             prof,
             "dflash_tap",
             s,
-            k::dflash_tap(s, ws.h + (tp.first * H * 4) as u64, tp.rows, tp.buf, j)
+            k::dflash_tap(s, ws.h + (tp.first * dims().h * 4) as u64, tp.rows, tp.buf, j)
         );
     }
     if let Some(ple) = &layer.ple {
@@ -2031,7 +2048,7 @@ fn layer_forward(
             Some(segs) => {
                 let mut r = 0;
                 for g in segs {
-                    let row = (r * H * 4) as u64;
+                    let row = (r * dims().h * 4) as u64;
                     let spec = g.defer.map(|defer| {
                         let sp = g
                             .state
@@ -2068,7 +2085,7 @@ fn layer_forward(
     // Steering at the attention-input pre-mix point: the pending block output is committed first
     // (the same FMA the HC kernels would apply), so a zero strength leaves every value unchanged.
     if let Some((dirs, ranks, masks, norm_preserve, strength)) =
-        ctx.steer.filter(|_| index < LAYERS)
+        ctx.steer.filter(|_| index < dims().layers)
     {
         carry.materialize(s, ws, t)?;
         if let Some(y) = carry.pending.take() {
@@ -2105,7 +2122,7 @@ fn layer_forward(
                         s,
                         k::steer(
                             s,
-                            ws.h + (r * H * 4) as u64,
+                            ws.h + (r * dims().h * 4) as u64,
                             g.rows,
                             dirs,
                             ranks,
@@ -2122,8 +2139,8 @@ fn layer_forward(
     }
     let rec = ctx
         .capture
-        .filter(|_| index < LAYERS)
-        .map(|(buf, row)| (buf + (index * CaptureLayout::BYTES) as u64, row));
+        .filter(|_| index < dims().layers)
+        .map(|(buf, row)| (buf + (index * CaptureLayout::bytes()) as u64, row));
     if let Some((buf, row)) = rec {
         carry.materialize(s, ws, t)?;
         if let Some(y) = carry.pending.take() {
@@ -2135,9 +2152,9 @@ fn layer_forward(
             );
         }
         s.copy_d2d(
-            buf + CaptureLayout::PREMIX as u64,
-            ws.h + (row * H * 4) as u64,
-            H * 4,
+            buf + CaptureLayout::premix() as u64,
+            ws.h + (row * dims().h * 4) as u64,
+            dims().h * 4,
         )?;
     }
     if small {
@@ -2170,12 +2187,12 @@ fn layer_forward(
     }
     if let Some((buf, row)) = rec {
         s.copy_d2d(
-            buf + CaptureLayout::MIX as u64,
-            ws.m + (row * D * 2) as u64,
-            D * 2,
+            buf + CaptureLayout::mix() as u64,
+            ws.m + (row * dims().d * 2) as u64,
+            dims().d * 2,
         )?;
         s.copy_d2d(
-            buf + CaptureLayout::INJ_ATTN as u64,
+            buf + CaptureLayout::inj_attn() as u64,
             carry.inj + (row * S * 4) as u64,
             S * 4,
         )?;
@@ -2186,7 +2203,7 @@ fn layer_forward(
             let (ld, x) = (g.proj.n, ws.proj);
             let col = |j: usize| x + (g.proj.col(j) * 4) as u64;
             if t > k::gemv_max_m() && fake_set("gdn") {
-                k::fake_mxfp8(s, ws.m, t, D, D)?;
+                k::fake_mxfp8(s, ws.m, t, dims().d, dims().d)?;
             }
             op!(prof, "gdn proj", s, project(s, ws, ws.m, &g.proj, x, t));
             let spec = match (ctx.spec, gdn_rec) {
@@ -2197,7 +2214,7 @@ fn layer_forward(
                 let mut r = 0;
                 for sgm in segs {
                     let sg = sgm.state.gdn[index].as_ref().expect("GDN layer state");
-                    let (xr, yr) = (x + (r * ld * 4) as u64, ws.o_bf + (r * GDN_Z * 2) as u64);
+                    let (xr, yr) = (x + (r * ld * 4) as u64, ws.o_bf + (r * dims().gdn_z() * 2) as u64);
                     let spec = sgm.defer.map(|defer| {
                         let sp = sgm
                             .state
@@ -2348,7 +2365,7 @@ fn layer_forward(
                 );
             }
             op!(prof, "gdn out", s, linear(s, ws, ws.o_bf, &g.out, ws.y, t));
-            adapt(ctx, index, ws.o_bf, GDN_Z, t, prof.as_deref_mut())?;
+            adapt(ctx, index, ws.o_bf, dims().gdn_z(), t, prof.as_deref_mut())?;
         }
         Block::Qsa(q) => {
             let (ld, x) = (q.proj.n, ws.proj);
@@ -2363,14 +2380,14 @@ fn layer_forward(
                         ((r * ld * 4) as u64, start + 4 * b as u64, sq.pos3.addr());
                     let colr = |j: usize| col(j) + row;
                     let (qr, iqr) = (
-                        ws.q + (r * QSA_HEADS * QSA_DIM * 4) as u64,
+                        ws.q + (r * dims().qsa_heads * QSA_DIM * 4) as u64,
                         ws.iq + (r * 4 * INDEX_DIM * 4) as u64,
                     );
                     let (scores, sel) = (
                         ws.scores + (r * ws.score_cols * 4) as u64,
                         ws.sel + (r * TOP_GROUPS * 4) as u64,
                     );
-                    let att = ws.att + (r * QSA_HEADS * QSA_DIM * 2) as u64;
+                    let att = ws.att + (r * dims().qsa_heads * QSA_DIM * 2) as u64;
                     op!(
                         prof,
                         "qsa_qkv_prep",
@@ -2469,7 +2486,7 @@ fn layer_forward(
                     ctx,
                     index,
                     ws.att,
-                    QSA_HEADS * QSA_DIM,
+                    dims().qsa_heads * QSA_DIM,
                     t,
                     prof.as_deref_mut(),
                 )?;
@@ -2594,7 +2611,7 @@ fn layer_forward(
                 ctx,
                 index,
                 ws.att,
-                QSA_HEADS * QSA_DIM,
+                dims().qsa_heads * QSA_DIM,
                 t,
                 prof.as_deref_mut(),
             )?;
@@ -2602,9 +2619,9 @@ fn layer_forward(
     }
     if let Some((buf, row)) = rec {
         s.copy_d2d(
-            buf + CaptureLayout::BLOCK as u64,
-            ws.y + (row * D * 4) as u64,
-            D * 4,
+            buf + CaptureLayout::block() as u64,
+            ws.y + (row * dims().d * 4) as u64,
+            dims().d * 4,
         )?;
     }
     finish_layer(index, layer, ctx, carry, prof, rec)
@@ -2680,7 +2697,7 @@ fn finish_layer(
     }
     if let Some((buf, row)) = rec {
         s.copy_d2d(
-            buf + CaptureLayout::INJ_MLP as u64,
+            buf + CaptureLayout::inj_mlp() as u64,
             carry.inj + (row * S * 4) as u64,
             S * 4,
         )?;
@@ -2695,7 +2712,7 @@ fn finish_layer(
     }
     let routed_edits = edits.and_then(|e| e.routed.as_ref());
     let shared_edits = edits.and_then(|e| e.shared.as_ref());
-    let record = ctx.record.filter(|_| index < LAYERS);
+    let record = ctx.record.filter(|_| index < dims().layers);
     // Routed activations of every (token, slot) pair (token-major, the first pair's token row `r0`
     // of the step): neuron edits on those routed to an edited expert, then atlas recording.
     let act_hook = |top_i: u64, pair_row: u64, pairs: usize, r0: usize| -> Result<()> {
@@ -2736,7 +2753,7 @@ fn finish_layer(
             ws.pair_row,
             ws.act,
         )?;
-        act_hook(ws.top_i, ws.pair_row, TOP_K, 0)?;
+        act_hook(ws.top_i, ws.pair_row, dims().top_k, 0)?;
         k::moe_t1_down(s, ws.act, tables(&moe.down), ws.top_i, ws.yd, col(0))?;
     } else if t == 1 {
         op!(
@@ -2766,7 +2783,7 @@ fn finish_layer(
                 prof,
                 "shared swiglu",
                 ss,
-                k::swiglu(ss, col(1), col(2), ld, EXPERT_WIDTH, ws.sact, t)
+                k::swiglu(ss, col(1), col(2), ld, dims().expert_width, ws.sact, t)
             );
             op!(
                 prof,
@@ -2778,8 +2795,8 @@ fn finish_layer(
         }
         for r0 in (0..t).step_by(slice) {
             let ts = slice.min(t - r0);
-            let max_active = (ts * TOP_K).min(EXPERTS);
-            let pairs = (r0 * TOP_K * 4) as u64;
+            let max_active = (ts * dims().top_k).min(dims().experts);
+            let pairs = (r0 * dims().top_k * 4) as u64;
             op!(
                 prof,
                 "moe_route_small",
@@ -2804,7 +2821,7 @@ fn finish_layer(
                 s,
                 k::moe_gate_up_small(
                     s,
-                    ws.m + (r0 * D * 2) as u64,
+                    ws.m + (r0 * dims().d * 2) as u64,
                     ws.row_token,
                     tables(&moe.gate),
                     tables(&moe.up),
@@ -2816,7 +2833,7 @@ fn finish_layer(
                     ws.act
                 )
             );
-            act_hook(ws.top_i + pairs, ws.pair_row + pairs, ts * TOP_K, r0)?;
+            act_hook(ws.top_i + pairs, ws.pair_row + pairs, ts * dims().top_k, r0)?;
             op!(
                 prof,
                 "experts down",
@@ -2830,7 +2847,7 @@ fn finish_layer(
                     ws.num_active,
                     max_active,
                     ts,
-                    ws.yd + (r0 * TOP_K * D * 4) as u64
+                    ws.yd + (r0 * dims().top_k * dims().d * 4) as u64
                 )
             );
         }
@@ -2842,10 +2859,10 @@ fn finish_layer(
             k::moe_route(s, col(0), ld, t, ws.top_i, ws.top_w)
         );
         if std::env::var_os("QUENCH6K_CHECK_ROUTE").is_some() {
-            let ti: Vec<i32> = s.download(ws.top_i, t * TOP_K)?;
-            if let Some(bad) = ti.iter().position(|&e| !(0..EXPERTS as i32).contains(&e)) {
-                let row = bad / TOP_K;
-                let lg: Vec<f32> = s.download(col(0) + (row * ld * 4) as u64, EXPERTS)?;
+            let ti: Vec<i32> = s.download(ws.top_i, t * dims().top_k)?;
+            if let Some(bad) = ti.iter().position(|&e| !(0..dims().experts as i32).contains(&e)) {
+                let row = bad / dims().top_k;
+                let lg: Vec<f32> = s.download(col(0) + (row * ld * 4) as u64, dims().experts)?;
                 let nan = lg.iter().filter(|v| v.is_nan()).count();
                 eprintln!(
                     "bad route: t {t}, row {row}, index {}, logits nan {nan}, first {:?}",
@@ -2879,7 +2896,7 @@ fn finish_layer(
         );
         let tiles = ws
             .max_tiles()
-            .min((t * TOP_K).div_ceil(tile_rows) + EXPERTS);
+            .min((t * dims().top_k).div_ceil(tile_rows) + dims().experts);
         let grouped = |proj: &crate::model::ExpertProj, x: u64, y: u64, n: usize, kk: usize| {
             k::moe_nvfp4_gemm(
                 s,
@@ -2902,20 +2919,20 @@ fn finish_layer(
             // W4A4: quantize each token once (into yd, free until the down projection), gather the
             // quantized rows by expert (into xs), FP4 tensor-core GEMMs; the SwiGLU output is
             // quantized into eg (free once SwiGLU has read it).
-            let pairs = t * TOP_K;
+            let pairs = t * dims().top_k;
             let mode = fp4_mode();
             if mode != 3 {
                 op!(
                     prof,
                     "fp4 quant",
                     s,
-                    k::fp4_quant_rows(s, ws.m, t, D, ws.yd)
+                    k::fp4_quant_rows(s, ws.m, t, dims().d, ws.yd)
                 );
                 op!(
                     prof,
                     "fp4 gather",
                     s,
-                    k::fp4_gather(s, ws.yd, t, D, 10, ws.pair_row, ws.xs)
+                    k::fp4_gather(s, ws.yd, t, dims().d, dims().top_k, ws.pair_row, ws.xs)
                 );
                 op!(
                     prof,
@@ -2933,22 +2950,22 @@ fn finish_layer(
                         ws.num_tiles,
                         tiles,
                         ws.act,
-                        EXPERT_WIDTH,
-                        D
+                        dims().expert_width,
+                        dims().d
                     )
                 );
             } else {
                 k::moe_gather(s, ws.m, ws.pair_row, t, ws.xs)?;
-                k::fake_fp4_act(s, ws.xs, pairs, D)?;
-                grouped(&moe.gate, ws.xs, ws.eg, EXPERT_WIDTH, D)?;
-                grouped(&moe.up, ws.xs, ws.eu, EXPERT_WIDTH, D)?;
+                k::fake_fp4_act(s, ws.xs, pairs, dims().d)?;
+                grouped(&moe.gate, ws.xs, ws.eg, dims().expert_width, dims().d)?;
+                grouped(&moe.up, ws.xs, ws.eu, dims().expert_width, dims().d)?;
             }
             if mode == 3 {
                 op!(
                     prof,
                     "swiglu",
                     s,
-                    k::swiglu(s, ws.eg, ws.eu, EXPERT_WIDTH, EXPERT_WIDTH, ws.act, pairs)
+                    k::swiglu(s, ws.eg, ws.eu, dims().expert_width, dims().expert_width, ws.act, pairs)
                 );
             }
             act_hook(ws.top_i, ws.pair_row, pairs, 0)?;
@@ -2957,7 +2974,7 @@ fn finish_layer(
                     prof,
                     "fp4 quant",
                     s,
-                    k::fp4_quant_rows(s, ws.act, pairs, EXPERT_WIDTH, ws.eg)
+                    k::fp4_quant_rows(s, ws.act, pairs, dims().expert_width, ws.eg)
                 );
                 let down = &moe.down;
                 op!(
@@ -2977,20 +2994,20 @@ fn finish_layer(
                         ws.num_tiles,
                         tiles,
                         ws.yd,
-                        D,
-                        EXPERT_WIDTH,
+                        dims().d,
+                        dims().expert_width,
                         yd_bf16
                     )
                 );
             } else {
                 if mode == 2 {
-                    k::fake_fp4_act(s, ws.act, pairs, EXPERT_WIDTH)?;
+                    k::fake_fp4_act(s, ws.act, pairs, dims().expert_width)?;
                 }
                 op!(
                     prof,
                     "experts down",
                     s,
-                    grouped(&moe.down, ws.act, ws.yd, D, EXPERT_WIDTH)
+                    grouped(&moe.down, ws.act, ws.yd, dims().d, dims().expert_width)
                 );
             }
         } else {
@@ -3001,19 +3018,19 @@ fn finish_layer(
                 k::moe_gather(s, ws.m, ws.pair_row, t, ws.xs)
             );
             if fake_fp4 {
-                k::fake_fp4_act(s, ws.xs, t * TOP_K, D)?;
+                k::fake_fp4_act(s, ws.xs, t * dims().top_k, dims().d)?;
             }
             op!(
                 prof,
                 "experts gate",
                 s,
-                grouped(&moe.gate, ws.xs, ws.eg, EXPERT_WIDTH, D)
+                grouped(&moe.gate, ws.xs, ws.eg, dims().expert_width, dims().d)
             );
             op!(
                 prof,
                 "experts up",
                 s,
-                grouped(&moe.up, ws.xs, ws.eu, EXPERT_WIDTH, D)
+                grouped(&moe.up, ws.xs, ws.eu, dims().expert_width, dims().d)
             );
             op!(
                 prof,
@@ -3023,21 +3040,21 @@ fn finish_layer(
                     s,
                     ws.eg,
                     ws.eu,
-                    EXPERT_WIDTH,
-                    EXPERT_WIDTH,
+                    dims().expert_width,
+                    dims().expert_width,
                     ws.act,
-                    t * TOP_K
+                    t * dims().top_k
                 )
             );
-            act_hook(ws.top_i, ws.pair_row, t * TOP_K, 0)?;
+            act_hook(ws.top_i, ws.pair_row, t * dims().top_k, 0)?;
             if fake_fp4 {
-                k::fake_fp4_act(s, ws.act, t * TOP_K, EXPERT_WIDTH)?;
+                k::fake_fp4_act(s, ws.act, t * dims().top_k, dims().expert_width)?;
             }
             op!(
                 prof,
                 "experts down",
                 s,
-                grouped(&moe.down, ws.act, ws.yd, D, EXPERT_WIDTH)
+                grouped(&moe.down, ws.act, ws.yd, dims().d, dims().expert_width)
             );
         }
     }
@@ -3074,7 +3091,7 @@ fn finish_layer(
                 prof,
                 "shared swiglu",
                 s,
-                k::swiglu(s, col(1), col(2), ld, EXPERT_WIDTH, ws.sact, t)
+                k::swiglu(s, col(1), col(2), ld, dims().expert_width, ws.sact, t)
             );
             if let Some(e) = shared_edits {
                 k::edit_act(s, ws.sact, 0, 0, t, e.buf.addr(), e.n)?;
@@ -3103,20 +3120,20 @@ fn finish_layer(
             // Per slice of the small kernels (pair indices are relative to the slice's outputs).
             let step = if small_moe { slice } else { t };
             for r0 in (0..t).step_by(step) {
-                let pairs = (r0 * TOP_K * 4) as u64;
+                let pairs = (r0 * dims().top_k * 4) as u64;
                 op!(
                     prof,
                     "moe_combine",
                     s,
                     k::moe_combine(
                         s,
-                        ws.yd + (r0 * TOP_K * D * 4) as u64,
+                        ws.yd + (r0 * dims().top_k * dims().d * 4) as u64,
                         ws.pair_row + pairs,
                         ws.top_w + pairs,
                         col(3) + (r0 * ld * 4) as u64,
                         ld,
-                        ws.sh + (r0 * D * 4) as u64,
-                        ws.y + (r0 * D * 4) as u64,
+                        ws.sh + (r0 * dims().d * 4) as u64,
+                        ws.y + (r0 * dims().d * 4) as u64,
                         step.min(t - r0)
                     )
                 );
@@ -3125,36 +3142,36 @@ fn finish_layer(
     }
     if let Some((buf, row)) = rec {
         s.copy_d2d(
-            buf + CaptureLayout::MOE as u64,
-            ws.y + (row * D * 4) as u64,
-            D * 4,
+            buf + CaptureLayout::moe() as u64,
+            ws.y + (row * dims().d * 4) as u64,
+            dims().d * 4,
         )?;
         s.copy_d2d(
-            buf + CaptureLayout::ROUTER as u64,
+            buf + CaptureLayout::router() as u64,
             col(0) + (row * ld * 4) as u64,
-            EXPERTS * 4,
+            dims().experts * 4,
         )?;
         s.copy_d2d(
-            buf + CaptureLayout::TOP_I as u64,
-            ws.top_i + (row * TOP_K * 4) as u64,
-            TOP_K * 4,
+            buf + CaptureLayout::top_i() as u64,
+            ws.top_i + (row * dims().top_k * 4) as u64,
+            dims().top_k * 4,
         )?;
         s.copy_d2d(
-            buf + CaptureLayout::TOP_W as u64,
-            ws.top_w + (row * TOP_K * 4) as u64,
-            TOP_K * 4,
+            buf + CaptureLayout::top_w() as u64,
+            ws.top_w + (row * dims().top_k * 4) as u64,
+            dims().top_k * 4,
         )?;
         if t == 1 {
             // Single-token steps keep the routed outputs and activations in routing-slot order.
-            s.copy_d2d(buf + CaptureLayout::YD as u64, ws.yd, TOP_K * D * 4)?;
+            s.copy_d2d(buf + CaptureLayout::yd() as u64, ws.yd, dims().top_k * dims().d * 4)?;
             s.copy_d2d(
-                buf + CaptureLayout::ACT as u64,
+                buf + CaptureLayout::act() as u64,
                 ws.act,
-                TOP_K * EXPERT_WIDTH * 2,
+                dims().top_k * dims().expert_width * 2,
             )?;
-            for (j, n) in [(1, EXPERT_WIDTH), (2, EXPERT_WIDTH), (3, 1)] {
-                let at = [0, 0, EXPERT_WIDTH, 2 * EXPERT_WIDTH][j];
-                s.copy_d2d(buf + (CaptureLayout::SHARED + at * 4) as u64, col(j), n * 4)?;
+            for (j, n) in [(1, dims().expert_width), (2, dims().expert_width), (3, 1)] {
+                let at = [0, 0, dims().expert_width, 2 * dims().expert_width][j];
+                s.copy_d2d(buf + (CaptureLayout::shared() + at * 4) as u64, col(j), n * 4)?;
             }
         }
     }
@@ -3246,7 +3263,7 @@ pub fn forward_mtp_staged(
         prof,
         "mtp norm e",
         s,
-        k::rmsnorm_rows(s, ws.h, H, mtp.norm_embedding, ws.e_bf, t)
+        k::rmsnorm_rows(s, ws.h, dims().h, mtp.norm_embedding, ws.e_bf, t)
     );
     op!(
         prof,
@@ -3265,7 +3282,7 @@ pub fn forward_mtp_staged(
         prof,
         "mtp fc_h",
         s,
-        linear_ws(s, ws, ws.n, D, &mtp.fc_hidden, ws.h, D, S * t)
+        linear_ws(s, ws, ws.n, dims().d, &mtp.fc_hidden, ws.h, dims().d, S * t)
     );
     op!(
         prof,
@@ -3294,7 +3311,7 @@ pub fn forward_mtp_staged(
     };
     let mut carry = Carry::new(ws, false);
     layer_forward(
-        LAYERS,
+        dims().layers,
         &mtp.layer,
         None,
         None,
@@ -3437,7 +3454,7 @@ pub fn head_argmax_into(
         s,
         hw.partial.addr(),
         hidden,
-        D,
+        dims().d,
         &model.lm_head,
         hw.logits.addr(),
         VOCAB,
@@ -3508,7 +3525,7 @@ pub fn head_logits_rows(
         s,
         hw.partial.addr(),
         hidden,
-        D,
+        dims().d,
         &model.lm_head,
         hw.logits.addr(),
         VOCAB,
@@ -3522,7 +3539,7 @@ pub fn head_logits(model: &Model, hw: &HeadWorkspace, s: &Stream, hidden: u64) -
         s,
         hw.partial.addr(),
         hidden,
-        D,
+        dims().d,
         &model.lm_head,
         hw.logits.addr(),
         VOCAB,
@@ -3536,7 +3553,7 @@ pub fn head_argmax(model: &Model, hw: &HeadWorkspace, s: &Stream, hidden: u64) -
         s,
         hw.partial.addr(),
         hidden,
-        D,
+        dims().d,
         &model.lm_head,
         hw.logits.addr(),
         VOCAB,
@@ -3623,8 +3640,8 @@ pub fn head_stats(
         linear_ld(
             s,
             hw.partial.addr(),
-            hidden + (r0 * D * 2) as u64,
-            D,
+            hidden + (r0 * dims().d * 2) as u64,
+            dims().d,
             &model.lm_head,
             hw.logits.addr(),
             VOCAB,
@@ -3693,10 +3710,10 @@ mod mapping_tests {
         let cache = state.mtp_qsa.as_ref().unwrap();
         let write_pos = backed.max(119094);
         let stream = Stream::new()?;
-        let qg = DeviceBuffer::zeroed(QSA_HEADS * 2 * QSA_DIM * 4)?;
+        let qg = DeviceBuffer::zeroed(dims().qsa_heads * 2 * QSA_DIM * 4)?;
         let kv = DeviceBuffer::zeroed(2 * QSA_KV * QSA_DIM * 4)?;
         let norm = DeviceBuffer::zeroed(QSA_DIM * 2)?;
-        let q = DeviceBuffer::new(QSA_HEADS * QSA_DIM * 4)?;
+        let q = DeviceBuffer::new(dims().qsa_heads * QSA_DIM * 4)?;
         let start = DeviceBuffer::new(4)?;
         stream.upload(&start, &[write_pos as i32])?;
         stream.memset(state.pos3.addr() + (write_pos * 3 * 4) as u64, 0, 3 * 4)?;
@@ -3705,7 +3722,7 @@ mod mapping_tests {
             &stream,
             qg.addr(),
             kv.addr(),
-            QSA_HEADS * 2 * QSA_DIM,
+            dims().qsa_heads * 2 * QSA_DIM,
             norm.addr(),
             norm.addr(),
             q.addr(),

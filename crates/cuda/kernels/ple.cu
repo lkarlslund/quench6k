@@ -1,18 +1,20 @@
 // PLE injection (SPEC §8.2). The hashed table rows are gathered on the host; these kernels take the
 // key/value projections of the gathered embedding and update the residual.
-// Per-sequence state: conv history [9, 10240] FP32 (oldest first).
+// Per-sequence state: conv history [9, 4 D] FP32 (oldest first).
 
-#include "common.cuh"
+#include "qwen_shape.cuh"
 
 namespace {
 
-constexpr int D = 2560, S = 4, H = S * D, HIST = 9;
+constexpr int S = 4, HIST = 9;
 constexpr float EPS = 1e-6f;
 
 // Block (t, s): gv[t, s, :] = sigmoid(signed_sqrt(kn . qn / sqrt(D))) * v[t, :], xn = rms(gv) * (1 + wc).
+template <class M>
 __global__ void gate_kernel(const float* __restrict__ kp, const float* __restrict__ h, const float* __restrict__ v,
                             const __nv_bfloat16* __restrict__ wk, const __nv_bfloat16* __restrict__ wq,
                             const __nv_bfloat16* __restrict__ wc, float* gv, float* xn) {
+    constexpr int D = M::D, H = S * D;
     pdl_launch_dependents();
     pdl_wait();
     __shared__ float scratch[32];
@@ -52,8 +54,10 @@ constexpr int REC_TOKENS = 16;
 // decoding (rec/ctl set) keeps the history committed one step behind like the GDN kernel: the previous
 // step's accepted xn values (ctl[0] tokens, records of parity ctl[1]) are replayed first; with `defer`
 // this step's values go to the other record buffer instead of the committed history.
+template <class M>
 __global__ void conv_kernel(const float* __restrict__ gv, const float* __restrict__ xn, const __nv_bfloat16* __restrict__ w,
                             float* state, float* h, int T, float* rec, const int* ctl, int defer) {
+    constexpr int H = S * M::D;
     pdl_launch_dependents();
     pdl_wait();
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
@@ -92,8 +96,10 @@ __global__ void conv_kernel(const float* __restrict__ gv, const float* __restric
 // Prefill form of conv_kernel (committed history, no records): the filter reads only inputs, so tiles
 // of PT tokens run in parallel; grid (H / 256, ceil(T / PT)). The state is advanced afterwards.
 constexpr int PT = 16;
+template <class M>
 __global__ void conv_tiled_kernel(const float* __restrict__ gv, const float* __restrict__ xn, const __nv_bfloat16* __restrict__ w,
                                   const float* __restrict__ state, float* h, int T) {
+    constexpr int H = S * M::D;
     pdl_launch_dependents();
     pdl_wait();
     const int c = blockIdx.x * blockDim.x + threadIdx.x, t0 = blockIdx.y * PT;
@@ -117,7 +123,9 @@ __global__ void conv_tiled_kernel(const float* __restrict__ gv, const float* __r
 }
 
 // state <- the last HIST inputs (T >= HIST).
+template <class M>
 __global__ void conv_advance_kernel(const float* __restrict__ xn, float* state, int T) {
+    constexpr int H = S * M::D;
     pdl_launch_dependents();
     pdl_wait();
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
@@ -131,30 +139,32 @@ __global__ void conv_advance_kernel(const float* __restrict__ xn, float* state, 
 extern "C" cudaError_t quench6k_ple_gate(const float* kp, const float* h, const float* v, const void* wk, const void* wq,
                                        const void* wc, float* gv, float* xn, int T, cudaStream_t st) {
     if (T == 0) return cudaSuccess;
-    SQ_CHECK_LAUNCH(sq_launch(gate_kernel, T * S, 256, 0, st, kp, h, v, static_cast<const __nv_bfloat16*>(wk),
-                                       static_cast<const __nv_bfloat16*>(wq), static_cast<const __nv_bfloat16*>(wc), gv,
-                                       xn));
-    SQ_RETURN_LAUNCH();
+    SQ_SHAPED(SQ_CHECK_LAUNCH(sq_launch(gate_kernel<M>, T * S, 256, 0, st, kp, h, v, static_cast<const __nv_bfloat16*>(wk),
+                                        static_cast<const __nv_bfloat16*>(wq), static_cast<const __nv_bfloat16*>(wc), gv, xn));
+              SQ_RETURN_LAUNCH(););
 }
 
-extern "C" size_t quench6k_ple_record_floats() { return (size_t)2 * REC_TOKENS * H; }
+extern "C" size_t quench6k_ple_record_floats() {
+    return sq_with_shape([](auto m) { return (size_t)2 * REC_TOKENS * S * decltype(m)::D; });
+}
 
 // rec/ctl/defer as for quench6k_gdn_fused_small (records: quench6k_ple_record_floats() floats).
 extern "C" cudaError_t quench6k_ple_conv(const float* gv, const float* xn, const void* w, float* state, float* h, int T,
                                        float* rec, const int* ctl, int defer, cudaStream_t st) {
     if (T > REC_TOKENS && rec && defer) return cudaErrorInvalidValue;
+    SQ_SHAPED(constexpr int H = S * M::D;
     if (T >= 64 && !defer) {
         // Prefill: commit any pending speculative records into the state first (a zero-token step),
         // then the token tiles in parallel and the state update.
         if (rec)
-            SQ_CHECK_LAUNCH(sq_launch(conv_kernel, H / 256, 256, 0, st, gv, xn, static_cast<const __nv_bfloat16*>(w), state, h, 0, rec, ctl,
+            SQ_CHECK_LAUNCH(sq_launch(conv_kernel<M>, H / 256, 256, 0, st, gv, xn, static_cast<const __nv_bfloat16*>(w), state, h, 0, rec, ctl,
                                       0));
-        SQ_CHECK_LAUNCH(sq_launch(conv_tiled_kernel, dim3(H / 256, (T + PT - 1) / PT), 256, 0, st, gv, xn,
+        SQ_CHECK_LAUNCH(sq_launch(conv_tiled_kernel<M>, dim3(H / 256, (T + PT - 1) / PT), 256, 0, st, gv, xn,
                                   static_cast<const __nv_bfloat16*>(w), static_cast<const float*>(state), h, T));
-        SQ_CHECK_LAUNCH(sq_launch(conv_advance_kernel, H / 256, 256, 0, st, xn, state, T));
+        SQ_CHECK_LAUNCH(sq_launch(conv_advance_kernel<M>, H / 256, 256, 0, st, xn, state, T));
         SQ_RETURN_LAUNCH();
     }
-    SQ_CHECK_LAUNCH(sq_launch(conv_kernel, H / 256, 256, 0, st, gv, xn, static_cast<const __nv_bfloat16*>(w), state, h, T,
+    SQ_CHECK_LAUNCH(sq_launch(conv_kernel<M>, H / 256, 256, 0, st, gv, xn, static_cast<const __nv_bfloat16*>(w), state, h, T,
                               rec, ctl, defer));
-    SQ_RETURN_LAUNCH();
+    SQ_RETURN_LAUNCH(););
 }

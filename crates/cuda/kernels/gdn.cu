@@ -1,21 +1,33 @@
 // Gated DeltaNet (SPEC §5): causal conv, gating, the delta-rule recurrence and the gated norm.
 //
-// Per-sequence state: conv [3, 10240] FP32 (oldest first) followed by quench6k_gdn_conv_tickets() zeroed
-// u32 for the small-batch kernel, and recurrent [48, 128(k), 128(v)] FP32.
+// Per-sequence state: conv [3, C] FP32 (oldest first) followed by quench6k_gdn_conv_tickets() zeroed
+// u32 for the small-batch kernel, and recurrent [VH, 128(k), 128(v)] FP32. C = 2 * 16 * 128 + VH * 128
+// channels (q, k of the 16 key heads, v of the VH value heads); each key head serves G = VH / 16
+// consecutive value heads (48 and 3 for Flash-Next, 32 and 2 for Qwen4-35B-A3B).
 
-#include "common.cuh"
+#include "qwen_shape.cuh"
 
 namespace {
 
-constexpr int C = 10240, KH = 16, VH = 48, DK = 128, DV = 128, TAPS = 4;
+constexpr int KH = 16, DK = 128, DV = 128, TAPS = 4;
+
+template <class M>
+struct GdnDims {
+    static constexpr int VH = M::VH, G = VH / KH, C = 2 * KH * DK + VH * DV;
+    static_assert(VH % KH == 0, "value heads grouped per key head");
+};
+#define SQ_GDN_DIMS                                                                                    \
+    [[maybe_unused]] constexpr int VH = GdnDims<M>::VH, G = GdnDims<M>::G, C = GdnDims<M>::C
 constexpr float EPS = 1e-6f;
 
 // out[t, c] = silu(sum_j w[c, j] * x[t + j - 3, c]); history from `state`. A filter over the inputs
 // only, so every (t, c) is independent: grid (C / 256, ceil(T / CONV_TT)), each thread CONV_TT tokens
 // of one channel. advance_conv_kernel then moves the state to the last three inputs.
 constexpr int CONV_TT = 16;
+template <class M>
 __global__ void conv_kernel(const float* __restrict__ x, int ldx, float* out, const float* __restrict__ state,
                             const __nv_bfloat16* __restrict__ w, int T) {
+    SQ_GDN_DIMS;
     pdl_launch_dependents();
     pdl_wait();
     const int c = blockIdx.x * blockDim.x + threadIdx.x, t0 = blockIdx.y * CONV_TT;
@@ -34,7 +46,9 @@ __global__ void conv_kernel(const float* __restrict__ x, int ldx, float* out, co
 }
 
 // state <- the last three inputs (from x, or the old state when T < 3). Runs after conv_kernel.
+template <class M>
 __global__ void advance_conv_kernel(const float* __restrict__ x, int ldx, float* state, int T) {
+    SQ_GDN_DIMS;
     pdl_launch_dependents();
     pdl_wait();
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
@@ -51,9 +65,11 @@ __global__ void advance_conv_kernel(const float* __restrict__ x, int ldx, float*
 
 // In place on the conv output: l2-normalize q and k per key head (q also / sqrt(128)); and
 // beta = sigmoid(b), g = -exp(A_log) * softplus(a + dt_bias). One block of 128 threads per (t, key head).
+template <class M>
 __global__ void prep_kernel(float* qkv, const float* __restrict__ a, const float* __restrict__ b, int ldab,
                             const __nv_bfloat16* __restrict__ a_log, const __nv_bfloat16* __restrict__ dt_bias,
                             float* beta, float* g) {
+    SQ_GDN_DIMS;
     pdl_launch_dependents();
     pdl_wait();
     __shared__ float scratch[32];
@@ -65,8 +81,8 @@ __global__ void prep_kernel(float* qkv, const float* __restrict__ a, const float
     const float kn = rsqrtf(block_sum(kv * kv, scratch) + EPS);
     q[i] = qv * qn * rsqrtf((float)DK);
     k[i] = kv * kn;
-    if (i < 3) {
-        const int vh = h * 3 + i;
+    if (i < G) {
+        const int vh = h * G + i;
         const float x = a[(size_t)t * ldab + vh] + bf2f(dt_bias[vh]);
         const float softplus = x > 20.0f ? x : log1pf(__expf(x));
         g[t * VH + vh] = -__expf(bf2f(a_log[vh])) * softplus;
@@ -78,10 +94,12 @@ __global__ void prep_kernel(float* qkv, const float* __restrict__ a, const float
 // computes the causal conv of that head's q and k channels and of its three value heads' channels
 // (thread i: channel i of each), l2-normalizes q and k, and computes beta and g of the three value
 // heads; the same arithmetic as the two kernels. The conv state is advanced afterwards.
+template <class M>
 __global__ void __launch_bounds__(DK) conv_prep_kernel(const float* __restrict__ x, int ldx, float* out, const float* __restrict__ state,
                                                        const __nv_bfloat16* __restrict__ w, const float* __restrict__ a,
                                                        const float* __restrict__ b, int ldab, const __nv_bfloat16* __restrict__ a_log,
                                                        const __nv_bfloat16* __restrict__ dt_bias, float* beta, float* g) {
+    SQ_GDN_DIMS;
     pdl_launch_dependents();
     pdl_wait();
     __shared__ float scratch[32];
@@ -95,16 +113,16 @@ __global__ void __launch_bounds__(DK) conv_prep_kernel(const float* __restrict__
     const int cq = h * DK + i, ck = KH * DK + h * DK + i;
     const float qv = conv(cq), kv = conv(ck);
 #pragma unroll
-    for (int j = 0; j < 3; ++j) {
-        const int cv = 2 * KH * DK + (h * 3 + j) * DV + i;
+    for (int j = 0; j < G; ++j) {
+        const int cv = 2 * KH * DK + (h * G + j) * DV + i;
         out[(size_t)t * C + cv] = conv(cv);
     }
     const float qn = rsqrtf(block_sum(qv * qv, scratch) + EPS);
     const float kn = rsqrtf(block_sum(kv * kv, scratch) + EPS);
     out[(size_t)t * C + cq] = qv * qn * rsqrtf((float)DK);
     out[(size_t)t * C + ck] = kv * kn;
-    if (i < 3) {
-        const int vh = h * 3 + i;
+    if (i < G) {
+        const int vh = h * G + i;
         const float xa = a[(size_t)t * ldab + vh] + bf2f(dt_bias[vh]);
         const float softplus = xa > 20.0f ? xa : log1pf(__expf(xa));
         g[t * VH + vh] = -__expf(bf2f(a_log[vh])) * softplus;
@@ -114,12 +132,14 @@ __global__ void __launch_bounds__(DK) conv_prep_kernel(const float* __restrict__
 
 // Token-sequential delta rule. Each thread owns one value column of one head's state in registers;
 // grid (48 heads, 4 column groups) x 32 threads.
+template <class M>
 __global__ void __launch_bounds__(32) recurrent_kernel(const float* __restrict__ qkv, const float* __restrict__ beta,
                                                        const float* __restrict__ g, float* state, float* out, int T) {
+    SQ_GDN_DIMS;
     pdl_launch_dependents();
     pdl_wait();
     __shared__ float sq[DK], sk[DK];
-    const int vh = blockIdx.x, col = blockIdx.y * 32 + threadIdx.x, kh = vh / 3;
+    const int vh = blockIdx.x, col = blockIdx.y * 32 + threadIdx.x, kh = vh / G;
     float s[DK];
     float* st = state + (size_t)vh * DK * DV;
 #pragma unroll
@@ -170,8 +190,10 @@ constexpr size_t PREP_SMEM = (2 * CL * KP + CL * DV + 3 * CL * (CL + 1)) * sizeo
 constexpr size_t STATE_SMEM = (DK * CW + 3 * CL * KP + 3 * CL * CW + CL * CL) * sizeof(float);
 
 // Inclusive prefix sum of g over the chunk (warp 0 lanes = rows) and the derived factors.
+template <class M>
 SQ_DEVICE void chunk_decays(const float* __restrict__ g, const float* __restrict__ beta, int t0, int len, int vh,
                             float* Gs, float* Bs) {
+    SQ_GDN_DIMS;
     const int r = threadIdx.x & 31;
     float gv = r < len ? g[(t0 + r) * VH + vh] : 0.0f;
 #pragma unroll
@@ -184,8 +206,10 @@ SQ_DEVICE void chunk_decays(const float* __restrict__ g, const float* __restrict
 }
 
 // grid (chunks, VH), CT threads.
+template <class M>
 __global__ void __launch_bounds__(CT) chunk_prep_kernel(const float* __restrict__ qkv, const float* __restrict__ beta,
                                                         const float* __restrict__ g, float* scratch, int T) {
+    SQ_GDN_DIMS;
     pdl_launch_dependents();
     pdl_wait();
     extern __shared__ float sm[];
@@ -196,7 +220,7 @@ __global__ void __launch_bounds__(CT) chunk_prep_kernel(const float* __restrict_
     float* TB = Tm + CL * (CL + 1);  // T[i][j] beta_j exp(G_j)
     float* TV = TB + CL * (CL + 1);  // T[i][j] beta_j
     __shared__ float Gs[CL], Bs[CL];
-    const int ch = blockIdx.x, vh = blockIdx.y, kh = vh / 3, t0 = ch * CL, len = min(CL, T - t0);
+    const int ch = blockIdx.x, vh = blockIdx.y, kh = vh / G, t0 = ch * CL, len = min(CL, T - t0);
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     float* outw = scratch + ((size_t)ch * VH + vh) * CHUNK_FLOATS;
     float* outu = outw + CHUNK_W;
@@ -209,7 +233,7 @@ __global__ void __launch_bounds__(CT) chunk_prep_kernel(const float* __restrict_
         Ks[r * KP + d] = ok ? row[KH * DK + kh * DK + d] : 0.0f;
         Vs[i] = ok ? row[2 * KH * DK + vh * DV + d] : 0.0f;
     }
-    if (warp == 0) chunk_decays(g, beta, t0, len, vh, Gs, Bs);
+    if (warp == 0) chunk_decays<M>(g, beta, t0, len, vh, Gs, Bs);
     __syncthreads();
     // A (strictly lower) and P (lower incl. diagonal): thread (i, 4 consecutive j).
     {
@@ -278,9 +302,11 @@ __global__ void __launch_bounds__(CT) chunk_prep_kernel(const float* __restrict_
 }
 
 // grid (VH, DV / CW), CT threads: the chunks in order, state columns [c0, c0 + CW) in shared memory.
+template <class M>
 __global__ void __launch_bounds__(CT) chunk_state_kernel(const float* __restrict__ qkv, const float* __restrict__ g,
                                                          const float* __restrict__ scratch, float* state, float* out,
                                                          int T) {
+    SQ_GDN_DIMS;
     pdl_launch_dependents();
     pdl_wait();
     extern __shared__ float sm[];
@@ -292,7 +318,7 @@ __global__ void __launch_bounds__(CT) chunk_state_kernel(const float* __restrict
     float* Vn = Us + CL * CW;        // [CL][CW]
     float* Pm = Vn + CL * CW;        // [CL][CL]
     __shared__ float Gs[CL];
-    const int vh = blockIdx.x, kh = vh / 3, c0 = blockIdx.y * CW, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int vh = blockIdx.x, kh = vh / G, c0 = blockIdx.y * CW, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     float* st = state + (size_t)vh * DK * DV;
     for (int i = tid; i < DK * CW; i += CT) Ss[i] = st[(i / CW) * DV + c0 + i % CW];
     const int chunks = (T + CL - 1) / CL;
@@ -400,8 +426,10 @@ __global__ void __launch_bounds__(CT) chunk_state_kernel(const float* __restrict
 }
 
 // y[t, h, :] = bf16(rms(o[t, h, :]) * w * sigmoid(z[t, h, :])); one block of 128 per (t, head).
+template <class M>
 __global__ void gated_norm_kernel(const float* __restrict__ o, const float* __restrict__ z, int ldz,
                                   const __nv_bfloat16* __restrict__ w, __nv_bfloat16* y) {
+    SQ_GDN_DIMS;
     pdl_launch_dependents();
     pdl_wait();
     __shared__ float scratch[32];
@@ -416,61 +444,88 @@ __global__ void gated_norm_kernel(const float* __restrict__ o, const float* __re
 
 extern "C" cudaError_t quench6k_gdn_conv(const float* x, int ldx, float* out, float* state, const void* w, int T,
                                        cudaStream_t st) {
-    if (T == 0) return cudaSuccess;
-    SQ_CHECK_LAUNCH(sq_launch(conv_kernel, dim3(C / 256, (T + CONV_TT - 1) / CONV_TT), 256, 0, st, x, ldx, out,
-                              static_cast<const float*>(state), static_cast<const __nv_bfloat16*>(w), T));
-    SQ_CHECK_LAUNCH(sq_launch(advance_conv_kernel, C / 256, 256, 0, st, x, ldx, state, T));
-    SQ_RETURN_LAUNCH();
+    return sq_with_shape([&](auto sq_shape_) -> cudaError_t {
+        using M = decltype(sq_shape_);
+        [[maybe_unused]] constexpr int VH = GdnDims<M>::VH;
+        [[maybe_unused]] constexpr int C = GdnDims<M>::C;
+        if (T == 0) return cudaSuccess;
+        SQ_CHECK_LAUNCH(sq_launch(conv_kernel<M>, dim3(C / 256, (T + CONV_TT - 1) / CONV_TT), 256, 0, st, x, ldx, out,
+                                  static_cast<const float*>(state), static_cast<const __nv_bfloat16*>(w), T));
+        SQ_CHECK_LAUNCH(sq_launch(advance_conv_kernel<M>, C / 256, 256, 0, st, x, ldx, state, T));
+        SQ_RETURN_LAUNCH();
+    });
 }
 
 extern "C" cudaError_t quench6k_gdn_conv_prep(const float* x, int ldx, float* out, float* state, const void* w, const float* a, const float* b,
                                             int ldab, const void* a_log, const void* dt_bias, float* beta, float* g, int T, cudaStream_t st) {
-    if (T == 0) return cudaSuccess;
-    SQ_CHECK_LAUNCH(sq_launch(conv_prep_kernel, T * KH, DK, 0, st, x, ldx, out, static_cast<const float*>(state),
-                              static_cast<const __nv_bfloat16*>(w), a, b, ldab, static_cast<const __nv_bfloat16*>(a_log),
-                              static_cast<const __nv_bfloat16*>(dt_bias), beta, g));
-    SQ_CHECK_LAUNCH(sq_launch(advance_conv_kernel, C / 256, 256, 0, st, x, ldx, state, T));
-    SQ_RETURN_LAUNCH();
+    return sq_with_shape([&](auto sq_shape_) -> cudaError_t {
+        using M = decltype(sq_shape_);
+        [[maybe_unused]] constexpr int VH = GdnDims<M>::VH;
+        [[maybe_unused]] constexpr int C = GdnDims<M>::C;
+        if (T == 0) return cudaSuccess;
+        SQ_CHECK_LAUNCH(sq_launch(conv_prep_kernel<M>, T * KH, DK, 0, st, x, ldx, out, static_cast<const float*>(state),
+                                  static_cast<const __nv_bfloat16*>(w), a, b, ldab, static_cast<const __nv_bfloat16*>(a_log),
+                                  static_cast<const __nv_bfloat16*>(dt_bias), beta, g));
+        SQ_CHECK_LAUNCH(sq_launch(advance_conv_kernel<M>, C / 256, 256, 0, st, x, ldx, state, T));
+        SQ_RETURN_LAUNCH();
+    });
 }
 
 extern "C" cudaError_t quench6k_gdn_prep(float* qkv, const float* a, const float* b, int ldab, const void* a_log,
                                        const void* dt_bias, float* beta, float* g, int T, cudaStream_t st) {
-    if (T == 0) return cudaSuccess;
-    SQ_CHECK_LAUNCH(sq_launch(prep_kernel, T * KH, DK, 0, st, qkv, a, b, ldab, static_cast<const __nv_bfloat16*>(a_log),
-                                       static_cast<const __nv_bfloat16*>(dt_bias), beta, g));
-    SQ_RETURN_LAUNCH();
+    return sq_with_shape([&](auto sq_shape_) -> cudaError_t {
+        using M = decltype(sq_shape_);
+        [[maybe_unused]] constexpr int VH = GdnDims<M>::VH;
+        [[maybe_unused]] constexpr int C = GdnDims<M>::C;
+        if (T == 0) return cudaSuccess;
+        SQ_CHECK_LAUNCH(sq_launch(prep_kernel<M>, T * KH, DK, 0, st, qkv, a, b, ldab, static_cast<const __nv_bfloat16*>(a_log),
+                                           static_cast<const __nv_bfloat16*>(dt_bias), beta, g));
+        SQ_RETURN_LAUNCH();
+    });
 }
 
-extern "C" size_t quench6k_gdn_chunk_scratch_floats(int T) { return (size_t)((T + CL - 1) / CL) * VH * CHUNK_FLOATS; }
+extern "C" size_t quench6k_gdn_chunk_scratch_floats(int T) {
+    return sq_with_shape([&](auto m) { return (size_t)((T + CL - 1) / CL) * GdnDims<decltype(m)>::VH * CHUNK_FLOATS; });
+}
 
 // With `scratch` (quench6k_gdn_chunk_scratch_floats(T) floats) and T >= 64: the chunked form.
 extern "C" cudaError_t quench6k_gdn_recurrent(const float* qkv, const float* beta, const float* g, float* state, float* out,
                                             int T, float* scratch, cudaStream_t st) {
-    if (T == 0) return cudaSuccess;
-    if (scratch && T >= 64) {
-        static bool configured = false;
-        if (!configured) {
-            cudaError_t e = cudaFuncSetAttribute(chunk_prep_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)PREP_SMEM);
-            if (e == cudaSuccess)
-                e = cudaFuncSetAttribute(chunk_state_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)STATE_SMEM);
-            if (e != cudaSuccess) return e;
-            configured = true;
+    return sq_with_shape([&](auto sq_shape_) -> cudaError_t {
+        using M = decltype(sq_shape_);
+        [[maybe_unused]] constexpr int VH = GdnDims<M>::VH;
+        [[maybe_unused]] constexpr int C = GdnDims<M>::C;
+        if (T == 0) return cudaSuccess;
+        if (scratch && T >= 64) {
+            static bool configured = false;
+            if (!configured) {
+                cudaError_t e = cudaFuncSetAttribute(chunk_prep_kernel<M>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)PREP_SMEM);
+                if (e == cudaSuccess)
+                    e = cudaFuncSetAttribute(chunk_state_kernel<M>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)STATE_SMEM);
+                if (e != cudaSuccess) return e;
+                configured = true;
+            }
+            const int chunks = (T + CL - 1) / CL;
+            SQ_CHECK_LAUNCH(sq_launch(chunk_prep_kernel<M>, dim3(chunks, VH), CT, PREP_SMEM, st, qkv, beta, g, scratch, T));
+            SQ_CHECK_LAUNCH(sq_launch(chunk_state_kernel<M>, dim3(VH, DV / CW), CT, STATE_SMEM, st, qkv, g,
+                                      static_cast<const float*>(scratch), state, out, T));
+            SQ_RETURN_LAUNCH();
         }
-        const int chunks = (T + CL - 1) / CL;
-        SQ_CHECK_LAUNCH(sq_launch(chunk_prep_kernel, dim3(chunks, VH), CT, PREP_SMEM, st, qkv, beta, g, scratch, T));
-        SQ_CHECK_LAUNCH(sq_launch(chunk_state_kernel, dim3(VH, DV / CW), CT, STATE_SMEM, st, qkv, g,
-                                  static_cast<const float*>(scratch), state, out, T));
+        SQ_CHECK_LAUNCH(sq_launch(recurrent_kernel<M>, dim3(VH, DV / 32), 32, 0, st, qkv, beta, g, state, out, T));
         SQ_RETURN_LAUNCH();
-    }
-    SQ_CHECK_LAUNCH(sq_launch(recurrent_kernel, dim3(VH, DV / 32), 32, 0, st, qkv, beta, g, state, out, T));
-    SQ_RETURN_LAUNCH();
+    });
 }
 
 extern "C" cudaError_t quench6k_gdn_gated_norm(const float* o, const float* z, int ldz, const void* w, void* y, int T,
                                              cudaStream_t st) {
-    if (T == 0) return cudaSuccess;
-    SQ_CHECK_LAUNCH(sq_launch(gated_norm_kernel, T * VH, DV, 0, st, o, z, ldz, static_cast<const __nv_bfloat16*>(w), static_cast<__nv_bfloat16*>(y)));
-    SQ_RETURN_LAUNCH();
+    return sq_with_shape([&](auto sq_shape_) -> cudaError_t {
+        using M = decltype(sq_shape_);
+        [[maybe_unused]] constexpr int VH = GdnDims<M>::VH;
+        [[maybe_unused]] constexpr int C = GdnDims<M>::C;
+        if (T == 0) return cudaSuccess;
+        SQ_CHECK_LAUNCH(sq_launch(gated_norm_kernel<M>, T * VH, DV, 0, st, o, z, ldz, static_cast<const __nv_bfloat16*>(w), static_cast<__nv_bfloat16*>(y)));
+        SQ_RETURN_LAUNCH();
+    });
 }
 
 namespace {
@@ -483,11 +538,14 @@ constexpr int FT = 512;  // threads of the fused kernel: 4 per value column
 // rows part*32 .. part*32+31 of state column col in registers. Conv history for q/k channels is
 // advanced only by the first of the three value heads sharing them.
 // Speculative records: per token, the raw (pre-conv) q/k/v channels and the a, b gate inputs.
-constexpr int REC = C + 2 * VH, REC_TOKENS = 16;
+constexpr int REC_TOKENS = 16;
+template <class M>
+constexpr int REC = GdnDims<M>::C + 2 * GdnDims<M>::VH;
 
 // Shared memory of the fused kernel: raw inputs of all tokens it processes (replayed + new).
 constexpr int MAX_STEPS = 2 * REC_TOKENS;
 
+template <class M>
 __global__ void __launch_bounds__(FT) fused_small_kernel(const float* __restrict__ proj, int ld, int T,
                                                          const __nv_bfloat16* __restrict__ conv_w,
                                                          float* conv_state, float* state,
@@ -496,6 +554,7 @@ __global__ void __launch_bounds__(FT) fused_small_kernel(const float* __restrict
                                                          const __nv_bfloat16* __restrict__ norm_w, int z_col, int a_col,
                                                          int b_col, __nv_bfloat16* y, float* rec, const int* ctl,
                                                          int defer) {
+    SQ_GDN_DIMS;
     pdl_launch_dependents();
     // Dynamic shared memory: xs [steps][384] raw channel inputs (v replaced in place by its conv
     // output), qk [steps][256] conv outputs of q and k stored interleaved (row part * 32 + j at
@@ -506,7 +565,7 @@ __global__ void __launch_bounds__(FT) fused_small_kernel(const float* __restrict
     float* so = qk + MAX_STEPS * 2 * DK;
     __shared__ float red[MAX_STEPS][8], red2[REC_TOKENS][4];
     __shared__ float s_beta[MAX_STEPS], s_decay[MAX_STEPS];
-    const int vh = blockIdx.x, kh = vh / 3, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int vh = blockIdx.x, kh = vh / G, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int col = tid >> 2, part = tid & 3;
     // Channels handled by this block: q[kh], k[kh], v[vh] (384); threads 0..383 own one each.
     const int ch = tid < DK ? kh * DK + tid : tid < 2 * DK ? KH * DK + kh * DK + (tid - DK) : 2 * KH * DK + vh * DV + (tid - 2 * DK);
@@ -526,7 +585,7 @@ __global__ void __launch_bounds__(FT) fused_small_kernel(const float* __restrict
     __syncthreads();
     if (tid == 0) {
         unsigned* ticket = reinterpret_cast<unsigned*>(conv_state + 3 * C) + kh;
-        s_qk_writer = atomicAdd(ticket, 1u) == 2;
+        s_qk_writer = atomicAdd(ticket, 1u) == G - 1;
         if (s_qk_writer) atomicExch(ticket, 0u);
     }
     __syncthreads();
@@ -541,7 +600,7 @@ __global__ void __launch_bounds__(FT) fused_small_kernel(const float* __restrict
 
     // All raw inputs up front: replayed records (previous step's accepted tokens), then this step's rows.
     const int replay = rec ? ctl[0] : 0, parity = rec ? ctl[1] : 0;
-    const float* prev = rec ? rec + (size_t)parity * REC_TOKENS * REC : nullptr;
+    const float* prev = rec ? rec + (size_t)parity * REC_TOKENS * REC<M> : nullptr;
     const int steps = replay + T;
     // Eight steps' loads in flight at a time.
     if (owns_channel)
@@ -550,7 +609,7 @@ __global__ void __launch_bounds__(FT) fused_small_kernel(const float* __restrict
 #pragma unroll
             for (int j = 0; j < 8; ++j) {
                 const int i = i0 + j;
-                if (i < steps) v[j] = (i < replay ? prev + (size_t)i * REC : proj + (size_t)(i - replay) * ld)[ch];
+                if (i < steps) v[j] = (i < replay ? prev + (size_t)i * REC<M> : proj + (size_t)(i - replay) * ld)[ch];
             }
 #pragma unroll
             for (int j = 0; j < 8; ++j)
@@ -558,20 +617,20 @@ __global__ void __launch_bounds__(FT) fused_small_kernel(const float* __restrict
         }
     if (tid < steps) {
         const int i = tid;
-        const float* row = i < replay ? prev + (size_t)i * REC : proj + (size_t)(i - replay) * ld;
+        const float* row = i < replay ? prev + (size_t)i * REC<M> : proj + (size_t)(i - replay) * ld;
         const float xa = row[(i < replay ? C : a_col) + vh] + bias;
         s_decay[i] = __expf(A * (xa > 20.0f ? xa : log1pf(__expf(xa))));
         s_beta[i] = sigmoidf(row[(i < replay ? C + VH : b_col) + vh]);
     }
     // Record this step's tokens for the next replay (other parity) when deferring.
-    float* next = rec ? rec + (size_t)(parity ^ 1) * REC_TOKENS * REC : nullptr;
+    float* next = rec ? rec + (size_t)(parity ^ 1) * REC_TOKENS * REC<M> : nullptr;
     if (defer && next)
         for (int t = 0; t < T; ++t) {
             const float* row = proj + (size_t)t * ld;
-            if (writes_conv) next[(size_t)t * REC + ch] = row[ch];
+            if (writes_conv) next[(size_t)t * REC<M> + ch] = row[ch];
             if (tid == 0) {
-                next[(size_t)t * REC + C + vh] = row[a_col + vh];
-                next[(size_t)t * REC + C + VH + vh] = row[b_col + vh];
+                next[(size_t)t * REC<M> + C + vh] = row[a_col + vh];
+                next[(size_t)t * REC<M> + C + VH + vh] = row[b_col + vh];
             }
         }
 
@@ -664,7 +723,9 @@ __global__ void __launch_bounds__(FT) fused_small_kernel(const float* __restrict
 extern "C" size_t quench6k_gdn_conv_tickets() { return KH; }
 
 // proj: the fused GDN projection rows [T, ld] (qkv at column 0, z/a/b at the given columns).
-extern "C" size_t quench6k_gdn_record_floats() { return (size_t)2 * REC_TOKENS * REC; }
+extern "C" size_t quench6k_gdn_record_floats() {
+    return sq_with_shape([](auto m) { return (size_t)2 * REC_TOKENS * REC<decltype(m)>; });
+}
 
 // rec/ctl (optional, speculative decoding): double-buffered per-token records
 // (quench6k_gdn_record_floats() floats) and the control word {tokens to replay, record parity}.
@@ -674,20 +735,25 @@ extern "C" cudaError_t quench6k_gdn_fused_small(const float* proj, int ld, int T
                                              float* state, const void* a_log, const void* dt_bias, const void* norm_w,
                                              int z_col, int a_col, int b_col, void* y, float* rec, const int* ctl,
                                              int defer, cudaStream_t st) {
-    if (T > REC_TOKENS && rec && defer) return cudaErrorInvalidValue;
-    if (T == 0 && !rec) return cudaSuccess;
-    // Dynamic shared memory holds the raw inputs of every processed token (replay + new).
-    const size_t smem = ((size_t)MAX_STEPS * 5 * DK + (size_t)REC_TOKENS * DV) * sizeof(float);
-    static bool configured = false;
-    if (!configured) {
-        cudaFuncSetAttribute(fused_small_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
-        configured = true;
-    }
-    if (T > REC_TOKENS) return cudaErrorInvalidValue;
-    SQ_CHECK_LAUNCH(sq_launch(fused_small_kernel, VH, FT, smem, st, proj, ld, T, static_cast<const __nv_bfloat16*>(conv_w), conv_state, state,
-                                          static_cast<const __nv_bfloat16*>(a_log),
-                                          static_cast<const __nv_bfloat16*>(dt_bias),
-                                          static_cast<const __nv_bfloat16*>(norm_w), z_col, a_col, b_col,
-                                          static_cast<__nv_bfloat16*>(y), rec, ctl, defer));
-    SQ_RETURN_LAUNCH();
+    return sq_with_shape([&](auto sq_shape_) -> cudaError_t {
+        using M = decltype(sq_shape_);
+        [[maybe_unused]] constexpr int VH = GdnDims<M>::VH;
+        [[maybe_unused]] constexpr int C = GdnDims<M>::C;
+        if (T > REC_TOKENS && rec && defer) return cudaErrorInvalidValue;
+        if (T == 0 && !rec) return cudaSuccess;
+        // Dynamic shared memory holds the raw inputs of every processed token (replay + new).
+        const size_t smem = ((size_t)MAX_STEPS * 5 * DK + (size_t)REC_TOKENS * DV) * sizeof(float);
+        static bool configured = false;
+        if (!configured) {
+            cudaFuncSetAttribute(fused_small_kernel<M>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
+            configured = true;
+        }
+        if (T > REC_TOKENS) return cudaErrorInvalidValue;
+        SQ_CHECK_LAUNCH(sq_launch(fused_small_kernel<M>, VH, FT, smem, st, proj, ld, T, static_cast<const __nv_bfloat16*>(conv_w), conv_state, state,
+                                              static_cast<const __nv_bfloat16*>(a_log),
+                                              static_cast<const __nv_bfloat16*>(dt_bias),
+                                              static_cast<const __nv_bfloat16*>(norm_w), z_col, a_col, b_col,
+                                              static_cast<__nv_bfloat16*>(y), rec, ctl, defer));
+        SQ_RETURN_LAUNCH();
+    });
 }

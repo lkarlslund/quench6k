@@ -8,7 +8,7 @@ use std::path::Path;
 use anyhow::{Context, Result, bail, ensure};
 use quench6k_cuda::{DeviceBuffer, Stream};
 
-use crate::model::{Block, D, LAYERS, Model};
+use crate::model::{Block, Model, dims};
 
 /// Input width of the output projections (GDN value heads, QSA heads).
 pub const K: usize = 6144;
@@ -58,6 +58,7 @@ fn floats(dtype: &str, data: &[u8]) -> Result<Vec<f32>> {
 
 impl Adapter {
     pub fn load(dir: &Path, model: &Model, stream: &Stream) -> Result<Self> {
+        crate::model::require_flash_next("a rank-1 adapter")?;
         let config: serde_json::Value = serde_json::from_slice(
             &std::fs::read(dir.join("adapter_config.json"))
                 .with_context(|| format!("reading {}/adapter_config.json", dir.display()))?,
@@ -93,7 +94,7 @@ impl Adapter {
             floats(t["dtype"].as_str().unwrap_or(""), &data[a..b])
         };
         let mut layers: Vec<Option<(DeviceBuffer, DeviceBuffer)>> =
-            (0..LAYERS).map(|_| None).collect();
+            (0..dims().layers).map(|_| None).collect();
         let mut found = 0;
         for name in header.keys().filter(|n| n.ends_with(".lora_A.weight")) {
             let module = name.trim_end_matches(".lora_A.weight");
@@ -108,7 +109,7 @@ impl Adapter {
                 .parse()
                 .with_context(|| format!("{name}: layer index"))?;
             ensure!(
-                layer < LAYERS && module.contains("model.language_model.layers."),
+                layer < dims().layers && module.contains("model.language_model.layers."),
                 "{name}: not a text-model layer"
             );
             match (proj, &model.layers[layer].block) {
@@ -118,11 +119,11 @@ impl Adapter {
                 ),
             }
             let a = tensor(name, [1, K])?;
-            let b: Vec<f32> = tensor(&format!("{module}.lora_B.weight"), [D, 1])?
+            let b: Vec<f32> = tensor(&format!("{module}.lora_B.weight"), [dims().d, 1])?
                 .iter()
                 .map(|v| v * scaling)
                 .collect();
-            let (da, db) = (DeviceBuffer::zeroed(K * 4)?, DeviceBuffer::zeroed(D * 4)?);
+            let (da, db) = (DeviceBuffer::zeroed(K * 4)?, DeviceBuffer::zeroed(dims().d * 4)?);
             stream.upload(&da, &a)?;
             stream.upload(&db, &b)?;
             ensure!(
@@ -138,7 +139,7 @@ impl Adapter {
 
     /// Layers the adapter changes.
     pub fn layer_indices(&self) -> Vec<usize> {
-        (0..LAYERS).filter(|&l| self.layers[l].is_some()).collect()
+        (0..dims().layers).filter(|&l| self.layers[l].is_some()).collect()
     }
 }
 

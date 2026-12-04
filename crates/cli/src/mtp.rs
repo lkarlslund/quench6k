@@ -7,7 +7,7 @@ use std::path::Path;
 use anyhow::Result;
 use quench6k_cuda::DeviceBuffer;
 use quench6k_engine::forward::{self, HeadWorkspace, SequenceState, Workspace};
-use quench6k_engine::model::{D, H, Precision};
+use quench6k_engine::model::{Precision, dims};
 
 const DRAFTS: usize = 3;
 
@@ -30,17 +30,17 @@ pub fn probe(
     let mut ws = Workspace::for_model(&model, chunk, cap)?;
     let hw = HeadWorkspace::new(1, 1)?;
     let mut state = SequenceState::with_mtp(cap, true)?;
-    let pending = DeviceBuffer::zeroed(H * 4)?;
-    let row = (H * 4) as u64;
+    let pending = DeviceBuffer::zeroed(dims().h * 4)?;
+    let row = (dims().h * 4) as u64;
 
     // Prefill: the MTP layer sees each prompt token paired with the previous position's hidden row.
     for c0 in (0..prompt.len()).step_by(chunk) {
         let c = &prompt[c0..(c0 + chunk).min(prompt.len())];
         let t = c.len();
         forward::forward(&model, &mut state, &mut ws, &s, c)?;
-        s.copy_d2d(ws.mtp_hin, pending.addr(), H * 4)?;
-        s.copy_d2d(ws.mtp_hin + row, ws.h, (t - 1) * H * 4)?;
-        s.copy_d2d(pending.addr(), ws.h + (t - 1) as u64 * row, H * 4)?;
+        s.copy_d2d(ws.mtp_hin, pending.addr(), dims().h * 4)?;
+        s.copy_d2d(ws.mtp_hin + row, ws.h, (t - 1) * dims().h * 4)?;
+        s.copy_d2d(pending.addr(), ws.h + (t - 1) as u64 * row, dims().h * 4)?;
         forward::prepare_mtp(&mut ws, c0, c)?;
         forward::forward_mtp(&model, &state, &ws, &s, t, ws.mtp_hin, None)?;
         s.synchronize()?;
@@ -55,19 +55,19 @@ pub fn probe(
         let p = state.len();
         // Draft chain from (h_{p-1}, next) at p.
         let mut d = [0i32; DRAFTS];
-        s.copy_d2d(ws.mtp_hin, pending.addr(), H * 4)?;
+        s.copy_d2d(ws.mtp_hin, pending.addr(), dims().h * 4)?;
         let mut tok = next;
         for (j, slot) in d.iter_mut().enumerate() {
             forward::prepare_mtp(&mut ws, p + j, &[tok])?;
             forward::forward_mtp(&model, &state, &ws, &s, 1, ws.mtp_hin, None)?;
             *slot = forward::head_stats(&model, &hw, &s, ws.out, &[0], 1)?.top_ids[0];
-            s.copy_d2d(ws.mtp_hin, ws.h, H * 4)?;
+            s.copy_d2d(ws.mtp_hin, ws.h, dims().h * 4)?;
             tok = *slot;
         }
         drafts.push(d);
         // Target step on `next`.
         forward::forward(&model, &mut state, &mut ws, &s, &[next])?;
-        s.copy_d2d(pending.addr(), ws.h, H * 4)?;
+        s.copy_d2d(pending.addr(), ws.h, dims().h * 4)?;
         next = forward::head_stats(&model, &hw, &s, ws.out, &[0], 1)?.top_ids[0];
         target.push(next);
     }
@@ -99,7 +99,7 @@ pub fn probe(
         "expected tokens per verification round with 3 drafts: {:.2}",
         1.0 + mean
     );
-    let _ = D;
+    let _ = dims().d;
     Ok(())
 }
 
@@ -139,7 +139,7 @@ pub fn check(
     for c in prompt.chunks(chunk) {
         forward::forward(&model, &mut state, &mut ws, &s, c)?;
     }
-    let last = ws.out + (((prompt.len() - 1) % chunk) * D * 2) as u64;
+    let last = ws.out + (((prompt.len() - 1) % chunk) * dims().d * 2) as u64;
     let mut next = forward::head_stats(&model, &hw, &s, last, &[0], 1)?.top_ids[0];
     let t0 = std::time::Instant::now();
     let mut plain = Vec::with_capacity(n);

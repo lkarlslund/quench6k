@@ -28,6 +28,8 @@ use quench6k_engine::selection;
 
 #[derive(Clone, Copy, clap::ValueEnum)]
 enum PrecisionArg {
+    /// The model's profile: int8g for Flash-Next, bf16 for Qwen4-35B-A3B.
+    Default,
     Bf16,
     Int8g,
 }
@@ -37,6 +39,7 @@ impl From<PrecisionArg> for Precision {
         match p {
             PrecisionArg::Bf16 => Precision::Bf16,
             PrecisionArg::Int8g => Precision::Int8Group,
+            PrecisionArg::Default => Precision::Default,
         }
     }
 }
@@ -98,6 +101,10 @@ pub fn load(
 ) -> Result<(Model, quench6k_cuda::Stream)> {
     quench6k_cuda::set_device(0)?;
     let ckpt = Checkpoint::open(model_dir)?;
+    let precision = match precision {
+        Precision::Default => quench6k_engine::model::Dims::of_checkpoint(model_dir)?.precision,
+        p => p,
+    };
     let stream = quench6k_cuda::Stream::new()?;
     let (mut model, stats) =
         quench6k_engine::model::load_text(&ckpt, precision, mtp, LoadOptions::default(), &stream)?;
@@ -158,7 +165,7 @@ enum Command {
         #[arg(long)]
         model: PathBuf,
         /// Non-expert projection precision: bf16 (checkpoint) or int8g (INT8, a scale per 64 weights).
-        #[arg(long, value_enum, default_value_t = PrecisionArg::Int8g)]
+        #[arg(long, value_enum, default_value_t = PrecisionArg::Default)]
         precision: PrecisionArg,
         /// Fixture directories (each with sequence.json).
         #[arg(long, num_args = 1.., required = true)]
@@ -186,7 +193,7 @@ enum Command {
         #[arg(long)]
         model: PathBuf,
         /// Non-expert projection precision: bf16 (checkpoint) or int8g (INT8, a scale per 64 weights).
-        #[arg(long, value_enum, default_value_t = PrecisionArg::Int8g)]
+        #[arg(long, value_enum, default_value_t = PrecisionArg::Default)]
         precision: PrecisionArg,
         #[arg(long, num_args = 1.., required = true)]
         fixture: Vec<PathBuf>,
@@ -366,7 +373,7 @@ enum Command {
         #[arg(long)]
         model: PathBuf,
         /// Non-expert projection precision: bf16 (checkpoint) or int8g (INT8, a scale per 64 weights).
-        #[arg(long, value_enum, default_value_t = PrecisionArg::Int8g)]
+        #[arg(long, value_enum, default_value_t = PrecisionArg::Default)]
         precision: PrecisionArg,
         #[arg(long, num_args = 1.., default_values_t = [512usize])]
         ctx: Vec<usize>,
@@ -495,7 +502,7 @@ enum Command {
     MtpProbe {
         #[arg(long)]
         model: PathBuf,
-        #[arg(long, value_enum, default_value_t = PrecisionArg::Int8g)]
+        #[arg(long, value_enum, default_value_t = PrecisionArg::Default)]
         precision: PrecisionArg,
         #[arg(long)]
         fixture: PathBuf,
@@ -508,7 +515,7 @@ enum Command {
     SpecCheck {
         #[arg(long)]
         model: PathBuf,
-        #[arg(long, value_enum, default_value_t = PrecisionArg::Int8g)]
+        #[arg(long, value_enum, default_value_t = PrecisionArg::Default)]
         precision: PrecisionArg,
         #[arg(long)]
         fixture: PathBuf,
@@ -924,15 +931,7 @@ fn main() -> Result<()> {
                 "{} is inside a git checkout; conversation data must not get near a repository",
                 dir.display()
             );
-            let tokenizer = tokenizers::Tokenizer::from_file(model.join("tokenizer.json"))
-                .map_err(|e| anyhow::anyhow!("tokenizer.json: {e}"))?;
-            let turn: Vec<i32> = tokenizer
-                .encode("<|im_start|>assistant\n", false)
-                .map_err(|e| anyhow::anyhow!("{e}"))?
-                .get_ids()
-                .iter()
-                .map(|&t| t as i32)
-                .collect();
+            let turn: Vec<i32> = chat::Chat::load(&model, None)?.encode("<|im_start|>assistant\n")?;
             let ids = quench6k_engine::context_store::file_tokens(&file)?;
             // Image spans carry negative content keys (session::ImageInput) and need their pixels.
             ensure!(
@@ -1192,7 +1191,7 @@ fn generate(
         for c in prompt.chunks(1024) {
             forward::forward(&model, &mut state, &mut ws, &stream, c)?;
         }
-        let last = ws.out + ((prompt.len() - 1) % 1024 * quench6k_engine::model::D * 2) as u64;
+        let last = ws.out + ((prompt.len() - 1) % 1024 * quench6k_engine::model::dims().d * 2) as u64;
         let mut next = forward::head_stats(&model, &hw, &stream, last, &[0], 1)?.top_ids[0];
         let t0 = std::time::Instant::now();
         let mut steps = 0;
@@ -1262,7 +1261,7 @@ fn chat_once(
 ) -> Result<()> {
     use std::io::Write;
     let chat = chat::Chat::load(model_dir, None)?;
-    let (mut model, stream) = load(model_dir, Precision::Int8Group, true)?;
+    let (mut model, stream) = load(model_dir, Precision::Default, true)?;
     let strength = steer.attach(&mut model, &stream)?;
     let t0 = std::time::Instant::now();
     let mut session = quench6k_engine::session::Session::new(
@@ -1371,7 +1370,7 @@ fn batch_check(
         "--seqs: 2 to {}",
         forward::MAX_SEGMENTS
     );
-    let (model, s) = load(model_dir, Precision::Int8Group, true)?;
+    let (model, s) = load(model_dir, Precision::Default, true)?;
     let distinct: Vec<Vec<i32>> = fixtures
         .iter()
         .map(|f| -> Result<Vec<i32>> {
@@ -1391,7 +1390,7 @@ fn batch_check(
         for c in p.chunks(2048) {
             forward::forward(&model, &mut st, ws, &s, c)?;
         }
-        let last = ws.out + (((p.len() - 1) % 2048) * 2560 * 2) as u64;
+        let last = ws.out + (((p.len() - 1) % 2048) * quench6k_engine::model::dims().d * 2) as u64;
         forward::head_argmax_into(&model, &hw, &s, last, 1, out.addr())?;
         Ok((st, s.download::<i32>(out.addr(), 1)?[0]))
     };
@@ -1591,11 +1590,12 @@ fn vision_check(
             );
             let own = vm.encode(&s, &clip.input)?;
             let got: Vec<f32> = s.download(own.addr(), want.len())?;
+            let d = quench6k_engine::model::dims().d;
             let cos: f64 = (0..input.tokens())
                 .map(|t| {
                     let (a, b) = (
-                        &got[t * 2560..(t + 1) * 2560],
-                        &want[t * 2560..(t + 1) * 2560],
+                        &got[t * d..(t + 1) * d],
+                        &want[t * d..(t + 1) * d],
                     );
                     let dot: f64 = a
                         .iter()
@@ -1649,10 +1649,11 @@ fn vision_check(
     let got: Vec<f32> = s.download(out.addr(), want.len())?;
     let (mut max_err, mut sum_err, mut min_cos, mut sum_cos) = (0f64, 0f64, 1f64, 0f64);
     let tokens = input.tokens();
+    let d = quench6k_engine::model::dims().d;
     for t in 0..tokens {
         let (a, b) = (
-            &got[t * 2560..(t + 1) * 2560],
-            &want[t * 2560..(t + 1) * 2560],
+            &got[t * d..(t + 1) * d],
+            &want[t * d..(t + 1) * d],
         );
         let (mut dot, mut na, mut nb) = (0f64, 0f64, 0f64);
         for (x, y) in a.iter().zip(b) {

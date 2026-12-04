@@ -8,12 +8,20 @@
 //   hc_up_mix  u = up . z for the 4 rows of each feature d; m[d] = mean_s sigmoid(u_s) x_s r_s (1 + g_s);
 //              the updated residual x is written back to h
 
+#include "qwen_shape.cuh"
 #include "variants.cuh"
 #include "wfmt.cuh"
 
 namespace {
 
-constexpr int D = 2560, S = 4, H = S * D, RANK = 320, SPLIT = 512, SPLITS = H / SPLIT, WARPS = 8;
+constexpr int S = 4, SPLIT = 512, WARPS = 8;
+
+// Shape-dependent sizes: residual H = 4 D in SPLITS stream-aligned 512-column splits.
+template <class M>
+struct HcDims {
+    static constexpr int D = M::D, H = S * D, RANK = M::RANK, SPLITS = H / SPLIT;
+    static_assert(D % SPLIT == 0, "stream-aligned splits");
+};
 constexpr float EPS = 1e-6f;
 
 template <WFmt F>
@@ -40,11 +48,12 @@ SQ_DEVICE void load4(const uint8_t* row, int k, float* w) {
 // grid (ceil(N / 16), SPLITS); warp w owns rows 16 blockIdx.x + 2w, +1 (down rows, then injection rows)
 // over the block's 512-column split; lane l covers columns 4 l + 128 j (j < 4). The block first stages
 // x = h (+ y * inj_prev) of all its tokens' split in shared memory with one cooperative load.
-template <WFmt F, int MAXT>
+template <class M, WFmt F, int MAXT>
 __global__ void __launch_bounds__(WARPS * 32) hc_down_kernel(const float* h, int T, const float* y, const float* inj_prev,
                                                              const uint8_t* __restrict__ wd, const float* __restrict__ sd,
                                                              const uint8_t* __restrict__ wi, const float* __restrict__ si,
                                                              int N, float* partial, float* xsq) {
+    constexpr int D = HcDims<M>::D, H = HcDims<M>::H, RANK = HcDims<M>::RANK, SPLITS = HcDims<M>::SPLITS;
     pdl_launch_dependents();
     __shared__ __align__(16) float xs[MAXT][SPLIT];
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, sp = blockIdx.y, s = sp / (SPLITS / S);
@@ -140,8 +149,10 @@ __global__ void __launch_bounds__(WARPS * 32) hc_down_kernel(const float* h, int
 }
 
 // One thread per (t, j < N).
+template <class M>
 __global__ void hc_finish_kernel(const float* partial, const float* xsq, int T, int N, __nv_bfloat16* z, float* inj,
                                  float* r) {
+    constexpr int D = HcDims<M>::D, RANK = HcDims<M>::RANK, SPLITS = HcDims<M>::SPLITS;
     pdl_launch_dependents();
     pdl_wait();
     const int item = blockIdx.x * blockDim.x + threadIdx.x;
@@ -166,13 +177,15 @@ __global__ void hc_finish_kernel(const float* partial, const float* xsq, int T, 
         for (int s = 0; s < S; ++s) r[t * S + s] = rs[s];
 }
 
-// grid (D / 8): warp w owns feature d = 8 blockIdx.x + w, i.e. up rows s * D + d; lanes 0..19 cover K = 320.
-template <WFmt F, int MAXT>
+// grid (D / 8): warp w owns feature d = 8 blockIdx.x + w, i.e. up rows s * D + d; lanes 0 .. RANK / 16 - 1
+// cover K = RANK.
+template <class M, WFmt F, int MAXT>
 __global__ void __launch_bounds__(WARPS * 32) hc_up_mix_kernel(float* h, int T, const float* y, const float* inj_prev,
                                                                const uint8_t* __restrict__ wu, const float* __restrict__ su,
                                                                const __nv_bfloat16* __restrict__ g,
                                                                const __nv_bfloat16* z, const float* r,
                                                                __nv_bfloat16* m, int preload) {
+    constexpr int D = HcDims<M>::D, H = HcDims<M>::H, RANK = HcDims<M>::RANK;
     pdl_launch_dependents();
     const int lane = threadIdx.x & 31, d = blockIdx.x * WARPS + (threadIdx.x >> 5);
     const bool active = lane < RANK / 16;
@@ -254,22 +267,23 @@ __global__ void __launch_bounds__(WARPS * 32) hc_up_mix_kernel(float* h, int T, 
     }
 }
 
-template <WFmt F, int MAXT>
+template <class M, WFmt F, int MAXT>
 cudaError_t launch(float* h, int T, const float* y, const float* inj_prev, const uint8_t* wd, const float* sd,
                    const uint8_t* wi, const float* si, const uint8_t* wu, const float* su, const __nv_bfloat16* g,
                    float* scratch, __nv_bfloat16* z, float* r, float* inj, __nv_bfloat16* m, cudaStream_t st) {
+    constexpr int D = HcDims<M>::D, RANK = HcDims<M>::RANK, SPLITS = HcDims<M>::SPLITS;
     const int N = wi ? RANK + S : RANK;
     float* partial = scratch;
     float* xsq = scratch + (size_t)SPLITS * T * (RANK + S);
-    SQ_CHECK_LAUNCH(sq_launch(hc_down_kernel<F, MAXT>, dim3((N + 15) / 16, SPLITS), WARPS * 32, 0, st, h, T, y, inj_prev,
+    SQ_CHECK_LAUNCH(sq_launch(hc_down_kernel<M, F, MAXT>, dim3((N + 15) / 16, SPLITS), WARPS * 32, 0, st, h, T, y, inj_prev,
                               wd, sd, wi, si, N, partial, xsq));
-    SQ_CHECK_LAUNCH(sq_launch(hc_finish_kernel, (T * N + 255) / 256, 256, 0, st, partial, xsq, T, N, z, inj, r));
-    SQ_CHECK_LAUNCH(sq_launch(hc_up_mix_kernel<F, MAXT>, D / WARPS, WARPS * 32, 0, st, h, T, y, inj_prev, wu, su, g, z, r, m,
+    SQ_CHECK_LAUNCH(sq_launch(hc_finish_kernel<M>, (T * N + 255) / 256, 256, 0, st, partial, xsq, T, N, z, inj, r));
+    SQ_CHECK_LAUNCH(sq_launch(hc_up_mix_kernel<M, F, MAXT>, D / WARPS, WARPS * 32, 0, st, h, T, y, inj_prev, wu, su, g, z, r, m,
                               sq_variant("hc.preload", 1)));
     return cudaGetLastError();
 }
 
-template <WFmt F>
+template <class M, WFmt F>
 cudaError_t dispatch_t(float* h, int T, const float* y, const float* inj_prev, const uint8_t* wd, const float* sd,
                        const uint8_t* wi, const float* si, const uint8_t* wu, const float* su, const __nv_bfloat16* g,
                        float* scratch, __nv_bfloat16* z, float* r, float* inj, __nv_bfloat16* m, cudaStream_t st) {
@@ -277,22 +291,27 @@ cudaError_t dispatch_t(float* h, int T, const float* y, const float* inj_prev, c
     // 5- and 6-row instances (kbench rows.hc, full model: -2.2% and -1.1% per step); 7 measured slower.
     // No 3-row instance: token groups of 3 break warp_sum_slots (power-of-two slot counts).
     const int R = sq_rows(T == 3 ? 4 : T, "rows.hc", 1 << 5 | 1 << 6);
-    if (R <= 1) return launch<F, 1>(SQ_ARGS);
-    if (R <= 2) return launch<F, 2>(SQ_ARGS);
-    if (R <= 4) return launch<F, 4>(SQ_ARGS);
-    if (R <= 5) return launch<F, 5>(SQ_ARGS);
-    if (R <= 6) return launch<F, 6>(SQ_ARGS);
-    if (R <= 8) return launch<F, 8>(SQ_ARGS);
-    return launch<F, 16>(SQ_ARGS);
+    if (R <= 1) return launch<M, F, 1>(SQ_ARGS);
+    if (R <= 2) return launch<M, F, 2>(SQ_ARGS);
+    if (R <= 4) return launch<M, F, 4>(SQ_ARGS);
+    if (R <= 5) return launch<M, F, 5>(SQ_ARGS);
+    if (R <= 6) return launch<M, F, 6>(SQ_ARGS);
+    if (R <= 8) return launch<M, F, 8>(SQ_ARGS);
+    return launch<M, F, 16>(SQ_ARGS);
 #undef SQ_ARGS
 }
 
 }  // namespace
 
-extern "C" size_t quench6k_hc_small_scratch_floats(int T) { return (size_t)SPLITS * T * (RANK + S) + SPLITS * T; }
+extern "C" size_t quench6k_hc_small_scratch_floats(int T) {
+    return sq_with_shape([&](auto m) {
+        using C = HcDims<decltype(m)>;
+        return (size_t)C::SPLITS * T * (C::RANK + S) + C::SPLITS * T;
+    });
+}
 
 // fmt: weight format of down, injection and up (0 BF16 or 3 INT8 with a scale per 64 weights).
-// scratch: quench6k_hc_small_scratch_floats(T) floats; z [T, 320] BF16 and r [T, 4] are small-batch buffers.
+// scratch: quench6k_hc_small_scratch_floats(T) floats; z [T, rank] BF16 and r [T, 4] are small-batch buffers.
 extern "C" cudaError_t quench6k_hc_small(int fmt, float* h, int T, const float* y, const float* inj_prev, const void* wd,
                                        const float* sd, const void* wi, const float* si, const void* wu, const float* su,
                                        const void* g, float* scratch, void* z, float* r, float* inj, void* m,
@@ -305,7 +324,7 @@ extern "C" cudaError_t quench6k_hc_small(int fmt, float* h, int T, const float* 
     const auto* gb = static_cast<const __nv_bfloat16*>(g);
     auto* zb = static_cast<__nv_bfloat16*>(z);
     auto* mb = static_cast<__nv_bfloat16*>(m);
-    if (fmt == 0) return dispatch_t<WFmt::BF16>(h, T, y, inj_prev, d8, sd, i8, si, u8, su, gb, scratch, zb, r, inj, mb, st);
-    if (fmt == 3) return dispatch_t<WFmt::INT8G>(h, T, y, inj_prev, d8, sd, i8, si, u8, su, gb, scratch, zb, r, inj, mb, st);
-    return cudaErrorInvalidValue;
+    SQ_SHAPED(if (fmt == 0) return dispatch_t<M, WFmt::BF16>(h, T, y, inj_prev, d8, sd, i8, si, u8, su, gb, scratch, zb, r, inj, mb, st);
+              if (fmt == 3) return dispatch_t<M, WFmt::INT8G>(h, T, y, inj_prev, d8, sd, i8, si, u8, su, gb, scratch, zb, r, inj, mb, st);
+              return cudaErrorInvalidValue;);
 }
