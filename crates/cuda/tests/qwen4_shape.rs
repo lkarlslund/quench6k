@@ -163,6 +163,14 @@ fn gdn_chunked_matches_sequential() {
             println!("T={t} mode {mode}: output error {eo:.2e}, state error {es:.2e}");
             assert!(eo < 1e-4 && es < 1e-4, "T={t} mode {mode}: output {eo}, state {es}");
         }
+        // The tensor-core state walk gives the same bits with every column slab count.
+        variants::set("gdn.slabs", 3);
+        let three = run(2);
+        for slabs in [4, 5, 6] {
+            variants::set("gdn.slabs", slabs);
+            assert!(run(2) == three, "T={t}: {slabs} state slabs change the tensor-core GDN's bits");
+        }
+        variants::clear();
     }
 }
 

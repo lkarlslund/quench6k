@@ -10,6 +10,7 @@
 
 #include <cuda_fp8.h>
 
+#include "qwen_shape.cuh"
 #include "variants.cuh"
 #include "wfmt.cuh"
 
@@ -233,8 +234,9 @@ cudaError_t launch_m(const __nv_bfloat16* X, int ldx, const uint8_t* W, const fl
     const int pre = variant ? sq_variant_shape("gemv.pre", N, pre_default) : 5, nw = variant ? sq_variant_shape("gemv.warps", N, WARPS) : WARPS;
     int rows = variant ? sq_variant_shape("gemv.rows", N, 0) : 0;
     // Default: two rows per warp when that still gives at least one CTA per SM, otherwise one; four-row
-    // steps (MTP verify rounds) always take two (kbench: 1.1% faster per verify step).
-    if (rows == 0) rows = M == 4 || (N + 2 * nw - 1) / (2 * nw) * splits >= 188 ? 2 : 1;
+    // steps (MTP verify rounds) always take two (kbench: 1.1% faster per verify step). Qwen4-35B-A3B's
+    // BF16 projections take two always (kbench: its 2048-row output projections -2% per decode step).
+    if (rows == 0) rows = M == 4 || sq_qwen_shape_id == 1 || (N + 2 * nw - 1) / (2 * nw) * splits >= 188 ? 2 : 1;
     cudaError_t e;
     if (rows == 1) e = launch_r<F, M, 1>(pre, nw, X, ldx, W, scale, Y, ldy, partial, N, K, splits, k_per_split, alpha, accumulate, st, seg);
     else if (rows == 2) e = launch_r<F, M, 2>(pre, nw, X, ldx, W, scale, Y, ldy, partial, N, K, splits, k_per_split, alpha, accumulate, st, seg);
