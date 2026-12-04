@@ -377,7 +377,7 @@ impl Default for LoadOptions {
             threads: 8,
             chunk_bytes: 32 << 20,
             direct: true,
-            layers: crate::model::LAYERS,
+            layers: crate::model::dims().layers,
         }
     }
 }

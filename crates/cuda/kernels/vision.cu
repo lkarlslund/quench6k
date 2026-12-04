@@ -2,7 +2,7 @@
 // bidirectional attention for the 27-block ViT and its patch merger. Projections themselves run on
 // the dense BF16 GEMM. Width 1152 = 16 heads x 72; activations FP32, GEMM inputs BF16.
 
-#include "common.cuh"
+#include "qwen_shape.cuh"
 
 namespace {
 
@@ -156,8 +156,9 @@ __global__ void pad_cols_kernel(const __nv_bfloat16* __restrict__ src, int k, __
 }
 
 // h[r, s, :] = BF16(emb[r, :]) for the 4 residual streams (vision tokens' input embedding).
+template <class M>
 __global__ void embed_rows_kernel(const float* __restrict__ emb, float* h) {
-    constexpr int D = 2560, S = 4;
+    constexpr int D = M::D, S = 4;
     const int r = blockIdx.x;
     for (int d = threadIdx.x; d < D; d += blockDim.x) {
         const float v = bf2f(f2bf(emb[(size_t)r * D + d]));
@@ -170,8 +171,10 @@ __global__ void embed_rows_kernel(const float* __restrict__ emb, float* h) {
 
 extern "C" cudaError_t quench6k_embed_rows(const float* emb, int rows, float* h, cudaStream_t st) {
     if (rows == 0) return cudaSuccess;
-    embed_rows_kernel<<<rows, 256, 0, st>>>(emb, h);
-    return cudaGetLastError();
+    return sq_with_shape([&](auto m) {
+        embed_rows_kernel<decltype(m)><<<rows, 256, 0, st>>>(emb, h);
+        return cudaGetLastError();
+    });
 }
 
 extern "C" cudaError_t quench6k_vit_layernorm(const float* x, int t, int d, const void* w, const void* b, void* out, cudaStream_t st) {

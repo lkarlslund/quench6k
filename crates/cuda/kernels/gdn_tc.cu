@@ -14,10 +14,14 @@
 // it: without the MMAs it takes 40% of the time.
 
 #include "mma.cuh"
+#include "qwen_shape.cuh"
 
 namespace {
 
-constexpr int C = 10240, KH = 16, VH = 48, DK = 128, DV = 128;
+constexpr int KH = 16, DK = 128, DV = 128;
+// Shape-dependent: VH value heads (G = VH / KH per key head), C = 2 KH DK + VH DV channels per token.
+#define SQ_GDN_DIMS                                                                                 \
+    [[maybe_unused]] constexpr int VH = M::VH, G = VH / KH, C = 2 * KH * DK + VH * DV
 constexpr int L = 32;                // chunk length
 constexpr int LDK = DK + 4;          // padded 128-wide rows
 constexpr int CW = 32, LDS = CW + 4;  // state columns per CTA; padded 32-wide rows
@@ -134,7 +138,9 @@ SQ_DEVICE void cp_async4(void* smem, const void* gmem, bool valid) {
 }
 
 // Rows t0 .. t0 + L - 1 (zero past `len`) of `cols` floats at column `col` of the qkv rows into dst [L][ld].
+template <class M>
 SQ_DEVICE void async_rows(float* dst, int ld, const float* __restrict__ qkv, int t0, int len, int col, int cols) {
+    SQ_GDN_DIMS;
     const int per = cols / 4;
     for (int e = threadIdx.x; e < L * per; e += THREADS) {
         const int r = e / per, c4 = (e % per) * 4;
@@ -158,8 +164,10 @@ SQ_DEVICE float warp_scan(float gv) {
 // TB), Tm, Tv [L][L+1].
 constexpr int LT = L + 1;
 constexpr size_t PREP_SMEM = (2 * L * LDK + 3 * L * LT) * sizeof(float);
+template <class M>
 __global__ void __launch_bounds__(THREADS) prep_tc_kernel(const float* __restrict__ qkv, const float* __restrict__ beta,
                                                           const float* __restrict__ g, float* scratch, int T) {
+    SQ_GDN_DIMS;
     pdl_launch_dependents();
     pdl_wait();
     extern __shared__ float sm[];
@@ -169,13 +177,13 @@ __global__ void __launch_bounds__(THREADS) prep_tc_kernel(const float* __restric
     float* Tm = Am + L * LT;
     float* Tv = Tm + L * LT;
     __shared__ float Gs[L], Bs[L];
-    const int ch = blockIdx.x, vh = blockIdx.y, kh = vh / 3, t0 = ch * L, len = min(L, T - t0);
+    const int ch = blockIdx.x, vh = blockIdx.y, kh = vh / G, t0 = ch * L, len = min(L, T - t0);
     const int tid = threadIdx.x, warp = tid >> 5;
     float* outw = scratch + ((size_t)ch * VH + vh) * CH_FLOATS;
     float* outu = outw + CH_W;
     float* outp = outu + CH_U;
-    async_rows(Kb, LDK, qkv, t0, len, KH * DK + kh * DK, DK);
-    async_rows(Qb, LDK, qkv, t0, len, kh * DK, DK);
+    async_rows<M>(Kb, LDK, qkv, t0, len, KH * DK + kh * DK, DK);
+    async_rows<M>(Qb, LDK, qkv, t0, len, kh * DK, DK);
     cp_async_commit();
     if (warp == 0) {
         const int r = tid;
@@ -200,7 +208,7 @@ __global__ void __launch_bounds__(THREADS) prep_tc_kernel(const float* __restric
     }
     __syncthreads();
     // V into Qb (asynchronously) while T = (I + A)^-1 is solved: thread j owns column j of T.
-    async_rows(Qb, LDK, qkv, t0, len, 2 * KH * DK + vh * DV, DV);
+    async_rows<M>(Qb, LDK, qkv, t0, len, 2 * KH * DK + vh * DV, DV);
     cp_async_commit();
     if (tid < L) {
         const int j = tid;
@@ -245,8 +253,10 @@ __global__ void __launch_bounds__(THREADS) prep_tc_kernel(const float* __restric
 // and 40 columns (144 CTAs: one wave).
 constexpr int ST_THREADS = 384, NCMAX = 48, LDN = NCMAX + 4, LDP = L + 4;
 constexpr size_t STATE_SMEM = (DK * LDN + 3 * L * LDK + L * LDP + 2 * L * LDN) * sizeof(float);
+template <class M>
 __global__ void __launch_bounds__(ST_THREADS) state_tc_kernel(const float* __restrict__ qkv, const float* __restrict__ g,
                                                               const float* __restrict__ scratch, float* state, float* out, int T) {
+    SQ_GDN_DIMS;
     pdl_launch_dependents();
     pdl_wait();
     extern __shared__ float sm[];
@@ -259,7 +269,7 @@ __global__ void __launch_bounds__(ST_THREADS) state_tc_kernel(const float* __res
     float* Vn = Ub + L * LDN;     // [L][LDN]
     __shared__ float gbuf[2][L];
     __shared__ float Gs[L], Kd[L];
-    const int vh = blockIdx.x, kh = vh / 3, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int vh = blockIdx.x, kh = vh / G, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     const int c0 = blockIdx.y == 0 ? 0 : 8 + 40 * blockIdx.y, nc = blockIdx.y == 0 ? 48 : 40, nt = nc / 8;
     float* st = state + (size_t)vh * DK * DV;
     for (int e = tid; e < DK * nc; e += ST_THREADS) Ss[(e / nc) * LDN + e % nc] = st[(e / nc) * DV + c0 + e % nc];
@@ -401,21 +411,27 @@ __global__ void __launch_bounds__(ST_THREADS) state_tc_kernel(const float* __res
 
 }  // namespace
 
-extern "C" size_t quench6k_gdn_tc_scratch_floats(int T) { return (size_t)((T + L - 1) / L) * VH * CH_FLOATS; }
+extern "C" size_t quench6k_gdn_tc_scratch_floats(int T) {
+    return sq_with_shape([&](auto m) { return (size_t)((T + L - 1) / L) * decltype(m)::VH * CH_FLOATS; });
+}
 
 extern "C" cudaError_t quench6k_gdn_chunked_tc(const float* qkv, const float* beta, const float* g, float* state, float* out, int T,
                                              float* scratch, cudaStream_t st) {
-    if (T == 0) return cudaSuccess;
-    static bool configured = false;
-    if (!configured) {
-        cudaError_t e = cudaFuncSetAttribute(prep_tc_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)PREP_SMEM);
-        if (e == cudaSuccess) e = cudaFuncSetAttribute(state_tc_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)STATE_SMEM);
-        if (e != cudaSuccess) return e;
-        configured = true;
-    }
-    const int chunks = (T + L - 1) / L;
-    SQ_CHECK_LAUNCH(sq_launch(prep_tc_kernel, dim3(chunks, VH), THREADS, PREP_SMEM, st, qkv, beta, g, scratch, T));
-    SQ_CHECK_LAUNCH(sq_launch(state_tc_kernel, dim3(VH, 3), ST_THREADS, STATE_SMEM, st, qkv, g, static_cast<const float*>(scratch),
-                              state, out, T));
-    SQ_RETURN_LAUNCH();
+    return sq_with_shape([&](auto sq_shape_) -> cudaError_t {
+        using M = decltype(sq_shape_);
+        [[maybe_unused]] constexpr int VH = M::VH;
+        if (T == 0) return cudaSuccess;
+        static bool configured = false;
+        if (!configured) {
+            cudaError_t e = cudaFuncSetAttribute(prep_tc_kernel<M>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)PREP_SMEM);
+            if (e == cudaSuccess) e = cudaFuncSetAttribute(state_tc_kernel<M>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)STATE_SMEM);
+            if (e != cudaSuccess) return e;
+            configured = true;
+        }
+        const int chunks = (T + L - 1) / L;
+        SQ_CHECK_LAUNCH(sq_launch(prep_tc_kernel<M>, dim3(chunks, VH), THREADS, PREP_SMEM, st, qkv, beta, g, scratch, T));
+        SQ_CHECK_LAUNCH(sq_launch(state_tc_kernel<M>, dim3(VH, 3), ST_THREADS, STATE_SMEM, st, qkv, g, static_cast<const float*>(scratch),
+                                  state, out, T));
+        SQ_RETURN_LAUNCH();
+    });
 }

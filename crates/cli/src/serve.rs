@@ -3267,8 +3267,8 @@ mod tests {
 }
 
 /// Writes an activation capture as safetensors: per site and layer `layers.{L}.{name}.{site}` tensors
-/// (premix F32 [4, 2560], mix BF16 [2560], block F32 [2560], moe F32 [2560], router_logits F32 [512],
-/// router_top_ids I32 [10], router_top_weights F32 [10]), `top_ids.{site}` / `top_logprobs.{site}` [20],
+/// (D hidden size, E experts, K routed: premix F32 [4, D], mix BF16 [D], block F32 [D], moe F32 [D],
+/// router_logits F32 [E], router_top_ids I32 [K], router_top_weights F32 [K]), `top_ids.{site}` / `top_logprobs.{site}` [20],
 /// and JSON metadata (request, prompt and completion ids, positions, fire count).
 fn write_capture(
     path: &std::path::Path,
@@ -3277,37 +3277,38 @@ fn write_capture(
     c: &quench6k_engine::session::CaptureResult,
 ) -> Result<()> {
     use quench6k_engine::forward::CaptureLayout as L;
+    let dims = quench6k_engine::model::dims();
     let fields: [(&str, &str, usize, Vec<usize>, usize); 7] = [
         (
             "premix",
             "F32",
-            L::PREMIX,
-            vec![4, 2560],
-            L::MIX - L::PREMIX,
+            L::premix(),
+            vec![4, dims.d],
+            L::mix() - L::premix(),
         ),
-        ("mix", "BF16", L::MIX, vec![2560], L::BLOCK - L::MIX),
-        ("block", "F32", L::BLOCK, vec![2560], L::MOE - L::BLOCK),
-        ("moe", "F32", L::MOE, vec![2560], L::ROUTER - L::MOE),
+        ("mix", "BF16", L::mix(), vec![dims.d], L::block() - L::mix()),
+        ("block", "F32", L::block(), vec![dims.d], L::moe() - L::block()),
+        ("moe", "F32", L::moe(), vec![dims.d], L::router() - L::moe()),
         (
             "router_logits",
             "F32",
-            L::ROUTER,
-            vec![512],
-            L::TOP_I - L::ROUTER,
+            L::router(),
+            vec![dims.experts],
+            L::top_i() - L::router(),
         ),
         (
             "router_top_ids",
             "I32",
-            L::TOP_I,
-            vec![10],
-            L::TOP_W - L::TOP_I,
+            L::top_i(),
+            vec![dims.top_k],
+            L::top_w() - L::top_i(),
         ),
         (
             "router_top_weights",
             "F32",
-            L::TOP_W,
-            vec![10],
-            L::INJ_ATTN - L::TOP_W,
+            L::top_w(),
+            vec![dims.top_k],
+            L::inj_attn() - L::top_w(),
         ),
     ];
     let mut header = serde_json::Map::new();
@@ -3321,10 +3322,10 @@ fn write_capture(
         header.insert(name, json!({"dtype": dtype, "shape": shape, "data_offsets": [data.len(), data.len() + bytes.len()]}));
         data.extend_from_slice(bytes);
     };
-    let layers = quench6k_engine::model::LAYERS;
+    let layers = quench6k_engine::model::dims().layers;
     for site in &c.sites {
         for l in 0..layers {
-            let rec = &site.records[l * L::BYTES..(l + 1) * L::BYTES];
+            let rec = &site.records[l * L::bytes()..(l + 1) * L::bytes()];
             for (name, dtype, off, shape, len) in &fields {
                 add(
                     format!("layers.{l}.{name}.{}", site.name),

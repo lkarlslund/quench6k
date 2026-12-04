@@ -13,7 +13,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use quench6k_engine::atlas::{NeuronId, Recorder, Stats};
 use quench6k_engine::inspect::Pushes;
-use quench6k_engine::model::{EXPERT_WIDTH, EXPERTS, LAYERS};
+use quench6k_engine::model::dims;
 use quench6k_engine::session::{GenParams, Prefill, Session, Variant};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -560,9 +560,9 @@ pub(super) async fn experts(
             b.corpus.lock().unwrap().tokens.len().max(1) as f32,
         )
     });
-    let mut rows: Vec<(f32, usize, usize, f32, Option<f32>)> = (0..LAYERS)
+    let mut rows: Vec<(f32, usize, usize, f32, Option<f32>)> = (0..dims().layers)
         .filter(|l| q.layer.is_none_or(|x| x == *l))
-        .flat_map(|l| (0..EXPERTS).map(move |e| (l, e)))
+        .flat_map(|l| (0..dims().experts).map(move |e| (l, e)))
         .map(|(l, e)| {
             let rate = stats.routed(l, e) as f32 / n;
             let base_rate = base_stats.map(|(b, bn)| b.routed(l, e) as f32 / bn);
@@ -598,7 +598,7 @@ pub(super) async fn lens(State(app): State<Arc<App>>, Json(req): Json<Value>) ->
             )
             .into_response();
         };
-        if layer >= LAYERS || unit >= EXPERT_WIDTH {
+        if layer >= dims().layers || unit >= dims().expert_width {
             return error(StatusCode::BAD_REQUEST, "neuron out of range").into_response();
         }
         neurons.push((layer, int("expert"), unit));

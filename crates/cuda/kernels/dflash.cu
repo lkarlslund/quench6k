@@ -6,7 +6,7 @@
 // The drafter header (int32): [LO] first position held by the ring, [CTX] position of the first context
 // row of this step, [BLK] position of the block's first token, [TOK ..] the block's tokens.
 
-#include "common.cuh"
+#include "qwen_shape.cuh"
 
 namespace {
 
@@ -337,28 +337,33 @@ __global__ void __launch_bounds__(256) select_kernel(const int* __restrict__ ids
 extern "C" int quench6k_dflash_attention_floats() { return KVH * SPLITS * ROWS * (HD + 2); }
 
 extern "C" cudaError_t quench6k_dflash_tap(const float* h, int rows, void* out, int tap, cudaStream_t st) {
+    SQ_FLASH_NEXT_ONLY();  // Flash-Next sizes
     if (rows == 0) return cudaSuccess;
     SQ_CHECK_LAUNCH(sq_launch(tap_kernel, rows, 256, 0, st, h, static_cast<__nv_bfloat16*>(out), tap));
     SQ_RETURN_LAUNCH();
 }
 
 extern "C" cudaError_t quench6k_dflash_rmsnorm(const float* x, int ldx, const void* w, void* out, int ldo, int rows, cudaStream_t st) {
+    SQ_FLASH_NEXT_ONLY();  // Flash-Next sizes
     if (rows == 0) return cudaSuccess;
     SQ_CHECK_LAUNCH(sq_launch(rmsnorm_kernel, rows, 256, 0, st, x, ldx, static_cast<const __nv_bfloat16*>(w), static_cast<__nv_bfloat16*>(out), ldo));
     SQ_RETURN_LAUNCH();
 }
 
 extern "C" cudaError_t quench6k_dflash_embed(const int* hdr, const void* table, float* h, cudaStream_t st) {
+    SQ_FLASH_NEXT_ONLY();  // Flash-Next sizes
     SQ_CHECK_LAUNCH(sq_launch(embed_kernel, BLOCK, 256, 0, st, hdr + H_TOK, static_cast<const __nv_bfloat16*>(table), h));
     SQ_RETURN_LAUNCH();
 }
 
 extern "C" cudaError_t quench6k_dflash_header(const int* p, const int* x, int c, int* hdr, int mask, cudaStream_t st) {
+    SQ_FLASH_NEXT_ONLY();  // Flash-Next sizes
     SQ_CHECK_LAUNCH(sq_launch(header_kernel, 1, 32, 0, st, p, x, c, hdr, mask));
     SQ_RETURN_LAUNCH();
 }
 
 extern "C" cudaError_t quench6k_dflash_conv(const void* x, int x_bf16, const float* dyn, int ld_dyn, const void* base, void* y, int add, cudaStream_t st) {
+    SQ_FLASH_NEXT_ONLY();  // Flash-Next sizes
     const auto* b = static_cast<const __nv_bfloat16*>(base);
     if (x_bf16 && !add) SQ_CHECK_LAUNCH(sq_launch(conv_kernel<true, false>, BLOCK, 256, 0, st, x, dyn, ld_dyn, b, y));
     else if (!x_bf16 && add) SQ_CHECK_LAUNCH(sq_launch(conv_kernel<false, true>, BLOCK, 256, 0, st, x, dyn, ld_dyn, b, y));
@@ -368,6 +373,7 @@ extern "C" cudaError_t quench6k_dflash_conv(const void* x, int x_bf16, const flo
 
 extern "C" cudaError_t quench6k_dflash_qkv(const float* x, int ld, int q_off, int k_off, int v_off, const void* q_norm, const void* k_norm, const int* pos,
                                            int pos_add, int rows, int nq, float* q, void* kc, void* vc, int ring, cudaStream_t st) {
+    SQ_FLASH_NEXT_ONLY();  // Flash-Next sizes
     if (rows == 0) return cudaSuccess;
     SQ_CHECK_LAUNCH(sq_launch(qkv_kernel, dim3(rows, nq + KVH), HD, 0, st, x, ld, q_off, k_off, v_off, static_cast<const __nv_bfloat16*>(q_norm),
                               static_cast<const __nv_bfloat16*>(k_norm), pos, pos_add, nq, q, static_cast<__nv_bfloat16*>(kc), static_cast<__nv_bfloat16*>(vc), ring));
@@ -376,6 +382,7 @@ extern "C" cudaError_t quench6k_dflash_qkv(const float* x, int ld, int q_off, in
 
 extern "C" cudaError_t quench6k_dflash_attention(const float* q, const void* rk, const void* rv, const void* bk, const void* bv, const int* hdr, float* part,
                                                  void* att, cudaStream_t st) {
+    SQ_FLASH_NEXT_ONLY();  // Flash-Next sizes
     using B = const __nv_bfloat16*;
     if (rk != nullptr) SQ_CHECK_LAUNCH(sq_launch(attention_kernel, dim3(KVH, SPLITS), ATT_THREADS, 0, st, q, static_cast<B>(rk), static_cast<B>(rv), static_cast<B>(bk), static_cast<B>(bv), hdr, part));
     if (att != nullptr) SQ_CHECK_LAUNCH(sq_launch(attention_combine_kernel, dim3(BLOCK, QH), HD, 0, st, (const float*)part, static_cast<__nv_bfloat16*>(att)));
@@ -384,6 +391,7 @@ extern "C" cudaError_t quench6k_dflash_attention(const float* q, const void* rk,
 
 extern "C" cudaError_t quench6k_dflash_select(const int* ids, const float* vals, const float* hp, const void* pred_cb, const void* succ_cb, const int* x,
                                               int* drafts, void* qs, void* params, cudaStream_t st) {
+    SQ_FLASH_NEXT_ONLY();  // Flash-Next sizes
     SQ_CHECK_LAUNCH(sq_launch(select_kernel, 1, 256, 0, st, ids, vals, hp, static_cast<const __nv_bfloat16*>(pred_cb), static_cast<const __nv_bfloat16*>(succ_cb), x,
                               drafts, (DraftQ*)qs, (SampleParams*)params));
     SQ_RETURN_LAUNCH();

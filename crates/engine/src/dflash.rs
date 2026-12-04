@@ -16,7 +16,7 @@ use quench6k_cuda::{DeviceBuffer, Stream, kernels as k};
 use crate::checkpoint::{Checkpoint, DType};
 use crate::forward::{self, HeadWorkspace};
 use crate::loader::DeviceWeights;
-use crate::model::{D, Linear, Model, VOCAB};
+use crate::model::{Linear, Model, VOCAB};
 use crate::profile::Profiler;
 
 /// Target layers whose outputs condition the drafter.
@@ -26,6 +26,8 @@ pub const DRAFTS: usize = BLOCK - 1;
 /// Positions of context K/V kept (the sliding window).
 pub const RING: usize = 2048;
 const LAYERS: usize = 5;
+/// The target's hidden size: the drafter is Qwen3.8 Flash-Next's.
+const D: usize = crate::model::FLASH_NEXT.d;
 const QH: usize = 32;
 const KVH: usize = 8;
 const HD: usize = 128;

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Independent PyTorch reference of dev/SPEC.md for Qwen3.8 Flash-Next (text model).
+"""Independent PyTorch reference of dev/SPEC.md for Qwen3.8 Flash-Next and Qwen4-35B-A3B (text model; the
+sizes come from the checkpoint's config.json).
 
 It runs a whole token sequence through the model one layer at a time (teacher forcing), streaming
 each layer's weights from the safetensors checkpoint, so the GPU only ever holds one layer. All
@@ -22,7 +23,9 @@ import torch.nn.functional as F
 from safetensors import safe_open
 
 EPS = 1e-6
-D, S, H = 2560, 4, 10240
+S = 4
+# The model's sizes, set from config.json by Reference (Flash-Next values until then).
+D, H = 2560, 10240
 EOS = 248044
 E2M1 = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0])
 
@@ -53,7 +56,8 @@ class Checkpoint:
         return self.raw(name).to(self.device).to(self.dtype)
 
     def ple_table(self):
-        """Row lookup into the 128-shard PLE table via numpy memmaps of each shard."""
+        """Row lookup into the 128-shard PLE table via numpy memmaps of each shard (BF16 as uint16, FP8 E4M3
+        as uint8 codes); returns (shards, fp8 scale or None)."""
         prefix = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_"
         shards = {}
         for name, path in self.where.items():
@@ -61,9 +65,12 @@ class Checkpoint:
                 data_start, header = self.headers[path]
                 t = header[name]
                 rows, width = t["shape"]
+                dt = np.uint8 if t["dtype"] == "F8_E4M3" else np.uint16
                 shards[int(name[len(prefix):].split(".")[0])] = np.memmap(
-                    path, dtype=np.uint16, mode="r", offset=data_start + t["data_offsets"][0], shape=(rows, width))
-        return [shards[i] for i in range(len(shards))]
+                    path, dtype=dt, mode="r", offset=data_start + t["data_offsets"][0], shape=(rows, width))
+        scale_name = prefix[:-len("shard_")] + "weight_scale"
+        scale = float(self.raw(scale_name).float().reshape(-1)[0]) if scale_name in self.where else None
+        return [shards[i] for i in range(len(shards))], scale
 
 
 def rms(x, w=None, plus_one=True):
@@ -74,7 +81,7 @@ def rms(x, w=None, plus_one=True):
 
 
 def grouped_rms(x, w):
-    """x [..., H] normalized per 2560-wide stream; w [H] with the (1 + w) convention."""
+    """x [..., H] normalized per D-wide stream; w [H] with the (1 + w) convention."""
     shape = x.shape
     y = rms(x.reshape(*shape[:-1], S, D))
     return y.reshape(shape) * (1 + w)
@@ -138,6 +145,13 @@ class Reference:
         self.dump_layers, self.dump_dir = set(dump_layers), dump_dir
         cfg = json.loads((ckpt.root / "config.json").read_text())["text_config"]
         self.layer_types = cfg["layer_types"]
+        global D, H
+        D, H = cfg["hidden_size"], S * cfg["hidden_size"]
+        self.layers = cfg["num_hidden_layers"]
+        self.qh = cfg["num_attention_heads"]
+        self.vh = cfg["linear_num_value_heads"]
+        self.top_k = cfg["num_experts_per_tok"]
+        self.conv_ch = 2 * 16 * 128 + self.vh * 128
 
     def dump(self, layer, name, t):
         if layer in self.dump_layers and self.dump_dir is not None:
@@ -160,47 +174,49 @@ class Reference:
     def gdn(self, p, m, layer):
         g = self.ck.get
         T = m.shape[0]
-        qkv = m @ g(f"{p}.in_proj_qkv.weight").T                      # [T, 10240]
-        w = g(f"{p}.conv1d.weight").reshape(H, 4)                    # [C, 4]
+        VH, G = self.vh, self.vh // 16                               # value heads, per key head
+        qkv = m @ g(f"{p}.in_proj_qkv.weight").T                      # [T, C]
+        w = g(f"{p}.conv1d.weight").reshape(self.conv_ch, 4)         # [C, 4]
         xp = F.pad(qkv.T, (3, 0))                                    # [C, T+3]
         conv = sum(w[:, k:k + 1] * xp[:, k:k + T] for k in range(4))
         qkv = F.silu(conv.T)
         q, k, v = qkv[:, :2048], qkv[:, 2048:4096], qkv[:, 4096:]
-        q = q.reshape(T, 16, 128).repeat_interleave(3, dim=1)
-        k = k.reshape(T, 16, 128).repeat_interleave(3, dim=1)
-        v = v.reshape(T, 48, 128)
+        q = q.reshape(T, 16, 128).repeat_interleave(G, dim=1)       # consecutive value heads per key head
+        k = k.reshape(T, 16, 128).repeat_interleave(G, dim=1)
+        v = v.reshape(T, VH, 128)
         q = q * torch.rsqrt((q * q).sum(-1, keepdim=True) + EPS) / math.sqrt(128)
         k = k * torch.rsqrt((k * k).sum(-1, keepdim=True) + EPS)
-        beta = torch.sigmoid(m @ g(f"{p}.in_proj_b.weight").T)       # [T, 48]
+        beta = torch.sigmoid(m @ g(f"{p}.in_proj_b.weight").T)       # [T, VH]
         a = m @ g(f"{p}.in_proj_a.weight").T
-        decay = -g(f"{p}.A_log").exp() * F.softplus(a + g(f"{p}.dt_bias"))  # [T, 48], <= 0
+        decay = -g(f"{p}.A_log").exp() * F.softplus(a + g(f"{p}.dt_bias"))  # [T, VH], <= 0
         o, state = chunked_delta_rule(q, k, v, decay, beta)
         self.dump(layer, "gdn_state", state)
-        z = (m @ g(f"{p}.in_proj_z.weight").T).reshape(T, 48, 128)
+        z = (m @ g(f"{p}.in_proj_z.weight").T).reshape(T, VH, 128)
         o = rms(o, g(f"{p}.norm.weight"), plus_one=False) * torch.sigmoid(z)
-        return o.reshape(T, 6144) @ g(f"{p}.out_proj.weight").T
+        return o.reshape(T, VH * 128) @ g(f"{p}.out_proj.weight").T
 
     # --- QSA attention ---------------------------------------------------------------------
     def qsa(self, p, m, cos, sin, layer):
         g = self.ck.get
         T = m.shape[0]
-        qg = (m @ g(f"{p}.q_proj.weight").T).reshape(T, 24, 512)
-        q, gate = qg[..., :256], qg[..., 256:].reshape(T, 6144)
+        QH = self.qh
+        qg = (m @ g(f"{p}.q_proj.weight").T).reshape(T, QH, 512)
+        q, gate = qg[..., :256], qg[..., 256:].reshape(T, QH * 256)
         q = rope(rms(q, g(f"{p}.q_norm.weight")), cos, sin)
         k = rope(rms((m @ g(f"{p}.k_proj.weight").T).reshape(T, 2, 256), g(f"{p}.k_norm.weight")), cos, sin)
         v = (m @ g(f"{p}.v_proj.weight").T).reshape(T, 2, 256)
 
         mask = self.indexer_mask(f"{p}.indexer", m, cos, sin)
         self.dump(layer, "qsa_mask_rows", mask.sum(-1))
-        out = torch.empty(T, 24, 256, device=self.dev, dtype=self.dt)
-        kk = k.repeat_interleave(12, dim=1).transpose(0, 1)          # [24, T, 256]
-        vv = v.repeat_interleave(12, dim=1).transpose(0, 1)
+        out = torch.empty(T, QH, 256, device=self.dev, dtype=self.dt)
+        kk = k.repeat_interleave(QH // 2, dim=1).transpose(0, 1)     # [QH, T, 256]
+        vv = v.repeat_interleave(QH // 2, dim=1).transpose(0, 1)
         for s in range(0, T, 1024):
             e = min(T, s + 1024)
             scores = torch.einsum("qhd,hkd->hqk", q[s:e], kk) / 16.0
             scores = scores.masked_fill(~mask[s:e].unsqueeze(0), float("-inf"))
             out[s:e] = torch.einsum("hqk,hkd->qhd", torch.softmax(scores, dim=-1), vv)
-        o = out.reshape(T, 6144) * torch.sigmoid(gate)
+        o = out.reshape(T, QH * 256) * torch.sigmoid(gate)
         return o @ g(f"{p}.o_proj.weight").T
 
     def indexer_mask(self, p, m, cos, sin):
@@ -245,7 +261,7 @@ class Reference:
         g = self.ck.get
         logits = m @ g(f"{p}.gate.weight").T
         probs = torch.softmax(logits, dim=-1)
-        top_w, top_i = probs.topk(10, dim=-1)
+        top_w, top_i = probs.topk(self.top_k, dim=-1)
         top_w = top_w / top_w.sum(-1, keepdim=True)
         self.dump(layer, "moe_top_i", top_i)
         out = torch.zeros_like(m)
@@ -295,15 +311,19 @@ class Reference:
         trigram = bigram ^ (s[2] * mult[2])
         rows = torch.cat((torch.remainder(bigram[:, None], sizes[None, :8]) + offs[None, :8],
                           torch.remainder(trigram[:, None], sizes[None, 8:]) + offs[None, 8:]), dim=1)  # [T, 16]
-        shards = self.ck.ple_table()
-        per = shards[0].shape[0]
+        shards, fp8_scale = self.ck.ple_table()
+        per, width = shards[0].shape
         r = rows.numpy()
-        e = np.empty((T, 16, 160), dtype=np.uint16)
+        e = np.empty((T, 16, width), dtype=shards[0].dtype)
         for j in range(16):
             for t in range(T):
                 e[t, j] = shards[r[t, j] // per][r[t, j] % per]
-        e = torch.from_numpy(e.view(np.int16).astype(np.int32) << 16).view(torch.float32)
-        e = e.reshape(T, 2560).to(self.dev, self.dt)
+        if fp8_scale is None:
+            e = torch.from_numpy(e.view(np.int16).astype(np.int32) << 16).view(torch.float32)
+        else:
+            # FP8 E4M3 codes times the table's scale, rounded to BF16 (as the engine gathers them).
+            e = (torch.from_numpy(e).view(torch.float8_e4m3fn).float() * fp8_scale).bfloat16().float()
+        e = e.reshape(T, D).to(self.dev, self.dt)
 
         kn = grouped_rms(e @ g(f"{p}.key_proj.weight").T, g(f"{p}.norm_key.weight")).reshape(T, S, D)
         qn = grouped_rms(h, g(f"{p}.norm_query.weight")).reshape(T, S, D)
@@ -325,7 +345,7 @@ class Reference:
         x0 = self.ck.raw("model.language_model.embed_tokens.weight")[tokens.cpu()].to(self.dev, self.dt)
         h = x0.repeat(1, S)
         cos, sin = rope_tables(torch.arange(T), self.dev, self.dt)
-        for i in range(48):
+        for i in range(self.layers):
             t0 = time.time()
             p = f"model.language_model.layers.{i}"
             if i == 1:
@@ -406,7 +426,9 @@ def recurrent_delta_rule(q, k, v, decay, beta):
 
 def score(args):
     dtype = torch.float64 if args.fp64 else torch.float32
-    ckpt = Checkpoint(pathlib.Path(args.model), torch.device("cuda"), dtype)
+    ckpt = Checkpoint(pathlib.Path(args.model), torch.device(args.device), dtype)
+    if args.threads:
+        torch.set_num_threads(args.threads)
     seq = json.loads((pathlib.Path(args.fixture) / "sequence.json").read_text())
     tokens = torch.tensor(seq["tokens"], dtype=torch.long)
     ref = Reference(ckpt, args.act_quant, args.dump_layers, pathlib.Path(args.dump_dir) if args.dump_dir else None)
@@ -447,6 +469,8 @@ def main():
     ap.add_argument("--out", required=True, help="output stem; writes .bin and .json")
     ap.add_argument("--act-quant", action="store_true", help="emulate NVFP4 W4A4 expert activations")
     ap.add_argument("--fp64", action="store_true")
+    ap.add_argument("--device", default="cuda", help="cuda or cpu")
+    ap.add_argument("--threads", type=int, default=0, help="CPU threads (0: torch's default)")
     ap.add_argument("--top-k", type=int, default=32)
     ap.add_argument("--dump-layers", type=int, nargs="*", default=[])
     ap.add_argument("--dump-dir")

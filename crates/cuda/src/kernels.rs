@@ -27,6 +27,20 @@ pub enum WeightFormat {
     Fp8Block = 5,
 }
 
+/// The Qwen model shape the Qwen kernels run (see kernels/qwen_shape.cuh).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QwenShape {
+    /// Qwen3.8 Flash-Next (qwen4_exp).
+    FlashNext = 0,
+    /// Qwen4-35B-A3B (qwen4_moe).
+    Qwen4A3B = 1,
+}
+
+/// Selects the Qwen kernels' shape for this process (before any of them launches).
+pub fn set_qwen_shape(shape: QwenShape) -> Result<()> {
+    check(unsafe { ffi::quench6k_set_qwen_shape(shape as i32) }, "set_qwen_shape")
+}
+
 pub fn int8_group() -> usize {
     unsafe { ffi::quench6k_int8_group() as usize }
 }

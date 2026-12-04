@@ -9,7 +9,7 @@ use anyhow::Result;
 
 use crate::gpumon;
 use quench6k_engine::forward::{self, HeadWorkspace, SequenceState, Workspace};
-use quench6k_engine::model::{D, Precision};
+use quench6k_engine::model::{Precision, dims};
 
 /// The first `len` tokens of the benchmark corpus (bench/context.ids, shared with NInfer 6000), or of
 /// the whitespace-separated token file named by QUENCH6K_BENCH_IDS.
@@ -154,7 +154,7 @@ pub fn run(
         for c in tokens.chunks(chunk) {
             forward::forward(&model, &mut state, &mut ws, &stream, c)?;
         }
-        let last = ws.out + (((ctx - 1) % chunk) * D * 2) as u64;
+        let last = ws.out + (((ctx - 1) % chunk) * dims().d * 2) as u64;
         let mut next = forward::head_stats(&model, &hw, &stream, last, &[0], 1)?.top_ids[0];
         let prefill = ctx as f64 / t0.elapsed().as_secs_f64();
         let graph = forward::DecodeGraph::capture(&model, &state, &ws, &hw, &stream)?;
@@ -276,7 +276,7 @@ fn reference(
     for c in prompt.chunks(chunk) {
         forward::forward(model, &mut state, &mut ws, stream, c)?;
     }
-    let last = ws.out + (((prompt.len() - 1) % chunk) * D * 2) as u64;
+    let last = ws.out + (((prompt.len() - 1) % chunk) * dims().d * 2) as u64;
     let mut want = vec![forward::head_stats(model, &hw, stream, last, &[0], 1)?.top_ids[0]];
     while want.len() < CHECK {
         forward::forward(model, &mut state, &mut ws, stream, &[*want.last().unwrap()])?;
@@ -314,7 +314,7 @@ fn sanity(
     for c in prompt.chunks(chunk) {
         forward::forward(model, &mut state, &mut ws, stream, c)?;
     }
-    let last = ws.out + (((prompt.len() - 1) % chunk) * D * 2) as u64;
+    let last = ws.out + (((prompt.len() - 1) % chunk) * dims().d * 2) as u64;
     let mut next = forward::head_stats(model, &hw, stream, last, &[0], 1)?.top_ids[0];
     let graph = forward::DecodeGraph::capture(model, &state, &ws, &hw, stream)?;
     let mut got = Vec::with_capacity(CHECK);

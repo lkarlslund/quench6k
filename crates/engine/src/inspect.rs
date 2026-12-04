@@ -11,11 +11,11 @@ use quench6k_cuda::{DeviceBuffer, Stream, kernels as k};
 use serde::Serialize;
 
 use crate::forward::{CaptureLayout as L, HeadWorkspace, head_logits_rows};
-use crate::model::{D, EXPERT_WIDTH, H, LAYERS, Linear, Model, S, TOP_K, VOCAB, is_attention};
+use crate::model::{Linear, Model, S, VOCAB, dims, is_attention};
 
 /// What a step left for inspection (see `Session::inspect`).
 pub struct Raw {
-    /// Capture records of the inspected token, [`CaptureLayout::BYTES`](L::BYTES) per layer.
+    /// Capture records of the inspected token, [`CaptureLayout::bytes`](L::bytes) per layer.
     pub records: Vec<u8>,
     /// The residual after the last layer, F32 [4, 2560].
     pub h: Vec<f32>,
@@ -209,7 +209,7 @@ fn pushes(
 ) -> Result<Vec<Pushes>> {
     const N: usize = 8;
     let rows = hw.rows();
-    let buf = DeviceBuffer::new(rows * D * 2)?;
+    let buf = DeviceBuffer::new(rows * dims().d * 2)?;
     let mut out = Vec::new();
     for chunk in vectors.chunks(rows) {
         let bits: Vec<u16> = chunk
@@ -251,7 +251,7 @@ pub fn analyze(
     target: Option<i32>,
     contrast: Option<i32>,
 ) -> Result<Report> {
-    ensure!(raw.records.len() == LAYERS * L::BYTES, "capture records");
+    ensure!(raw.records.len() == dims().layers * L::bytes(), "capture records");
     let lse = {
         let m = raw.logits.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
         m + raw
@@ -273,27 +273,27 @@ pub fn analyze(
     }
 
     // The mixer output is sum over streams of c[s, d] h[s, d]; ρ folds in the target's LM-head row.
-    let norm: Vec<u16> = s.download(model.final_hc.norm, H)?;
+    let norm: Vec<u16> = s.download(model.final_hc.norm, dims().h)?;
     let mut lm = weight_rows(s, &model.lm_head, target as usize..target as usize + 1)?;
     if let Some(c) = contrast {
         let other = weight_rows(s, &model.lm_head, c as usize..c as usize + 1)?;
         lm.iter_mut().zip(&other).for_each(|(a, b)| *a -= b);
     }
-    let mut c = vec![0f32; H];
+    let mut c = vec![0f32; dims().h];
     for st in 0..S {
-        let x = &raw.h[st * D..(st + 1) * D];
-        let r = 1.0 / ((x.iter().map(|v| v * v).sum::<f32>() / D as f32) + 1e-6).sqrt();
-        for d in 0..D {
-            let i = st * D + d;
+        let x = &raw.h[st * dims().d..(st + 1) * dims().d];
+        let r = 1.0 / ((x.iter().map(|v| v * v).sum::<f32>() / dims().d as f32) + 1e-6).sqrt();
+        for d in 0..dims().d {
+            let i = st * dims().d + d;
             c[i] = sigmoid(raw.u[i]) * (1.0 + bf16(norm[i])) * r / S as f32;
         }
     }
-    let rho: Vec<f32> = (0..H).map(|i| c[i] * lm[i % D]).collect();
+    let rho: Vec<f32> = (0..dims().h).map(|i| c[i] * lm[i % dims().d]).collect();
     // Readout of a part written as y ⊗ inj: R = sum over streams of inj[s] ρ[s]; its mixer-output
     // direction y ⊙ (sum of inj[s] c[s]).
     let readout = |inj: &[f32], w: &[f32]| -> Vec<f32> {
-        (0..D)
-            .map(|d| (0..S).map(|st| inj[st] * w[st * D + d]).sum())
+        (0..dims().d)
+            .map(|d| (0..S).map(|st| inj[st] * w[st * dims().d + d]).sum())
             .collect()
     };
     let mixer_out = |y: &[f32], inj: &[f32]| -> Vec<f32> {
@@ -301,17 +301,17 @@ pub fn analyze(
         y.iter().zip(&g).map(|(a, b)| a * b).collect()
     };
     let linear_logit = dot(&rho, &raw.h);
-    let mixer_error = (0..D)
+    let mixer_error = (0..dims().d)
         .map(|d| {
-            let v: f32 = (0..S).map(|st| c[st * D + d] * raw.h[st * D + d]).sum();
+            let v: f32 = (0..S).map(|st| c[st * dims().d + d] * raw.h[st * dims().d + d]).sum();
             (v - bf16(raw.out[d])).abs()
         })
         .fold(0f32, f32::max);
 
     let rec = |l: usize, off: usize, len: usize| {
-        &raw.records[l * L::BYTES + off..l * L::BYTES + off + len]
+        &raw.records[l * L::bytes() + off..l * L::bytes() + off + len]
     };
-    let premix0 = f32s(rec(0, L::PREMIX, H * 4));
+    let premix0 = f32s(rec(0, L::premix(), dims().h * 4));
     let embedding = dot(&rho, &premix0);
     let mut rebuilt = premix0.clone();
 
@@ -326,38 +326,38 @@ pub fn analyze(
     let mut pairs: Vec<(usize, usize, i32)> = Vec::new();
     let mut readouts: Vec<f32> = Vec::new();
     let mut ple = 0.0;
-    for l in 0..LAYERS {
+    for l in 0..dims().layers {
         if l == 1 {
             // PREMIX of layer 1 includes the PLE injection; the rest of it is rebuilt.
-            let premix1 = f32s(rec(1, L::PREMIX, H * 4));
+            let premix1 = f32s(rec(1, L::premix(), dims().h * 4));
             let p: Vec<f32> = premix1.iter().zip(&rebuilt).map(|(a, b)| a - b).collect();
             ple = dot(&rho, &p);
             rebuilt = premix1;
         }
         let mixer = Part {
-            y: f32s(rec(l, L::BLOCK, D * 4)),
-            inj: f32s(rec(l, L::INJ_ATTN, S * 4)),
+            y: f32s(rec(l, L::block(), dims().d * 4)),
+            inj: f32s(rec(l, L::inj_attn(), S * 4)),
         };
         let moe = Part {
-            y: f32s(rec(l, L::MOE, D * 4)),
-            inj: f32s(rec(l, L::INJ_MLP, S * 4)),
+            y: f32s(rec(l, L::moe(), dims().d * 4)),
+            inj: f32s(rec(l, L::inj_mlp(), S * 4)),
         };
         for part in [&mixer, &moe] {
             for st in 0..S {
-                for d in 0..D {
-                    rebuilt[st * D + d] += part.y[d] * part.inj[st];
+                for d in 0..dims().d {
+                    rebuilt[st * dims().d + d] += part.y[d] * part.inj[st];
                 }
             }
         }
         let r_mix = readout(&mixer.inj, &rho);
         let r_moe = readout(&moe.inj, &rho);
-        let top_i = i32s(rec(l, L::TOP_I, TOP_K * 4));
-        let top_w = f32s(rec(l, L::TOP_W, TOP_K * 4));
-        let yd = f32s(rec(l, L::YD, TOP_K * D * 4));
+        let top_i = i32s(rec(l, L::top_i(), dims().top_k * 4));
+        let top_w = f32s(rec(l, L::top_w(), dims().top_k * 4));
+        let yd = f32s(rec(l, L::yd(), dims().top_k * dims().d * 4));
         let mut experts = Vec::new();
         let mut routed = 0.0;
-        for slot in 0..TOP_K {
-            let v = top_w[slot] * dot(&yd[slot * D..(slot + 1) * D], &r_moe);
+        for slot in 0..dims().top_k {
+            let v = top_w[slot] * dot(&yd[slot * dims().d..(slot + 1) * dims().d], &r_moe);
             routed += v;
             experts.push(Expert {
                 expert: top_i[slot] as usize,
@@ -369,7 +369,7 @@ pub fn analyze(
             readouts.extend_from_slice(&r_moe);
         }
         let moe_contribution = dot(&moe.y, &r_moe);
-        let router = f32s(rec(l, L::ROUTER, crate::model::EXPERTS * 4));
+        let router = f32s(rec(l, L::router(), crate::model::dims().experts * 4));
         let m = router.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
         let z: f32 = router.iter().map(|x| (x - m).exp()).sum();
         let mut rank: Vec<usize> = (0..router.len()).collect();
@@ -408,32 +408,32 @@ pub fn analyze(
     // Routed neurons: activation times weight times the unit's down-projection column read out.
     let n = pairs.len();
     let experts_dev = DeviceBuffer::new(n * 4)?;
-    let r_dev = DeviceBuffer::new(n * D * 4)?;
-    let out_dev = DeviceBuffer::new(n * EXPERT_WIDTH * 4)?;
+    let r_dev = DeviceBuffer::new(n * dims().d * 4)?;
+    let out_dev = DeviceBuffer::new(n * dims().expert_width * 4)?;
     let ids: Vec<i32> = pairs.iter().map(|p| p.2).collect();
     s.upload_to(experts_dev.addr(), &ids)?;
     s.upload_to(r_dev.addr(), &readouts)?;
     let mut neurons = Vec::new();
     let (mut covered, mut routed_total) = (0f64, 0f64);
-    for l in 0..LAYERS {
+    for l in 0..dims().layers {
         let down = &model.layers[l].moe.down;
-        let at = l * TOP_K;
+        let at = l * dims().top_k;
         k::nvfp4_column_dots(
             s,
             (down.weights, down.scales, down.scale2),
             experts_dev.addr() + (at * 4) as u64,
-            TOP_K,
-            r_dev.addr() + (at * D * 4) as u64,
-            out_dev.addr() + (at * EXPERT_WIDTH * 4) as u64,
+            dims().top_k,
+            r_dev.addr() + (at * dims().d * 4) as u64,
+            out_dev.addr() + (at * dims().expert_width * 4) as u64,
         )?;
     }
-    let cols: Vec<f32> = s.download(out_dev.addr(), n * EXPERT_WIDTH)?;
+    let cols: Vec<f32> = s.download(out_dev.addr(), n * dims().expert_width)?;
     for (p, &(l, slot, e)) in pairs.iter().enumerate() {
-        let act = bf16s(rec(l, L::ACT + slot * EXPERT_WIDTH * 2, EXPERT_WIDTH * 2));
+        let act = bf16s(rec(l, L::act() + slot * dims().expert_width * 2, dims().expert_width * 2));
         let w = layers[l].experts[slot].weight;
         let mut sum = 0f64;
-        for j in 0..EXPERT_WIDTH {
-            let v = w * act[j] * cols[p * EXPERT_WIDTH + j];
+        for j in 0..dims().expert_width {
+            let v = w * act[j] * cols[p * dims().expert_width + j];
             sum += v as f64;
             neurons.push(Neuron {
                 layer: l,
@@ -448,16 +448,16 @@ pub fn analyze(
     }
     // Shared expert neurons: sigmoid(gate logit) silu(gate) up, read out through its down projection.
     let (mut shared_sum, mut shared_total) = (0f64, 0f64);
-    for l in 0..LAYERS {
+    for l in 0..dims().layers {
         shared_total += layers[l].shared_contribution as f64;
-        let sh = f32s(rec(l, L::SHARED, (2 * EXPERT_WIDTH + 1) * 4));
-        let gate = sigmoid(sh[2 * EXPERT_WIDTH]);
-        let w = weight_rows(s, &model.layers[l].moe.shared_down, 0..D)?;
+        let sh = f32s(rec(l, L::shared(), (2 * dims().expert_width + 1) * 4));
+        let gate = sigmoid(sh[2 * dims().expert_width]);
+        let w = weight_rows(s, &model.layers[l].moe.shared_down, 0..dims().d)?;
         let r = &moes[l].1;
-        for j in 0..EXPERT_WIDTH {
-            let (g, u) = (sh[j], sh[EXPERT_WIDTH + j]);
+        for j in 0..dims().expert_width {
+            let (g, u) = (sh[j], sh[dims().expert_width + j]);
             let act = g * sigmoid(g) * u;
-            let col: f32 = (0..D).map(|d| w[d * EXPERT_WIDTH + j] * r[d]).sum();
+            let col: f32 = (0..dims().d).map(|d| w[d * dims().expert_width + j] * r[d]).sum();
             shared_sum += (gate * act * col) as f64;
             neurons.push(Neuron {
                 layer: l,
@@ -488,7 +488,7 @@ pub fn analyze(
             0 => mixer_out(&mixers[l].y, &mixers[l].inj),
             1 => mixer_out(&moes[l].0.y, &moes[l].0.inj),
             _ => {
-                let yd = f32s(rec(l, L::YD + slot * D * 4, D * 4));
+                let yd = f32s(rec(l, L::yd() + slot * dims().d * 4, dims().d * 4));
                 let w = layers[l].experts[slot].weight;
                 let y: Vec<f32> = yd.iter().map(|v| v * w).collect();
                 mixer_out(&y, &moes[l].0.inj)
@@ -543,22 +543,22 @@ pub fn lens(
     hw: &HeadWorkspace,
     neurons: &[crate::atlas::NeuronId],
 ) -> Result<Vec<Pushes>> {
-    let norm: Vec<u16> = s.download(model.final_hc.norm, H)?;
-    let weight: Vec<f32> = (0..D)
-        .map(|d| (0..S).map(|st| 1.0 + bf16(norm[st * D + d])).sum::<f32>() / S as f32)
+    let norm: Vec<u16> = s.download(model.final_hc.norm, dims().h)?;
+    let weight: Vec<f32> = (0..dims().d)
+        .map(|d| (0..S).map(|st| 1.0 + bf16(norm[st * dims().d + d])).sum::<f32>() / S as f32)
         .collect();
     let mut vectors = Vec::new();
     for &(layer, expert, unit) in neurons {
         ensure!(
-            layer < LAYERS && unit < EXPERT_WIDTH,
+            layer < dims().layers && unit < dims().expert_width,
             "no neuron L{layer}.N{unit}"
         );
         let col: Vec<f32> = match expert {
             Some(e) => {
-                ensure!(e < crate::model::EXPERTS, "no expert {e}");
+                ensure!(e < crate::model::dims().experts, "no expert {e}");
                 let ids = DeviceBuffer::new(8)?;
                 s.upload_to(ids.addr(), &[e as i32, unit as i32])?;
-                let out = DeviceBuffer::new(D * 4)?;
+                let out = DeviceBuffer::new(dims().d * 4)?;
                 let down = &model.layers[layer].moe.down;
                 k::nvfp4_columns(
                     s,
@@ -568,11 +568,11 @@ pub fn lens(
                     1,
                     out.addr(),
                 )?;
-                s.download(out.addr(), D)?
+                s.download(out.addr(), dims().d)?
             }
             None => {
-                let w = weight_rows(s, &model.layers[layer].moe.shared_down, 0..D)?;
-                (0..D).map(|d| w[d * EXPERT_WIDTH + unit]).collect()
+                let w = weight_rows(s, &model.layers[layer].moe.shared_down, 0..dims().d)?;
+                (0..dims().d).map(|d| w[d * dims().expert_width + unit]).collect()
             }
         };
         // Unit length (BF16 range), then the mixer's per-feature weight.

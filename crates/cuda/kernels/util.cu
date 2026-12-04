@@ -1,6 +1,7 @@
 // Utility kernels: byte checksums for verifying uploads.
 
 #include "common.cuh"
+#include "qwen_shape.cuh"
 
 namespace {
 
@@ -54,4 +55,11 @@ extern "C" cudaError_t quench6k_l2_prefetch(const unsigned long long* ranges, in
     if (n == 0) return cudaSuccess;
     l2_prefetch_kernel<<<16, 128, 0, st>>>(ranges, n);
     return cudaGetLastError();
+}
+
+// Selects the Qwen kernels' model shape for this process (0 Flash-Next, 1 Qwen4-35B-A3B).
+extern "C" cudaError_t quench6k_set_qwen_shape(int shape) {
+    if (shape != 0 && shape != 1) return cudaErrorInvalidValue;
+    sq_qwen_shape_id = shape;
+    return cudaSuccess;
 }

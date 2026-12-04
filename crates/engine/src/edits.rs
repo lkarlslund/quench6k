@@ -6,7 +6,7 @@
 use anyhow::{Result, ensure};
 use quench6k_cuda::{DeviceBuffer, Stream};
 
-use crate::model::{EXPERT_WIDTH, EXPERTS, LAYERS};
+use crate::model::dims;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Edit {
@@ -83,9 +83,9 @@ impl Edits {
                     scale,
                     add,
                 } => {
-                    ensure!(layer < LAYERS, "layer {layer} out of range");
-                    ensure!(unit < EXPERT_WIDTH, "unit {unit} out of range");
-                    ensure!(expert.is_none_or(|e| e < EXPERTS), "expert out of range");
+                    ensure!(layer < dims().layers, "layer {layer} out of range");
+                    ensure!(unit < dims().expert_width, "unit {unit} out of range");
+                    ensure!(expert.is_none_or(|e| e < dims().experts), "expert out of range");
                     ensure!(
                         scale.is_finite() && add.is_finite(),
                         "scale and add must be finite"
@@ -96,8 +96,8 @@ impl Edits {
                     expert,
                     bias,
                 } => {
-                    ensure!(layer < LAYERS, "layer {layer} out of range");
-                    ensure!(expert < EXPERTS, "expert {expert} out of range");
+                    ensure!(layer < dims().layers, "layer {layer} out of range");
+                    ensure!(expert < dims().experts, "expert {expert} out of range");
                     ensure!(!bias.is_nan(), "router bias must be a number");
                 }
             }
@@ -125,7 +125,7 @@ impl Edits {
         if self.device.get().is_some() {
             return Ok(());
         }
-        let mut per: Vec<[Vec<[u32; 4]>; 3]> = (0..LAYERS).map(|_| Default::default()).collect();
+        let mut per: Vec<[Vec<[u32; 4]>; 3]> = (0..dims().layers).map(|_| Default::default()).collect();
         for e in &self.list {
             match *e {
                 Edit::Neuron {

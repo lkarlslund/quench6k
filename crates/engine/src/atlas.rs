@@ -6,10 +6,16 @@
 use anyhow::Result;
 use quench6k_cuda::{DeviceBuffer, Stream, kernels as k};
 
-use crate::model::{EXPERT_WIDTH, EXPERTS, LAYERS};
+use crate::model::dims;
 
-const ROUTED: usize = LAYERS * EXPERTS * EXPERT_WIDTH;
-const SHARED: usize = LAYERS * EXPERT_WIDTH;
+/// Units of the routed experts (layers x experts x width) and of the shared experts (layers x width).
+fn routed() -> usize {
+    dims().layers * dims().experts * dims().expert_width
+}
+
+fn shared() -> usize {
+    dims().layers * dims().expert_width
+}
 
 pub struct Recorder {
     sum: DeviceBuffer,
@@ -28,11 +34,11 @@ impl std::fmt::Debug for Recorder {
 impl Recorder {
     pub fn new() -> Result<Self> {
         Ok(Self {
-            sum: DeviceBuffer::zeroed(ROUTED * 4)?,
-            top: DeviceBuffer::zeroed(ROUTED * 8)?,
-            counts: DeviceBuffer::zeroed(LAYERS * EXPERTS * 4)?,
-            shared_sum: DeviceBuffer::zeroed(SHARED * 4)?,
-            shared_top: DeviceBuffer::zeroed(SHARED * 8)?,
+            sum: DeviceBuffer::zeroed(routed() * 4)?,
+            top: DeviceBuffer::zeroed(routed() * 8)?,
+            counts: DeviceBuffer::zeroed(dims().layers * dims().experts * 4)?,
+            shared_sum: DeviceBuffer::zeroed(shared() * 4)?,
+            shared_top: DeviceBuffer::zeroed(shared() * 8)?,
         })
     }
 
@@ -48,7 +54,7 @@ impl Recorder {
         pairs: usize,
         token0: usize,
     ) -> Result<()> {
-        let n = layer * EXPERTS * EXPERT_WIDTH;
+        let n = layer * dims().experts * dims().expert_width;
         k::atlas_record(
             s,
             act,
@@ -58,7 +64,7 @@ impl Recorder {
             token0,
             self.sum.addr() + (n * 4) as u64,
             self.top.addr() + (n * 8) as u64,
-            self.counts.addr() + (layer * EXPERTS * 4) as u64,
+            self.counts.addr() + (layer * dims().experts * 4) as u64,
         )
     }
 
@@ -71,7 +77,7 @@ impl Recorder {
         rows: usize,
         token0: usize,
     ) -> Result<()> {
-        let n = layer * EXPERT_WIDTH;
+        let n = layer * dims().expert_width;
         k::atlas_record(
             s,
             act,
@@ -87,11 +93,11 @@ impl Recorder {
 
     pub fn download(&self, s: &Stream) -> Result<Stats> {
         Ok(Stats {
-            sum: s.download(self.sum.addr(), ROUTED)?,
-            top: s.download(self.top.addr(), ROUTED)?,
-            counts: s.download(self.counts.addr(), LAYERS * EXPERTS)?,
-            shared_sum: s.download(self.shared_sum.addr(), SHARED)?,
-            shared_top: s.download(self.shared_top.addr(), SHARED)?,
+            sum: s.download(self.sum.addr(), routed())?,
+            top: s.download(self.top.addr(), routed())?,
+            counts: s.download(self.counts.addr(), dims().layers * dims().experts)?,
+            shared_sum: s.download(self.shared_sum.addr(), shared())?,
+            shared_top: s.download(self.shared_top.addr(), shared())?,
         })
     }
 }
@@ -119,8 +125,8 @@ pub struct Stats {
 impl Stats {
     fn index((layer, expert, unit): NeuronId) -> (bool, usize) {
         match expert {
-            Some(e) => (true, (layer * EXPERTS + e) * EXPERT_WIDTH + unit),
-            None => (false, layer * EXPERT_WIDTH + unit),
+            Some(e) => (true, (layer * dims().experts + e) * dims().expert_width + unit),
+            None => (false, layer * dims().expert_width + unit),
         }
     }
 
@@ -152,15 +158,15 @@ impl Stats {
 
     /// Tokens routed to `expert` in `layer` (every token for the shared expert).
     pub fn routed(&self, layer: usize, expert: usize) -> u32 {
-        self.counts[layer * EXPERTS + expert]
+        self.counts[layer * dims().experts + expert]
     }
 
     /// Every neuron, in index order.
     pub fn neurons() -> impl Iterator<Item = NeuronId> {
-        (0..LAYERS).flat_map(|l| {
-            (0..EXPERTS)
-                .flat_map(move |e| (0..EXPERT_WIDTH).map(move |u| (l, Some(e), u)))
-                .chain((0..EXPERT_WIDTH).map(move |u| (l, None, u)))
+        (0..dims().layers).flat_map(|l| {
+            (0..dims().experts)
+                .flat_map(move |e| (0..dims().expert_width).map(move |u| (l, Some(e), u)))
+                .chain((0..dims().expert_width).map(move |u| (l, None, u)))
         })
     }
 }

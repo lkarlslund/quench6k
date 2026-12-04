@@ -59,6 +59,7 @@ pub mod ffi {
         pub fn cudaStreamWaitEvent(stream: Stream, event: Event, flags: c_uint) -> Error;
         pub fn quench6k_variant_get(key: *const c_char, fallback: c_int) -> c_int;
         pub fn quench6k_l2_prefetch(ranges: *const u64, n: c_int, stream: Stream) -> Error;
+        pub fn quench6k_set_qwen_shape(shape: c_int) -> Error;
         pub fn cudaEventElapsedTime(ms: *mut f32, start: Event, end: Event) -> Error;
 
         pub fn cudaStreamBeginCapture(stream: Stream, mode: c_int) -> Error;

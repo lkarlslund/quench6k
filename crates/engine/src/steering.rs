@@ -10,7 +10,7 @@ use std::path::Path;
 use anyhow::{Context, Result, bail, ensure};
 use quench6k_cuda::{DeviceBuffer, Stream};
 
-use crate::model::{D, LAYERS, S};
+use crate::model::{S, dims};
 
 pub struct Steering {
     /// [LAYERS][MAX_RANK][4][2560] F32, zero where unused.
@@ -62,9 +62,9 @@ impl Steering {
             .map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
             .unwrap_or_default();
 
-        let mut host = vec![0f32; LAYERS * max_rank * S * D];
-        let mut ranks = vec![0i32; LAYERS];
-        let mut masks = vec![0i32; LAYERS];
+        let mut host = vec![0f32; dims().layers * max_rank * S * dims().d];
+        let mut ranks = vec![0i32; dims().layers];
+        let mut masks = vec![0i32; dims().layers];
         let mut layers = Vec::new();
         for (name, info) in header.as_object().context("pack header is not an object")? {
             if name == "__metadata__" {
@@ -77,7 +77,7 @@ impl Steering {
             else {
                 bail!("unexpected tensor {name:?} in steering pack");
             };
-            ensure!(layer < LAYERS, "{name}: layer {layer} out of range");
+            ensure!(layer < dims().layers, "{name}: layer {layer} out of range");
             ensure!(info["dtype"] == "F32", "{name}: dtype must be F32");
             let shape: Vec<usize> = info["shape"]
                 .as_array()
@@ -86,7 +86,7 @@ impl Steering {
                 .map(|v| v.as_u64().unwrap_or(0) as usize)
                 .collect();
             ensure!(
-                shape.len() == 3 && shape[1] == S && shape[2] == D,
+                shape.len() == 3 && shape[1] == S && shape[2] == dims().d,
                 "{name}: shape {shape:?}, expected [k, 4, 2560]"
             );
             let k = shape[0];
@@ -100,7 +100,7 @@ impl Steering {
                 off[1].as_u64().unwrap_or(0) as usize,
             );
             ensure!(
-                b - a == k * S * D * 4 && b <= data.len(),
+                b - a == k * S * dims().d * 4 && b <= data.len(),
                 "{name}: data range"
             );
             let v: Vec<f32> = data[a..b]
@@ -112,7 +112,7 @@ impl Steering {
             for s in 0..S {
                 for i in 0..k {
                     for j in 0..i {
-                        let (di, dj) = (&v[(i * S + s) * D..][..D], &v[(j * S + s) * D..][..D]);
+                        let (di, dj) = (&v[(i * S + s) * dims().d..][..dims().d], &v[(j * S + s) * dims().d..][..dims().d]);
                         let dot: f64 = di.iter().zip(dj).map(|(x, y)| *x as f64 * *y as f64).sum();
                         let ni: f64 = di.iter().map(|x| (*x as f64).powi(2)).sum::<f64>().sqrt();
                         let nj: f64 = dj.iter().map(|x| (*x as f64).powi(2)).sum::<f64>().sqrt();
@@ -124,8 +124,8 @@ impl Steering {
                 }
             }
             for i in 0..k {
-                let dst = ((layer * max_rank + i) * S) * D;
-                host[dst..dst + S * D].copy_from_slice(&v[i * S * D..(i + 1) * S * D]);
+                let dst = ((layer * max_rank + i) * S) * dims().d;
+                host[dst..dst + S * dims().d].copy_from_slice(&v[i * S * dims().d..(i + 1) * S * dims().d]);
             }
             let lanes = layer_meta
                 .get(&layer.to_string())
@@ -139,9 +139,9 @@ impl Steering {
         layers.sort();
         let directions = DeviceBuffer::new(host.len() * 4)?;
         stream.upload(&directions, &host)?;
-        let rk = DeviceBuffer::new(LAYERS * 4)?;
+        let rk = DeviceBuffer::new(dims().layers * 4)?;
         stream.upload(&rk, &ranks)?;
-        let mk = DeviceBuffer::new(LAYERS * 4)?;
+        let mk = DeviceBuffer::new(dims().layers * 4)?;
         stream.upload(&mk, &masks)?;
         stream.synchronize()?;
         Ok(Self {

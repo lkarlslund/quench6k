@@ -9,7 +9,7 @@ use anyhow::{Context, Result, ensure};
 use quench6k_cuda::{DeviceBuffer, Stream};
 
 use crate::forward::{self, HeadWorkspace, Part, SequenceState, Workspace};
-use crate::model::{D, H, Model};
+use crate::model::{Model, dims};
 
 pub struct SpecDecoder {
     pub drafts: usize,
@@ -31,7 +31,10 @@ pub struct SpecDecoder {
     pub dflash: Option<crate::dflash::DState>,
 }
 
-const ROW: u64 = (H * 4) as u64;
+/// Bytes of one residual row (FP32 [4, D]).
+fn row() -> u64 {
+    (dims().h * 4) as u64
+}
 
 impl SpecDecoder {
     /// Prefills `prompt` into `state` (target and MTP caches) and returns the decoder positioned on the
@@ -60,8 +63,8 @@ impl SpecDecoder {
         );
         let mut dec = Self {
             drafts,
-            pending: DeviceBuffer::zeroed(H * 4)?,
-            verified: DeviceBuffer::new((drafts + 1) * H * 4)?,
+            pending: DeviceBuffer::zeroed(dims().h * 4)?,
+            verified: DeviceBuffer::new((drafts + 1) * dims().h * 4)?,
             catch_up: Vec::new(),
             head: HeadWorkspace::new(drafts + 1, 1)?,
             next: 0,
@@ -90,7 +93,7 @@ impl SpecDecoder {
         prompt: &[i32],
         chunk: usize,
     ) -> Result<()> {
-        s.memset(self.pending.addr(), 0, H * 4)?;
+        s.memset(self.pending.addr(), 0, dims().h * 4)?;
         self.prefill_from(
             model,
             state,
@@ -121,7 +124,7 @@ impl SpecDecoder {
         pauses: &[usize],
         progress: Option<&(dyn Fn(usize) + Send + Sync)>,
     ) -> Result<()> {
-        s.memset(self.pending.addr(), 0, H * 4)?;
+        s.memset(self.pending.addr(), 0, dims().h * 4)?;
         self.prefill_from(
             model,
             state,
@@ -208,7 +211,7 @@ impl SpecDecoder {
                 f(end);
             }
             if end == prompt.len() {
-                next = argmax_rows(model, &self.head, s, ws.out + ((t - 1) * D * 2) as u64, 1)?[0];
+                next = argmax_rows(model, &self.head, s, ws.out + ((t - 1) * dims().d * 2) as u64, 1)?[0];
             }
             if let (Some(st), Some(d)) = (&self.dflash, &model.dflash) {
                 let sc = ws
@@ -225,9 +228,9 @@ impl SpecDecoder {
                     crate::dflash::Pos(0, c0 + first),
                 )?;
             } else {
-                s.copy_d2d(ws.mtp_hin, self.pending.addr(), H * 4)?;
-                s.copy_d2d(ws.mtp_hin + ROW, ws.h, (t - 1) * H * 4)?;
-                s.copy_d2d(self.pending.addr(), ws.h + (t - 1) as u64 * ROW, H * 4)?;
+                s.copy_d2d(ws.mtp_hin, self.pending.addr(), dims().h * 4)?;
+                s.copy_d2d(ws.mtp_hin + row(), ws.h, (t - 1) * dims().h * 4)?;
+                s.copy_d2d(self.pending.addr(), ws.h + (t - 1) as u64 * row(), dims().h * 4)?;
                 forward::prepare_mtp(ws, c0, c)?;
                 forward::forward_mtp(model, state, ws, s, t, ws.mtp_hin, None)?;
             }
@@ -284,26 +287,26 @@ impl SpecDecoder {
         let mut mtp_tokens = self.catch_up.clone();
         mtp_tokens.push(self.next);
         let t = mtp_tokens.len();
-        s.copy_d2d(ws.mtp_hin, self.pending.addr(), H * 4)?;
+        s.copy_d2d(ws.mtp_hin, self.pending.addr(), dims().h * 4)?;
         if t > 1 {
-            s.copy_d2d(ws.mtp_hin + ROW, self.verified.addr(), (t - 1) * H * 4)?;
+            s.copy_d2d(ws.mtp_hin + row(), self.verified.addr(), (t - 1) * dims().h * 4)?;
             // The newest committed target row becomes the pending row.
             s.copy_d2d(
                 self.pending.addr(),
-                self.verified.addr() + ((t - 2) as u64) * ROW,
-                H * 4,
+                self.verified.addr() + ((t - 2) as u64) * row(),
+                dims().h * 4,
             )?;
         }
         forward::prepare_mtp(ws, p - (t - 1), &mtp_tokens)?;
         forward::forward_mtp(model, state, ws, s, t, ws.mtp_hin, None)?;
         let mut d = Vec::with_capacity(n);
-        d.push(argmax_rows(model, &self.head, s, ws.out + ((t - 1) * D * 2) as u64, 1)?[0]);
-        s.copy_d2d(ws.mtp_hin, ws.h + ((t - 1) as u64) * ROW, H * 4)?;
+        d.push(argmax_rows(model, &self.head, s, ws.out + ((t - 1) * dims().d * 2) as u64, 1)?[0]);
+        s.copy_d2d(ws.mtp_hin, ws.h + ((t - 1) as u64) * row(), dims().h * 4)?;
         for j in 1..n {
             forward::prepare_mtp(ws, p + j, &[d[j - 1]])?;
             forward::forward_mtp(model, state, ws, s, 1, ws.mtp_hin, None)?;
             d.push(argmax_rows(model, &self.head, s, ws.out, 1)?[0]);
-            s.copy_d2d(ws.mtp_hin, ws.h, H * 4)?;
+            s.copy_d2d(ws.mtp_hin, ws.h, dims().h * 4)?;
         }
 
         // Verify [next, d1 .. dn]; the recurrent layers record instead of committing.
@@ -328,7 +331,7 @@ impl SpecDecoder {
         state.tokens.truncate(p + a + 1);
         // The next round's catch-up pairs [next, d1 .. da] with [pending, rows 0 .. a-1] and its new token
         // with row a.
-        s.copy_d2d(self.verified.addr(), ws.h, (a + 1) * H * 4)?;
+        s.copy_d2d(self.verified.addr(), ws.h, (a + 1) * dims().h * 4)?;
         let committed = verify[..=a].to_vec();
         self.catch_up = committed.clone();
         self.next = g[a];
@@ -407,7 +410,7 @@ impl Tail {
         let (_, _, greedy_at, ints) = k::spec_layout();
         let (commit_at, commit_count) = k::spec_commit_layout();
         let rc = self.rc.addr();
-        let (out, h) = (ws.out + (off * D * 2) as u64, ws.h + off as u64 * ROW);
+        let (out, h) = (ws.out + (off * dims().d * 2) as u64, ws.h + off as u64 * row());
         let logits = match logits {
             Some(l) => l,
             None => {
@@ -467,7 +470,7 @@ impl Tail {
                 3,
             )?;
         }
-        s.copy_d2d(dec.verified.addr(), h, (n + 1) * H * 4)?;
+        s.copy_d2d(dec.verified.addr(), h, (n + 1) * dims().h * 4)?;
         if let (Some(st), Some(vf)) = (&dec.dflash, self.vfeat) {
             s.copy_d2d(
                 st.feat.addr(),
@@ -711,13 +714,13 @@ impl SpecGraphs {
             let mut mtp = Vec::with_capacity(nmax + 2);
             for c in (0..=nmax + 1).filter(|_| dflash.is_none()) {
                 let g = quench6k_cuda::Graph::capture(s, |s| {
-                    s.copy_d2d(ws.mtp_hin, dec.pending.addr(), H * 4)?;
+                    s.copy_d2d(ws.mtp_hin, dec.pending.addr(), dims().h * 4)?;
                     if c > 0 {
-                        s.copy_d2d(ws.mtp_hin + ROW, dec.verified.addr(), c * H * 4)?;
+                        s.copy_d2d(ws.mtp_hin + row(), dec.verified.addr(), c * dims().h * 4)?;
                         s.copy_d2d(
                             dec.pending.addr(),
-                            dec.verified.addr() + ((c - 1) as u64) * ROW,
-                            H * 4,
+                            dec.verified.addr() + ((c - 1) as u64) * row(),
+                            dims().h * 4,
                         )?;
                     }
                     for j in 0..n {
@@ -729,12 +732,12 @@ impl SpecGraphs {
                             model,
                             &dec.head,
                             s,
-                            ws.out + ((t - 1) * D * 2) as u64,
+                            ws.out + ((t - 1) * dims().d * 2) as u64,
                             rc.addr() + ((draft_at + j) * 4) as u64,
                             sample_params.addr(),
                             q,
                         )?;
-                        s.copy_d2d(ws.mtp_hin, ws.h + ((t - 1) as u64) * ROW, H * 4)?;
+                        s.copy_d2d(ws.mtp_hin, ws.h + ((t - 1) as u64) * row(), dims().h * 4)?;
                     }
                     unsafe { s.copy_d2h(rc_host.as_ptr(), rc.addr(), ints * 4) }
                 })?;

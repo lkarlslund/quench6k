@@ -1192,7 +1192,7 @@ fn generate(
         for c in prompt.chunks(1024) {
             forward::forward(&model, &mut state, &mut ws, &stream, c)?;
         }
-        let last = ws.out + ((prompt.len() - 1) % 1024 * quench6k_engine::model::D * 2) as u64;
+        let last = ws.out + ((prompt.len() - 1) % 1024 * quench6k_engine::model::dims().d * 2) as u64;
         let mut next = forward::head_stats(&model, &hw, &stream, last, &[0], 1)?.top_ids[0];
         let t0 = std::time::Instant::now();
         let mut steps = 0;
@@ -1391,7 +1391,7 @@ fn batch_check(
         for c in p.chunks(2048) {
             forward::forward(&model, &mut st, ws, &s, c)?;
         }
-        let last = ws.out + (((p.len() - 1) % 2048) * 2560 * 2) as u64;
+        let last = ws.out + (((p.len() - 1) % 2048) * quench6k_engine::model::dims().d * 2) as u64;
         forward::head_argmax_into(&model, &hw, &s, last, 1, out.addr())?;
         Ok((st, s.download::<i32>(out.addr(), 1)?[0]))
     };
@@ -1591,11 +1591,12 @@ fn vision_check(
             );
             let own = vm.encode(&s, &clip.input)?;
             let got: Vec<f32> = s.download(own.addr(), want.len())?;
+            let d = quench6k_engine::model::dims().d;
             let cos: f64 = (0..input.tokens())
                 .map(|t| {
                     let (a, b) = (
-                        &got[t * 2560..(t + 1) * 2560],
-                        &want[t * 2560..(t + 1) * 2560],
+                        &got[t * d..(t + 1) * d],
+                        &want[t * d..(t + 1) * d],
                     );
                     let dot: f64 = a
                         .iter()
@@ -1649,10 +1650,11 @@ fn vision_check(
     let got: Vec<f32> = s.download(out.addr(), want.len())?;
     let (mut max_err, mut sum_err, mut min_cos, mut sum_cos) = (0f64, 0f64, 1f64, 0f64);
     let tokens = input.tokens();
+    let d = quench6k_engine::model::dims().d;
     for t in 0..tokens {
         let (a, b) = (
-            &got[t * 2560..(t + 1) * 2560],
-            &want[t * 2560..(t + 1) * 2560],
+            &got[t * d..(t + 1) * d],
+            &want[t * d..(t + 1) * d],
         );
         let (mut dot, mut na, mut nb) = (0f64, 0f64, 0f64);
         for (x, y) in a.iter().zip(b) {
