@@ -1865,6 +1865,9 @@ fn adapt(
     let Some((adapter, scale)) = ctx.adapter else {
         return Ok(());
     };
+    if adapter.projections.get(index).is_some_and(Option::is_some) {
+        return adapt_output(ctx, index, t, prof);
+    }
     let Some((a, b)) = adapter.layers.get(index).and_then(Option::as_ref) else {
         return Ok(());
     };
@@ -1909,6 +1912,30 @@ fn adapt(
             }
         }
     }
+    Ok(())
+}
+
+/// The model's projection adapter on layer `index`'s block output in `ws.y` (`y += s U (V^T y)`), with the
+/// sequence's scale (each segment's own in a batched step).
+fn adapt_output(ctx: &LayerCtx, index: usize, t: usize, mut prof: Option<&mut Profiler>) -> Result<()> {
+    let Some((adapter, scale)) = ctx.adapter else {
+        return Ok(());
+    };
+    let Some((u, v, r)) = adapter.projections.get(index).and_then(Option::as_ref) else {
+        return Ok(());
+    };
+    let (s, ws) = (ctx.s, ctx.ws);
+    // One launch for every row; a batched step gives each segment its sequence's scale.
+    let segs: Vec<(usize, u64)> = match ctx.batch {
+        None => vec![(t, scale)],
+        Some(segs) => segs.iter().map(|g| (g.rows, g.state.adapter_scale.addr())).collect(),
+    };
+    op!(
+        prof,
+        "adapter",
+        s,
+        k::adapter_project(s, ws.y, u.addr(), v.addr(), *r, &segs)
+    );
     Ok(())
 }
 
@@ -3139,6 +3166,15 @@ fn finish_layer(
                 );
             }
         }
+    }
+    // A projection adapter edits the MLP's output (routed and shared experts together) before it reaches the
+    // residual: the deferred combine is materialized first (the same arithmetic as the fused kernel).
+    if ctx
+        .adapter
+        .is_some_and(|(a, _)| a.projections.get(index).is_some_and(Option::is_some))
+    {
+        carry.materialize(s, ws, t)?;
+        adapt_output(ctx, index, t, prof.as_deref_mut())?;
     }
     if let Some((buf, row)) = rec {
         s.copy_d2d(

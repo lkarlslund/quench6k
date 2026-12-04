@@ -2359,6 +2359,35 @@ pub fn adapter_rank1(
     )
 }
 
+/// Projection adapter on a block's output: y[t] += scale * U (V^T y[t]), y [t, D] FP32, U and V [r, D]
+/// FP32 (r <= 2), in segments of rows (`(rows, scale)`: up to 8; each scale is device f32; see
+/// kernels/adapter.cu).
+pub fn adapter_project(s: &Stream, y: u64, u: u64, v: u64, r: usize, segs: &[(usize, u64)]) -> Result<()> {
+    let t: usize = segs.iter().map(|g| g.0).sum();
+    let scales: Vec<*const f32> = segs.iter().map(|g| g.1 as *const f32).collect();
+    let ends: Vec<i32> = segs
+        .iter()
+        .scan(0, |e, g| {
+            *e += g.0 as i32;
+            Some(*e)
+        })
+        .collect();
+    launch!(
+        "adapter_project",
+        ffi::quench6k_adapter_project(
+            fm(y),
+            n32(t),
+            f(u),
+            f(v),
+            n32(r),
+            scales.as_ptr(),
+            ends.as_ptr(),
+            segs.len() as i32,
+            s.raw()
+        )
+    )
+}
+
 /// Vision activation epilogues (SPEC §14).
 #[derive(Clone, Copy, Debug)]
 pub enum VitAct {

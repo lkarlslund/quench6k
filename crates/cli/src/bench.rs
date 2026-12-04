@@ -133,7 +133,8 @@ pub fn run(
         );
     }
     anyhow::ensure!(!sampled, "--sampled needs --mtp");
-    let (model, stream) = crate::load(model_dir, precision, false)?;
+    let (mut model, stream) = crate::load(model_dir, precision, false)?;
+    attach_adapter(&mut model, &stream)?;
     let capacity = contexts.iter().max().copied().unwrap_or(0) + generate + 16 + ncu_steps;
     let mut ws = Workspace::for_model(&model, chunk, capacity)?;
     let hw = HeadWorkspace::new(1, 1)?;
@@ -150,6 +151,7 @@ pub fn run(
             m.begin();
         }
         let mut state = SequenceState::new(ctx + generate + 16 + ncu_steps)?;
+        state.set_adapter_scale(&stream, adapter_scale())?;
         let t0 = Instant::now();
         for c in tokens.chunks(chunk) {
             forward::forward(&model, &mut state, &mut ws, &stream, c)?;
@@ -227,6 +229,7 @@ pub fn run(
             // The same prompt prefilled again into a fresh state, timed per op (eager, so the host
             // PLE gather does not overlap layer 0 as it does in the timed run).
             let mut fresh = SequenceState::new(ctx + 16)?;
+            fresh.set_adapter_scale(&stream, adapter_scale())?;
             let mut prof = quench6k_engine::profile::Profiler::default();
             let t0 = Instant::now();
             for c in tokens.chunks(chunk) {
@@ -273,6 +276,7 @@ fn reference(
     let mut ws = Workspace::for_model(model, chunk, prompt.len() + CHECK + 1)?;
     let hw = HeadWorkspace::new(1, 1)?;
     let mut state = SequenceState::new(prompt.len() + CHECK + 1)?;
+    state.set_adapter_scale(&stream, adapter_scale())?;
     for c in prompt.chunks(chunk) {
         forward::forward(model, &mut state, &mut ws, stream, c)?;
     }
@@ -311,6 +315,7 @@ fn sanity(
     let mut ws = Workspace::for_model(model, chunk, prompt.len() + CHECK + 1)?;
     let hw = HeadWorkspace::new(1, 1)?;
     let mut state = SequenceState::new(prompt.len() + CHECK + 1)?;
+    state.set_adapter_scale(&stream, adapter_scale())?;
     for c in prompt.chunks(chunk) {
         forward::forward(model, &mut state, &mut ws, stream, c)?;
     }
@@ -358,7 +363,8 @@ fn run_mtp(
         min_p: 0.0,
         seed,
     };
-    let (model, stream) = crate::load(model_dir, precision, true)?;
+    let (mut model, stream) = crate::load(model_dir, precision, true)?;
+    attach_adapter(&mut model, &stream)?;
     let max_ctx = contexts.iter().max().copied().unwrap_or(0).max(512);
     let slack = (ncu_rounds + 4) * (drafts + 1) + 16;
     let mut ws = Workspace::for_model(&model, chunk, max_ctx + generate + slack)?;
@@ -368,6 +374,7 @@ fn run_mtp(
     {
         let (prompt, want, what) = reference(model_dir, &model, &stream, chunk)?;
         let mut state = SequenceState::with_mtp(prompt.len() + CHECK + slack, true)?;
+        state.set_adapter_scale(&stream, adapter_scale())?;
         let mut dec =
             SpecDecoder::prefill(&model, &mut state, &mut ws, &stream, &prompt, drafts, chunk)?;
         let mut g = SpecGraphs::capture(&model, &state, &mut ws, &dec, &stream, adaptive, None)?;
@@ -419,6 +426,7 @@ fn run_mtp(
         let mut first = Vec::new();
         for seed in 0..seeds {
             let mut state = SequenceState::with_mtp(ctx + generate + slack, true)?;
+            state.set_adapter_scale(&stream, adapter_scale())?;
             let t0 = Instant::now();
             let mut dec =
                 SpecDecoder::prefill(&model, &mut state, &mut ws, &stream, &tokens, drafts, chunk)?;
@@ -490,4 +498,18 @@ fn run_mtp(
         }
     }
     Ok(())
+}
+
+/// QUENCH6K_BENCH_ADAPTER=DIR: benchmark the adapted model (the adapter applied to every sequence).
+fn attach_adapter(model: &mut quench6k_engine::model::Model, stream: &quench6k_cuda::Stream) -> Result<()> {
+    if let Some(dir) = std::env::var_os("QUENCH6K_BENCH_ADAPTER") {
+        let a = quench6k_engine::adapter::Adapter::load(std::path::Path::new(&dir), model, stream)?;
+        println!("adapter {}: layers {:?}", std::path::Path::new(&dir).display(), a.layer_indices());
+        model.adapter = Some(a);
+    }
+    Ok(())
+}
+
+fn adapter_scale() -> f32 {
+    if std::env::var_os("QUENCH6K_BENCH_ADAPTER").is_some() { 1.0 } else { 0.0 }
 }

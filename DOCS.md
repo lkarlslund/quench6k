@@ -61,8 +61,10 @@ map to the nearest (none and minimal to off, medium to high, max to xhigh), and 
 is off. Tool calls use Flash-Next's format, tool results the `tool` role.
 
 Steering packs, rank-1 adapters and the DFlash drafter are made for Flash-Next's weights and are
-refused for this model; vision (the same tower with a 2048-wide merger output), edits, capture and
-stored contexts work as for Flash-Next.
+refused for this model; projection adapters such as OpenUncensored's
+[Qwen4-35B-A3B-Uncensored-LoRA](https://huggingface.co/OpenUncensored/Qwen4-35B-A3B-Uncensored-LoRA)
+are served alongside it ([Adapters](#adapters)); vision (the same tower with a 2048-wide merger output),
+edits, capture and stored contexts work as for Flash-Next.
 
 ### Hy4-flash
 
@@ -379,7 +381,7 @@ compares their caches, Mamba states and last logits bitwise. Development notes: 
 | `--steering FILE` | | Steering pack to load |
 | `--strength X` | pack default | Strength of the steered model |
 | `--steered-name NAME` | `<name>-steered` | Model name that applies the pack |
-| `--adapter DIR` | | Rank-1 adapter on the output projections (PEFT directory: `adapter_config.json`, `adapter_model.safetensors`), served as a second model |
+| `--adapter DIR` | | PEFT LoRA directory (`adapter_config.json`, `adapter_model.safetensors`) served as a second model on the same weights: a rank-1 adapter on the output projections (Flash-Next) or a projection adapter ([Adapters](#adapters)) |
 | `--adapted-name NAME` | `<name>-adapted` | Model name that applies the adapter |
 | `--capture-dir DIR` | | Enables activation capture requests |
 | `--no-vision` | | Skips the vision tower (image and video requests are rejected) |
@@ -674,6 +676,34 @@ A steering pack (`ninfer.steering/1`) removes directions from the attention-inpu
 y = x − a · Σₖ (x · dₖ) dₖ. With `--steering`, the server offers two models: `--name` (unsteered) and
 `--steered-name` (strength `--strength`); a request can set its own strength. Strength 0 is
 bit-identical to no pack.
+
+## Adapters
+
+`--adapter DIR` loads a PEFT LoRA directory next to the model; the server offers `--name` (the base
+model) and `--adapted-name` (with the adapter), and every request runs at its model's scale (0 for the
+base, which is then bit-identical to a server without the adapter), so both share one copy of the
+weights and decode together in the same batched steps. `chat`, `score`, `spec-check` and
+`batch-check --adapter DIR` (odd sequences adapted, mixed with base ones) take one as well.
+
+- **Rank 1 on the output projections** (Flash-Next): `linear_attn.out_proj` and `self_attn.o_proj` of
+  any layers; each adds `b (a · x)` to its projection's output, e.g. jeffpeng3's
+  [heretic adapter](https://huggingface.co/jeffpeng3/Swift-1.5-Qwen3.8-Flash-Next-heretic-adapter).
+- **Projections** (abliterations): an adapter of rank 1 or 2 whose modules on a layer all have the same
+  `lora_B = c B` (B orthonormal) and `lora_A = Bᵀ W`, on every residual writer of the layer: the output
+  projection, `mlp.shared_expert.down_proj` and the fused routed experts' `mlp.experts.down_proj`
+  (PEFT `target_parameters`; `lora_B` column `j · experts + e` and `lora_A` row `e · r + j` are expert e's
+  factor j). Then `W' = W + c B Bᵀ W` for each writer, so the layer's attention output and its MoE
+  output (routed and shared experts summed) become `y + c B (Bᵀ y)`, which the engine applies where
+  they enter the residual: two dot products and an update per token and block. The loader checks the
+  structure (equal `lora_B` everywhere, orthonormal columns, the output projection's `lora_A` against
+  the loaded weights, which also fixes the sign of c) and refuses an adapter that is not of this form.
+  For OpenUncensored's
+  [Qwen4-35B-A3B-Uncensored-LoRA](https://huggingface.co/OpenUncensored/Qwen4-35B-A3B-Uncensored-LoRA)
+  (rank 2, c = −1.5, layers 8 to 33) the projection reproduces the LoRA on the BF16 projections to
+  within 4·10⁻⁷ of the edit. The adapter is applied as the edit it encodes, not as its PEFT delta: its
+  expert `lora_A` were computed from Qwen's BF16 experts, which RadixArk's checkpoint stores in NVFP4, so
+  the delta would be 9% off the edit on the experts the engine runs; the projection edits those exactly.
+  It costs 4-6% of decode speed and 1.5% of prefill (two small kernels per edited layer).
 
 A capture request writes `<name>.safetensors` to `--capture-dir`: per-layer activations and the top-20
 log-probabilities at the last prompt token and at the last generated token, with the request as JSON
