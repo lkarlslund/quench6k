@@ -978,57 +978,67 @@ __global__ void __launch_bounds__(MQ_W_OF<M> * 32) attention_mq_kernel(const flo
         pq[i] = start + min(t0 + i, T - 1);
         cq[i] = (pq[i] + 1) / GROUP;
     }
-    // Union over groups 0 .. G - 1 (the last query's complete groups plus its tail group).
-    const int G = cq[QB - 1] + 1, words = (G + 31) / 32;
-    unsigned* bm = reinterpret_cast<unsigned*>(Ks);  // [QB][words], within Ks .. Vs
-    for (int i = tid; i < QB * words; i += MQ_W * 32) bm[i] = 0;
-    __syncthreads();
-#pragma unroll
-    for (int i = 0; i < QB; ++i) {
-        if (!live[i]) continue;
-        unsigned* b = bm + i * words;
-        const int last = pq[i] / GROUP;  // groups holding keys 0 .. p (the tail group may be partial)
-        if (cq[i] <= TOPG) {
-            for (int w = tid; w * 32 <= last; w += MQ_W * 32) {
-                const int hi = min(31, last - w * 32);
-                b[w] = hi == 31 ? 0xffffffffu : ((2u << hi) - 1u);
-            }
-        } else {
-            for (int j = tid; j < TOPG; j += MQ_W * 32) {
-                const int g = sel[(size_t)(t0 + i) * TOPG + j];
-                atomicOr(&b[g >> 5], 1u << (g & 31));
-            }
-            if (tid == 0 && last == cq[i]) atomicOr(&b[last >> 5], 1u << (last & 31));
-        }
-    }
-    __syncthreads();
-    // Compact the union: each thread a contiguous range of words, exclusive scan of their counts.
-    {
-        const int per = (words + MQ_W * 32 - 1) / (MQ_W * 32), w0 = tid * per, w1 = min(words, w0 + per);
-        int cnt = 0;
-        for (int w = w0; w < w1; ++w) cnt += __popc(bm[w] | bm[words + w] | bm[2 * words + w] | bm[3 * words + w]);
-        scan[tid] = cnt;
+    // Union over groups 0 .. G - 1 (the last query's complete groups plus its tail group), built as a
+    // bitmap [QB][words] in Ks .. Vs and compacted in ascending group order into ulist. The bitmap covers
+    // at most BM_WORDS words per query at a time (the space Ks .. Vs holds: 67,584 groups, 270,336
+    // positions); longer sequences take several windows, appended in order, so ulist is the same.
+    constexpr int BM_WORDS = 2 * MQ_T * MPAD * 2 / 4 / QB;
+    const int G = cq[QB - 1] + 1, all_words = (G + 31) / 32;
+    unsigned* bm = reinterpret_cast<unsigned*>(Ks);
+    if (tid == MQ_W * 32 - 1) s_count = 0;
+    for (int wbase = 0; wbase < all_words; wbase += BM_WORDS) {
+        const int words = min(BM_WORDS, all_words - wbase), gbase = wbase * 32, gend = gbase + words * 32;
+        for (int i = tid; i < QB * words; i += MQ_W * 32) bm[i] = 0;
         __syncthreads();
-        for (int off = 1; off < MQ_W * 32; off <<= 1) {
-            const int v = tid >= off ? scan[tid - off] : 0;
-            __syncthreads();
-            scan[tid] += v;
-            __syncthreads();
-        }
-        int pos = scan[tid] - cnt;
-        if (tid == MQ_W * 32 - 1) s_count = scan[tid];
-        for (int w = w0; w < w1; ++w) {
-            const unsigned b0 = bm[w], b1 = bm[words + w], b2 = bm[2 * words + w], b3 = bm[3 * words + w];
-            unsigned u = b0 | b1 | b2 | b3;
-            while (u) {
-                const int bit = __ffs(u) - 1;
-                u &= u - 1;
-                const unsigned m = ((b0 >> bit) & 1) | (((b1 >> bit) & 1) << 1) | (((b2 >> bit) & 1) << 2) | (((b3 >> bit) & 1) << 3);
-                ulist[pos++] = (w * 32 + bit) | (int)(m << 24);
+        const int base = s_count;  // union groups of the earlier windows
+#pragma unroll
+        for (int i = 0; i < QB; ++i) {
+            if (!live[i]) continue;
+            unsigned* b = bm + i * words;
+            const int last = pq[i] / GROUP;  // groups holding keys 0 .. p (the tail group may be partial)
+            if (cq[i] <= TOPG) {
+                for (int w = tid; w < words && (wbase + w) * 32 <= last; w += MQ_W * 32) {
+                    const int hi = min(31, last - (wbase + w) * 32);
+                    b[w] = hi == 31 ? 0xffffffffu : ((2u << hi) - 1u);
+                }
+            } else {
+                for (int j = tid; j < TOPG; j += MQ_W * 32) {
+                    const int g = sel[(size_t)(t0 + i) * TOPG + j];
+                    if (g >= gbase && g < gend) atomicOr(&b[(g - gbase) >> 5], 1u << (g & 31));
+                }
+                if (tid == 0 && last == cq[i] && last >= gbase && last < gend)
+                    atomicOr(&b[(last - gbase) >> 5], 1u << (last & 31));
             }
         }
+        __syncthreads();
+        // Compact the union: each thread a contiguous range of words, exclusive scan of their counts.
+        {
+            const int per = (words + MQ_W * 32 - 1) / (MQ_W * 32), w0 = tid * per, w1 = min(words, w0 + per);
+            int cnt = 0;
+            for (int w = w0; w < w1; ++w) cnt += __popc(bm[w] | bm[words + w] | bm[2 * words + w] | bm[3 * words + w]);
+            scan[tid] = cnt;
+            __syncthreads();
+            for (int off = 1; off < MQ_W * 32; off <<= 1) {
+                const int v = tid >= off ? scan[tid - off] : 0;
+                __syncthreads();
+                scan[tid] += v;
+                __syncthreads();
+            }
+            int pos = base + scan[tid] - cnt;
+            if (tid == MQ_W * 32 - 1) s_count = base + scan[tid];
+            for (int w = w0; w < w1; ++w) {
+                const unsigned b0 = bm[w], b1 = bm[words + w], b2 = bm[2 * words + w], b3 = bm[3 * words + w];
+                unsigned u = b0 | b1 | b2 | b3;
+                while (u) {
+                    const int bit = __ffs(u) - 1;
+                    u &= u - 1;
+                    const unsigned m = ((b0 >> bit) & 1) | (((b1 >> bit) & 1) << 1) | (((b2 >> bit) & 1) << 2) | (((b3 >> bit) & 1) << 3);
+                    ulist[pos++] = (gbase + w * 32 + bit) | (int)(m << 24);
+                }
+            }
+        }
+        __syncthreads();
     }
-    __syncthreads();
     const int nkeys = s_count * GROUP, tiles = (nkeys + MQ_T - 1) / MQ_T;
 
     for (int i = tid; i < MQ_ROWS * HD; i += MQ_W * 32) {
