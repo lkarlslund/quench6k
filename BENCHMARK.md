@@ -102,6 +102,27 @@ below (median decode rate per request) are the realistic figure. During the runs
 power cap with no thermal slowdown: SM clock 2.57-2.81 GHz on average, 47-87 °C (the hottest at
 260,000). Data: `bench/nemotron.jsonl` (with the GPU's temperature, clocks and power during each run).
 
+## Qwen4-35B-A3B
+
+One request, 600 W, greedy, after the first N tokens of the Qwen corpus (`bench/context.ids`; the same
+tokenizer), RadixArk's NVFP4 checkpoint with its dense projections in BF16 (`quench6k bench`, 128 tokens
+generated plain, 256 with MTP drafts, adaptive up to 6; tokens per round in parentheses):
+
+| Context | Prefill | Decode | MTP greedy, adaptive ≤ 6 | Prefill, FP8 KV | Decode, FP8 KV |
+|---:|---:|---:|---:|---:|---:|
+| 512 | 13,320 | 226.5 | 362.4 (2.26) | 13,232 | 227.9 |
+| 8K | 25,510 | 220.2 | 437.3 (2.84) | 24,697 | 224.0 |
+| 64K | 24,220 | 215.9 | 379.9 (2.87) | 23,247 | 218.8 |
+| 128K | 23,403 | 209.9 | 408.9 (3.16) | – | – |
+| 260,000 | 21,863 | 206.3 | 403.8 (2.74) | 21,174 | 208.5 |
+
+The BF16 projections and LM head are about 5 GB read per token, so plain decoding runs near the GPU's
+memory bandwidth. The MTP layer's first draft is accepted about 92-95% of the time, the further drafts
+far less often (`quench6k mtp-probe`: P(≥ 2 of 3) 0.51-0.52, P(3 of 3) 0.12-0.18), hence fewer tokens
+per round than Flash-Next's. Eight sequences (`batch-check`, the code and multiturn fixtures): 920
+tokens/s in batched plain steps, 1,051 with speculative group rounds. During the runs: SM clock
+2.49-2.82 GHz on average, 41-79 °C, no thermal slowdown. Data: `bench/qwen4-35b.jsonl`.
+
 ## Several requests at once
 
 Served requests started together, each its own ~1K-token prompt asking for a long answer (320 or 480
