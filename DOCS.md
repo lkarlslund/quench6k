@@ -664,7 +664,8 @@ This only covers calls this server generates: block the domain at the client's e
   recently used contexts first (a file's modification time is its last use; reusing a context renews
   it). Files written for another model configuration count toward the limit and go first.
 - Stored contexts are keyed by their tokens (images by content) and are valid only for the model
-  configuration (checkpoint, KV format) that wrote them.
+  configuration (checkpoint config, weight files by name, size and modification time, KV format) that
+  wrote them: replacing or re-downloading a weight file starts a fresh cache for that model.
 
 Cache operations taking at least 100 ms log allocation, transfer, disk-read/write or writer-wait
 timings. `QUENCH6K_TIMING=1` also logs shorter operations. Pinned-memory allocation and cache restores

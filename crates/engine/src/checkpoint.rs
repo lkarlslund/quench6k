@@ -102,6 +102,39 @@ pub fn identity(dir: &Path) -> Vec<u8> {
     id
 }
 
+/// Bytes that change when a checkpoint's weight files change: each `*.safetensors` file's name, size
+/// and modification time (an overlay's and its base's), so state computed from other weights under the
+/// same config.json (an updated drafter layer, a re-downloaded file) is not taken for this checkpoint's.
+pub fn weights_stamp(dir: &Path) -> Vec<u8> {
+    let mut dirs = vec![dir.to_path_buf()];
+    if let Ok(manifest) = std::fs::read(dir.join(OVERLAY)) {
+        if let Ok(overlay) = serde_json::from_slice::<Overlay>(&manifest) {
+            dirs.push(dir.join(overlay.base));
+        }
+    }
+    let mut stamp = Vec::new();
+    for d in dirs {
+        let mut files: Vec<_> = std::fs::read_dir(&d)
+            .into_iter()
+            .flatten()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().extension().is_some_and(|x| x == "safetensors"))
+            .collect();
+        files.sort_by_key(|e| e.file_name());
+        for e in files {
+            let Ok(meta) = e.metadata() else { continue };
+            let modified = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0, |t| t.as_nanos());
+            stamp.extend_from_slice(e.file_name().to_string_lossy().as_bytes());
+            stamp.extend_from_slice(format!(" {} {modified}\n", meta.len()).as_bytes());
+        }
+    }
+    stamp
+}
+
 impl Checkpoint {
     /// Reads the header of every `*.safetensors` file in `dir`, or, for an overlay directory, of its
     /// base checkpoint's files and its own.
@@ -284,6 +317,16 @@ mod tests {
             (vec![1, 2], vec![5, 6])
         );
         assert_ne!(identity(&over), identity(&base));
+        // Rewriting a weight file changes the stamp, not the identity.
+        let (id, stamp) = (identity(&base), weights_stamp(&base));
+        assert!(!stamp.is_empty() && weights_stamp(&over).ends_with(&stamp));
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        write(
+            &base.join("a.safetensors"),
+            &[("x", &[2], &[1, 2]), ("y", &[2], &[3, 7])],
+        );
+        assert_eq!(identity(&base), id);
+        assert_ne!(weights_stamp(&base), stamp);
         // A tensor the base lacks, or one of another shape, is an error.
         write(&over.join("overlay.safetensors"), &[("y", &[1], &[5])]);
         assert!(Checkpoint::open(&over).is_err());
