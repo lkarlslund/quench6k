@@ -68,9 +68,10 @@ pub struct ServeOptions {
 }
 
 /// Identity of the served model and numerics for stored contexts: config.json (and an overlay's
-/// manifest) plus the profile.
+/// manifest), the weight files' names, sizes and modification times, plus the profile.
 pub fn model_id(model_dir: &std::path::Path) -> String {
-    let config = quench6k_engine::checkpoint::identity(model_dir);
+    let mut config = quench6k_engine::checkpoint::identity(model_dir);
+    config.extend(quench6k_engine::checkpoint::weights_stamp(model_dir));
     let mut h = 0xcbf2_9ce4_8422_2325u64;
     let kv: &[u8] = if quench6k_engine::forward::KV_FP8.load(std::sync::atomic::Ordering::Relaxed) {
         b"/kv8"
