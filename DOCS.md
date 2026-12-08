@@ -515,8 +515,9 @@ the same policies:
 ### Device memory
 
 The dashboard shows below its heading what holds the device's memory, from the engine's own
-accounting, refreshed every two seconds (`GET /v1/memory`, updated by the GPU worker at most every
-0.5 s). Every byte of the device is in one category:
+accounting, refreshed every two seconds (`GET /v1/memory`: the GPU worker's report, renewed every
+0.5 s and whenever a request starts or ends or a slot's context comes or goes). Every byte of the
+device is in one category:
 
 | Category | |
 |---|---|

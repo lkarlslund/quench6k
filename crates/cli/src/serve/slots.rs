@@ -909,7 +909,8 @@ impl<E: SlotEngine> Sched<'_, E> {
 
     /// Publishes the memory report when due (`changed`: now).
     fn publish_memory(&mut self, changed: bool) {
-        if self.publisher.due(changed) {
+        let shape = (0..self.cfg.slots).map(|i| (self.reqs[i].is_some(), self.states[i].is_some()));
+        if self.publisher.due(changed, shape) {
             self.metrics.memory.publish(memory::Report::measure(self.slot_reports(), None, self.e.device_memory()));
         }
     }

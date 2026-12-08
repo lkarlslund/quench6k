@@ -3,8 +3,7 @@
 //! hold (`POST /v1/memory/limits`; defaults from --idle-context-gib and --idle-context-minutes, changes
 //! kept per model name in the statistics directory).
 //!
-//! The GPU worker owns the slots: it publishes a [`Report`] (at most every [`PUBLISH_EVERY`], and after
-//! every change) and does all freeing itself, between steps, so a request arriving meanwhile is
+//! The GPU worker owns the slots: it publishes a [`Report`] ([`Publisher`]) and does all freeing itself, between steps, so a request arriving meanwhile is
 //! scheduled against the memory as it is. The HTTP side only reads the report and queues work.
 
 use std::path::{Path, PathBuf};
@@ -265,15 +264,25 @@ impl Shared {
     }
 }
 
-/// When the worker's next report is due.
+/// When the worker's next report is due: every [`PUBLISH_EVERY`], and at once when a request starts or
+/// ends, a slot's context comes or goes, or the worker freed memory.
 #[derive(Default)]
-pub(super) struct Publisher(Option<Instant>);
+pub(super) struct Publisher {
+    last: Option<Instant>,
+    shape: u64,
+}
 
 impl Publisher {
-    /// Whether to publish now (`changed`: always).
-    pub fn due(&mut self, changed: bool) -> bool {
-        if changed || self.0.is_none_or(|t| t.elapsed() >= PUBLISH_EVERY) {
-            self.0 = Some(Instant::now());
+    /// Whether to publish now (`changed`: always), given the slots' (running, holding memory) states.
+    pub fn due(&mut self, changed: bool, slots: impl Iterator<Item = (bool, bool)>) -> bool {
+        let shape = slots
+            .enumerate()
+            .fold(0u64, |h, (i, (running, held))| {
+                h | (running as u64) << (2 * i) | (held as u64) << (2 * i + 1)
+            });
+        if changed || shape != self.shape || self.last.is_none_or(|t| t.elapsed() >= PUBLISH_EVERY) {
+            self.last = Some(Instant::now());
+            self.shape = shape;
             true
         } else {
             false

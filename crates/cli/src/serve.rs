@@ -980,7 +980,13 @@ fn schedule(
                 changed = true;
             }
         }
-        if publisher.due(changed) {
+        if publisher.due(
+            changed,
+            session
+                .slot_memory()
+                .iter()
+                .map(|m| (m.busy, m.kv_bytes + m.snapshot_bytes > 0)),
+        ) {
             metrics.memory.publish(session_report(session));
             for (value, bytes) in metrics.kv_bytes.iter().zip(session.kv_bytes()) {
                 value.store(bytes as u64, Ordering::Relaxed);
