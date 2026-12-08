@@ -22,6 +22,7 @@ document.addEventListener('alpine:init', () => {
       server: {}, totals: {}, periodTotals: {}, slots: [], queued: 0, paused: false, error: '',
       lastUpdated: 0, range: 900, zoomed: false, outputRate: 0, prefillRate: 0, hasTraffic: false,
       models: [], loadedModel: '', pick: '', switching: false, switchError: '',
+      memory: null, freeing: false, freeStatus: '', freeError: '', showLimits: false, limitGib: '', limitMinutes: '', limitsEdited: false, savingLimits: false, limitsStatus: '',
       hiddenSlots: [], colors: ['#ff966b', '#79adff', '#65d5ab', '#c3a1ff', '#ffc579', '#6ed8de', '#ef9bc1', '#b6d887'],
       ranges: [{ label: '5m', seconds: 300 }, { label: '15m', seconds: 900 }, { label: '1h', seconds: 3600 }, { label: '1d', seconds: 86400 }, { label: '7d', seconds: 604800 }, { label: '31d', seconds: 2678400 }],
       get chartSlots() {
@@ -35,6 +36,93 @@ document.addEventListener('alpine:init', () => {
       get availableSlots() { return this.slots.filter(s => s.phase !== 'unavailable').length; },
       get failedSlots() { return this.slots.some(s => s.phase === 'error'); },
       get totalKv() { return sum(this.slots.map(s => s.kv_bytes)); },
+      /* Device memory, one segment per category; every byte of the device is in exactly one. */
+      get memorySegments() {
+        const m = this.memory;
+        if (!m?.loaded) return [];
+        const c = m.categories;
+        const segments = [
+          { key: 'weights', label: 'Weights', color: '#c3a1ff', bytes: c.weights, help: 'What the model load keeps on the device: weights, drafter or MTP head, vision tower' },
+          { key: 'buffers', label: 'Working buffers', color: '#6ed8de', bytes: c.buffers, help: 'Workspaces, per-slot fixed state, samplers: everything else this process allocated' },
+          { key: 'running', label: 'Running requests', color: '#65d5ab', bytes: c.running_contexts, help: 'Context memory of slots running a request' },
+          { key: 'idle', label: 'Idle contexts', color: '#ff966b', bytes: c.idle_contexts, help: 'Conversations idle slots keep for their next turn' },
+          { key: 'snapshots', label: 'Snapshots', color: '#ffc579', bytes: c.snapshots, help: 'Recurrent-state snapshots along the conversations (prefix reuse points)' },
+          { key: 'other', label: 'Other / unattributed', color: '#7c8a99', bytes: c.other, help: 'CUDA context, kernels, CUDA graphs, allocation rounding, and other processes' },
+          { key: 'free', label: 'Free', color: '#2a3138', bytes: c.free, help: 'Free device memory' },
+        ].filter(seg => seg.bytes > 0 || ['weights', 'idle', 'free'].includes(seg.key));
+        const total = m.device.total || 1;
+        return segments.map(seg => ({ ...seg, share: 100 * seg.bytes / total }));
+      },
+      get idleBytes() { return this.memory?.loaded ? sum(this.memory.slots.filter(s => !s.running).map(s => s.kv_bytes + s.snapshot_bytes)) : 0; },
+      get limitsActive() { const l = this.memory?.limits; return !!l && (l.idle_context_gib !== null || l.idle_context_minutes !== null); },
+      get memoryNote() {
+        const m = this.memory;
+        if (!m?.loaded) return '';
+        if (m.freeing !== 'store') return 'This model keeps no context store: freeing drops idle conversations, and their next turn is prefilled again.';
+        const st = m.store;
+        return 'Freeing moves idle conversations to the context store (host memory' + (st.disk ? ', then disk' : '') + '); their next turn reloads them. Store: ' + st.entries + ' contexts, ' + this.bytes(st.host_bytes) + ' of ' + this.bytes(st.host_limit) + ' host' + (st.disk ? ', ' + this.bytes(st.disk_bytes) + ' on disk' : '') + '.';
+      },
+      get limitsHelp() {
+        const l = this.memory?.limits;
+        if (!l) return '';
+        const show = (gib, min) => (gib === null ? 'no cap' : this.number(gib) + ' GiB') + ', ' + (min === null ? 'never' : this.number(min) + ' min');
+        return 'Idle conversations beyond the cap (least recently used first) or idle longer than the time leave device memory' + (this.memory.freeing === 'store' ? ' for the context store' : ' and are dropped') + '. Empty: no limit. ' + (l.saved ? 'Set here and saved for this model; server defaults: ' + show(l.defaults.idle_context_gib, l.defaults.idle_context_minutes) + '.' : 'Server defaults (command line).') + (this.limitsStatus ? ' ' + this.limitsStatus : '');
+      },
+      snapshotBytes(id) { return this.memory?.slots?.[id]?.snapshot_bytes || 0; },
+      slotFreeable(id) { const s = this.memory?.slots?.[id]; return !!s && !s.running && s.kv_bytes + s.snapshot_bytes > 0; },
+      async fetchMemory() {
+        try {
+          const response = await fetch('/v1/memory', { cache: 'no-store' });
+          if (!response.ok) { this.memory = null; return; }
+          this.applyMemory(await response.json());
+        } catch (e) { /* the stats poll reports connection errors */ }
+      },
+      applyMemory(memory) {
+        this.memory = memory;
+        if (!this.limitsEdited) {
+          const l = memory.limits;
+          this.limitGib = l.idle_context_gib === null ? '' : +l.idle_context_gib.toFixed(2);
+          this.limitMinutes = l.idle_context_minutes === null ? '' : +l.idle_context_minutes.toFixed(2);
+        }
+      },
+      async freeContexts(slot) {
+        const store = this.memory?.freeing === 'store';
+        const what = slot === null ? 'every idle conversation' : 'the conversation of slot ' + (slot + 1);
+        if (!store && !confirm('This model keeps no context store: ' + what + ' will be dropped from GPU memory, and its next turn prefilled again. Drop it?')) return;
+        this.freeing = true;
+        this.freeError = '';
+        this.freeStatus = store ? 'Moving to the context store…' : 'Dropping…';
+        try {
+          const response = await fetch('/v1/memory/free', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(slot === null ? {} : { slot }) });
+          const data = await response.json().catch(() => ({}));
+          if (!response.ok) throw new Error(data.error?.message || 'HTTP ' + response.status);
+          if (data.memory) this.applyMemory(data.memory);
+          const n = data.freed.length;
+          const stored = data.freed.filter(f => f.stored !== null).length;
+          this.freeStatus = n === 0 ? 'Nothing to free.' : (stored ? 'Moved ' + stored + ' to the store' + (n > stored ? ', dropped ' + (n - stored) : '') : 'Dropped ' + n) + ' (' + this.bytes(data.bytes) + ' freed).';
+        } catch (e) {
+          this.freeStatus = '';
+          this.freeError = 'Freeing failed: ' + e.message;
+        }
+        this.freeing = false;
+      },
+      async saveLimits(reset) {
+        const parse = value => value === '' || value === null ? null : Number(value);
+        const body = reset ? { reset: true } : { idle_context_gib: parse(this.limitGib), idle_context_minutes: parse(this.limitMinutes) };
+        if (!reset && [body.idle_context_gib, body.idle_context_minutes].some(v => v !== null && !(v >= 0))) { this.limitsStatus = 'Limits are numbers of at least 0, or empty for none.'; return; }
+        this.savingLimits = true;
+        try {
+          const response = await fetch('/v1/memory/limits', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+          const data = await response.json().catch(() => ({}));
+          if (!response.ok) throw new Error(data.error?.message || 'HTTP ' + response.status);
+          this.limitsEdited = false;
+          this.limitsStatus = data.save_error ? 'Applied, but not saved: ' + data.save_error : 'Applied.';
+          await this.fetchMemory();
+        } catch (e) {
+          this.limitsStatus = 'Not applied: ' + e.message;
+        }
+        this.savingLimits = false;
+      },
       get cacheRate() { return this.totals.prompt_tokens ? (100 * (this.totals.cached_tokens || 0) / this.totals.prompt_tokens).toFixed(1) : '0.0'; },
       get uptime() {
         if (!this.server.started_at || !this.lastUpdated) return '—';
@@ -182,6 +270,7 @@ document.addEventListener('alpine:init', () => {
           // Hard bound even if the host clock moves backwards.
           samples = samples.slice(-6000);
           since = restarted ? 0 : samples.length ? samples[samples.length - 1].timestamp : 0;
+          this.fetchMemory();
           this.outputRate = sum(this.slots.map(s => s.output_tps));
           this.prefillRate = sum(this.slots.map(s => s.prefill_tps));
           this.render();

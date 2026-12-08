@@ -34,7 +34,7 @@ use anyhow::Result;
 use quench6k_engine::hy4::policy::{DraftPolicy, MAX_DRAFTS};
 use quench6k_engine::session::{Finish, GenParams};
 
-use super::{Exit, Job, Metrics, Msg, Work};
+use super::{Exit, Job, Metrics, Msg, Work, memory};
 
 /// Prompt tokens per prefill slice while other requests decode (whole chunks, at least one).
 const PREFILL_SLICE: usize = 4096;
@@ -454,6 +454,10 @@ pub(super) trait SlotEngine {
     fn plan_bytes(&self, positions: usize) -> usize;
     /// Free device memory.
     fn free_bytes(&self) -> usize;
+    /// Free and total device memory.
+    fn device_memory(&self) -> (usize, usize) {
+        quench6k_cuda::mem_info().unwrap_or((0, 0))
+    }
 
     /// The tokens a state holds.
     fn history<'a>(&self, st: &'a Self::State) -> &'a [i32];
@@ -783,6 +787,8 @@ struct Sched<'a, E: SlotEngine> {
     /// try them once anyway (doubling while that does not pay: estimates of sequences that do not
     /// draft are not updated).
     probe: (usize, usize),
+    /// When the next memory report is due.
+    publisher: memory::Publisher,
 }
 
 fn is_oom(e: &anyhow::Error) -> bool {
@@ -847,15 +853,65 @@ impl<E: SlotEngine> Sched<'_, E> {
         let Some(i) = lru else {
             return false;
         };
-        let held = self.states[i].as_ref().map_or(0, |st| self.e.history(st).len());
+        self.drop_state(i);
+        true
+    }
+
+    /// Drops idle slot `i`'s state (its caches and fixed buffers): its conversation is prefilled again
+    /// when it goes on.
+    fn drop_state(&mut self, i: usize) -> memory::Freed {
+        let tokens = self.states[i].as_ref().map_or(0, |st| self.e.history(st).len());
+        let bytes = self.device_bytes(i) as u64;
         // The device may still use the state's buffers.
         if let Err(e) = self.e.sync() {
             eprintln!("{} worker: {e:#}", self.e.name());
         }
         self.states[i] = None;
-        eprintln!("{} worker: slot {i}: context of {held} tokens dropped from device memory", self.e.name());
+        eprintln!("{} worker: slot {i}: context of {tokens} tokens dropped from device memory", self.e.name());
         self.metrics.kv_bytes[i].store(self.device_bytes(i) as u64, Ordering::Relaxed);
-        true
+        memory::Freed { slot: i, tokens, bytes, stored: None }
+    }
+
+    /// The slots' memory for a report.
+    fn slot_reports(&self) -> Vec<memory::SlotReport> {
+        (0..self.cfg.slots)
+            .map(|i| {
+                let running = self.reqs[i].is_some();
+                memory::SlotReport {
+                    kv_bytes: self.device_bytes(i) as u64,
+                    snapshot_bytes: 0,
+                    tokens: self.states[i].as_ref().map_or(0, |st| self.e.history(st).len()) as u64,
+                    running,
+                    idle_seconds: if running { 0.0 } else { self.used[i].elapsed().as_secs_f64() },
+                }
+            })
+            .collect()
+    }
+
+    /// Drops the states of `slots` that are idle and hold memory.
+    fn release(&mut self, slots: &[usize]) -> Vec<memory::Freed> {
+        let idle: Vec<usize> = slots.iter().copied().filter(|&i| self.reqs[i].is_none() && self.states[i].is_some()).collect();
+        idle.into_iter().map(|i| self.drop_state(i)).collect()
+    }
+
+    /// Moves out the idle contexts the limits (--idle-context-gib, --idle-context-minutes) do not allow.
+    fn enforce_limits(&mut self) {
+        let (cap, idle) = self.metrics.memory.limits.get();
+        if cap.is_none() && idle.is_none() {
+            return;
+        }
+        let over = memory::over_limits(&self.slot_reports(), cap, idle);
+        if !over.is_empty() {
+            self.release(&over);
+            self.publish_memory(true);
+        }
+    }
+
+    /// Publishes the memory report when due (`changed`: now).
+    fn publish_memory(&mut self, changed: bool) {
+        if self.publisher.due(changed) {
+            self.metrics.memory.publish(memory::Report::measure(self.slot_reports(), None, self.e.device_memory()));
+        }
     }
 
     /// Positions one sequence could hold with every other slot's memory given up: free device memory
@@ -1439,12 +1495,13 @@ impl<E: SlotEngine> Sched<'_, E> {
         }
     }
 
-    fn publish(&self) {
+    fn publish(&mut self) {
         let running = self.reqs.iter().flatten().count();
         self.metrics.running.store(running as u64, Ordering::Relaxed);
         for i in 0..self.cfg.slots {
             self.metrics.kv_bytes[i].store(self.device_bytes(i) as u64, Ordering::Relaxed);
         }
+        self.publish_memory(false);
     }
 }
 
@@ -1480,11 +1537,14 @@ pub(super) fn schedule<E: SlotEngine>(e: E, cfg: &Config, jobs: &mpsc::Receiver<
         admitted: 0,
         stats: Stats::from_env(cfg.slots),
         probe: (0, PROBE_EVERY),
+        publisher: memory::Publisher::default(),
     };
     let mut queue: VecDeque<Job> = VecDeque::new();
     // Unload requests wait until nothing runs or is queued.
     let mut unload: Vec<mpsc::Sender<()>> = Vec::new();
-    let take = |w: Work, queue: &mut VecDeque<Job>, unload: &mut Vec<mpsc::Sender<()>>| match w {
+    // Requests to move idle contexts out of device memory.
+    let mut frees: Vec<memory::FreeJob> = Vec::new();
+    let take = |w: Work, queue: &mut VecDeque<Job>, unload: &mut Vec<mpsc::Sender<()>>, frees: &mut Vec<memory::FreeJob>| match w {
         Work::Generate(q) => queue.push_back(q.job),
         Work::Inspect(job) => {
             let _ = job.tx.send(Err("inspection is not supported for this model".into()));
@@ -1499,15 +1559,17 @@ pub(super) fn schedule<E: SlotEngine>(e: E, cfg: &Config, jobs: &mpsc::Receiver<
             let _ = ack.send(());
         }
         Work::Unload(ack) => unload.push(ack),
+        Work::Memory(job) => frees.push(job),
     };
     for w in waiting {
-        take(w, &mut queue, &mut unload);
+        take(w, &mut queue, &mut unload, &mut frees);
     }
     let mut idle_since = Instant::now();
     // Decode time owed to the running requests for the prefill time spent (see --prefill-share).
     let mut decode_credit = 0.0f64;
     let share = cfg.prefill_share.clamp(0.05, 1.0);
     loop {
+        s.enforce_limits();
         s.publish();
         if !s.busy() && queue.is_empty() {
             if let Some(st) = s.stats.as_mut() {
@@ -1517,13 +1579,19 @@ pub(super) fn schedule<E: SlotEngine>(e: E, cfg: &Config, jobs: &mpsc::Receiver<
                 return Exit::Unload(unload);
             }
             match jobs.recv_timeout(Duration::from_millis(100)) {
-                Ok(w) => take(w, &mut queue, &mut unload),
+                Ok(w) => take(w, &mut queue, &mut unload, &mut frees),
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
                 Err(mpsc::RecvTimeoutError::Disconnected) => return Exit::Closed,
             }
         }
         while let Ok(w) = jobs.try_recv() {
-            take(w, &mut queue, &mut unload);
+            take(w, &mut queue, &mut unload, &mut frees);
+        }
+        // Between steps: no running request is touched, and requests arriving meanwhile wait for this.
+        for job in frees.drain(..) {
+            let r = job.targets(&s.slot_reports()).map(|targets| s.release(&targets));
+            s.publish_memory(true);
+            let _ = job.tx.send(r);
         }
         idle_since = Instant::now();
         s.admit(&mut queue);

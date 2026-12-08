@@ -337,6 +337,16 @@ enum Command {
         /// POST /v1/unload unloads on demand.
         #[arg(long, value_name = "SECS")]
         unload_idle: Option<f64>,
+        /// Device memory idle slots may hold with their conversations, in GiB: beyond it the least
+        /// recently used idle contexts move out of device memory (into the context store where the
+        /// model has one; otherwise dropped and prefilled again when continued). Default: no cap. The
+        /// dashboard can change it per model (saved in the statistics directory).
+        #[arg(long, value_name = "GIB")]
+        idle_context_gib: Option<f64>,
+        /// Move a slot's conversation out of device memory once the slot has been idle this many
+        /// minutes (as --idle-context-gib). Default: never.
+        #[arg(long, value_name = "MINUTES")]
+        idle_context_minutes: Option<f64>,
         /// Largest image area after resizing, in pixels (the checkpoint's processor allows 16777216;
         /// each 32x32 block becomes one token).
         #[arg(long, default_value_t = 4194304)]
@@ -748,6 +758,8 @@ fn main() -> Result<()> {
             image_max_pixels,
             video_max_frames,
             unload_idle,
+            idle_context_gib,
+            idle_context_minutes,
         } => serve::run(serve::ServeOptions {
             model,
             listen,
@@ -781,6 +793,8 @@ fn main() -> Result<()> {
             unload_idle: unload_idle
                 .filter(|s| *s > 0.0)
                 .map(std::time::Duration::from_secs_f64),
+            idle_context_gib,
+            idle_context_minutes,
         })?,
         Command::BatchCheck {
             model,

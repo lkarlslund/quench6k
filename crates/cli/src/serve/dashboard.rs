@@ -14,6 +14,7 @@ use serde_json::json;
 use super::{App, Metrics, model_names};
 mod archive;
 pub(super) use archive::Archive;
+pub(super) use archive::default_dir as default_stats_dir;
 use archive::{Totals, Writer};
 
 const HISTORY_SECONDS: usize = 3600;
@@ -65,6 +66,11 @@ impl LiveSlot {
 
     pub(super) fn unavailable(&self) {
         self.phase.store(4, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(super) fn phase(&self) -> u64 {
+        self.phase.load(Ordering::Relaxed)
     }
 }
 
@@ -310,7 +316,7 @@ pub(super) async fn stats(State(app): State<Arc<App>>, Query(query): Query<Since
             "name": app.name, "models": model_names(&app).collect::<Vec<_>>(),
             "started_at": app.started * 1000, "context": app.context,
             "slots": metrics.live.len(), "history_seconds": retention,
-            "sample_interval_ms": resolution, "kv_memory_available": !app.flint,
+            "sample_interval_ms": resolution, "kv_memory_available": true,
             "stats_since": archive.as_ref().map(|a| a.since),
             "storage_error": archive.as_ref().and_then(|a| a.error.lock().unwrap_or_else(|e| e.into_inner()).clone()),
             "kv_format": if quench6k_engine::forward::KV_FP8.load(Ordering::Relaxed) { "FP8" } else { "BF16" },
