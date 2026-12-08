@@ -28,6 +28,7 @@ mod fit;
 mod flint;
 mod hy4;
 mod inkling;
+mod memory;
 mod nemotron;
 mod slots;
 
@@ -65,6 +66,10 @@ pub struct ServeOptions {
     pub video_max_frames: usize,
     /// Unload the model after this long without requests (the next request loads it again).
     pub unload_idle: Option<std::time::Duration>,
+    /// Device memory idle slots' contexts may hold together, in GiB (None: no cap).
+    pub idle_context_gib: Option<f64>,
+    /// Minutes a slot may sit idle before its context is moved out of device memory (None: never).
+    pub idle_context_minutes: Option<f64>,
 }
 
 /// Identity of the served model and numerics for stored contexts: config.json (and an overlay's
@@ -98,6 +103,8 @@ enum Work {
     Persist(mpsc::Sender<()>),
     /// Unload the model once no request is running or queued, then acknowledge.
     Unload(mpsc::Sender<()>),
+    /// Move idle slots' contexts out of device memory.
+    Memory(memory::FreeJob),
 }
 
 /// Answers work that cannot run (the model failed to load).
@@ -119,6 +126,9 @@ fn fail_work(w: Work, metrics: &Metrics, msg: &str) {
         }
         Work::Persist(ack) | Work::Unload(ack) => {
             let _ = ack.send(());
+        }
+        Work::Memory(job) => {
+            let _ = job.tx.send(Err(msg.to_string()));
         }
     }
 }
@@ -223,6 +233,8 @@ struct Metrics {
     model_state: AtomicU64,
     /// Model loads after the first (requests that found the model unloaded).
     reloads: AtomicU64,
+    /// Device memory by what holds it, and the limits on idle contexts.
+    memory: memory::Shared,
 }
 
 impl Metrics {
@@ -403,6 +415,8 @@ struct App {
     vision: bool,
     image_max_pixels: usize,
     video_max_frames: usize,
+    /// Where limits set from the dashboard are saved (the statistics directory).
+    settings_dir: Option<PathBuf>,
 }
 
 impl App {
@@ -472,6 +486,17 @@ pub fn run(opts: ServeOptions) -> Result<()> {
     );
     let vision = opts.vision && !flint;
     let metrics = Arc::new(Metrics::new(slots));
+    let settings_dir = memory::settings_dir(opts.stats_dir.as_ref());
+    metrics.memory.limits.init(
+        memory::Setting {
+            idle_context_gib: opts.idle_context_gib,
+            idle_context_minutes: opts.idle_context_minutes,
+        },
+        settings_dir
+            .as_deref()
+            .and_then(|d| memory::load_setting(d, &opts.name)),
+    );
+    metrics.memory.unloaded();
     let worker_metrics = metrics.clone();
     let unload_idle = opts.unload_idle;
     std::thread::spawn(move || {
@@ -511,7 +536,7 @@ pub fn run(opts: ServeOptions) -> Result<()> {
             };
             let first = ready.is_some();
             let run = if nemotron {
-                crate::nemotron::load(&model_dir).and_then(|(model, stream)| {
+                weights(|| crate::nemotron::load(&model_dir)).and_then(|(model, stream)| {
                     let engine = nemotron::Engine::new(&model, &stream);
                     let exit = serve_slots(engine, &mut cfg, first, |c| started(&mut ready, c), &jobs_rx, &metrics, &mut waiting);
                     drop(model);
@@ -519,7 +544,7 @@ pub fn run(opts: ServeOptions) -> Result<()> {
                     exit
                 })
             } else if inkling {
-                crate::inkling::load(&model_dir).and_then(|(model, stream)| {
+                weights(|| crate::inkling::load(&model_dir)).and_then(|(model, stream)| {
                     let engine = inkling::Engine::new(&model, &stream);
                     let exit = serve_slots(engine, &mut cfg, first, |c| started(&mut ready, c), &jobs_rx, &metrics, &mut waiting);
                     drop(model);
@@ -527,7 +552,7 @@ pub fn run(opts: ServeOptions) -> Result<()> {
                     exit
                 })
             } else if hy4 {
-                crate::hy4::load(&model_dir).and_then(|(model, stream)| {
+                weights(|| crate::hy4::load(&model_dir)).and_then(|(model, stream)| {
                     let engine = hy4::Engine::new(&model, &stream);
                     let exit = serve_slots(engine, &mut cfg, first, |c| started(&mut ready, c), &jobs_rx, &metrics, &mut waiting);
                     drop(model);
@@ -535,7 +560,7 @@ pub fn run(opts: ServeOptions) -> Result<()> {
                     exit
                 })
             } else if flint {
-                crate::flint::load(&model_dir).and_then(|(model, stream)| {
+                weights(|| crate::flint::load(&model_dir)).and_then(|(model, stream)| {
                     let engine = flint::Engine::new(&model, &stream);
                     let exit = serve_slots(engine, &mut cfg, first, |c| started(&mut ready, c), &jobs_rx, &metrics, &mut waiting);
                     drop(model);
@@ -544,9 +569,10 @@ pub fn run(opts: ServeOptions) -> Result<()> {
                 })
             } else {
                 let setup = (|| -> Result<_> {
-                    let (mut model, stream) =
-                        crate::load(&model_dir, quench6k_engine::model::Precision::Default, true)?;
-                    let strength = steer.attach(&mut model, &stream)?;
+                    let (mut model, stream) = weights(|| {
+                        crate::load(&model_dir, quench6k_engine::model::Precision::Default, true)
+                    })?;
+                    let strength = weights(|| steer.attach(&mut model, &stream))?;
                     let mut session =
                         Session::new(&model, &stream, context, 8192, drafts, store.clone())?;
                     session.set_plan_tokens(plan_tokens);
@@ -556,11 +582,13 @@ pub fn run(opts: ServeOptions) -> Result<()> {
                     });
                     if vision {
                         let ckpt = quench6k_engine::checkpoint::Checkpoint::open(&model_dir)?;
-                        session.set_vision(quench6k_engine::vision::VisionModel::load(
-                            &ckpt,
-                            quench6k_engine::loader::LoadOptions::default(),
-                            &stream,
-                        )?);
+                        session.set_vision(weights(|| {
+                            quench6k_engine::vision::VisionModel::load(
+                                &ckpt,
+                                quench6k_engine::loader::LoadOptions::default(),
+                                &stream,
+                            )
+                        })?);
                     }
                     println!(
                         "context store: {} stored contexts",
@@ -610,6 +638,7 @@ pub fn run(opts: ServeOptions) -> Result<()> {
             for bytes in &metrics.kv_bytes {
                 bytes.store(0, Ordering::Relaxed);
             }
+            metrics.memory.unloaded();
             match run {
                 Ok(Exit::Closed) => return,
                 Ok(Exit::Unload(acks)) => {
@@ -640,6 +669,10 @@ pub fn run(opts: ServeOptions) -> Result<()> {
                     }
                     Ok(Work::Persist(ack) | Work::Unload(ack)) => {
                         let _ = ack.send(());
+                    }
+                    // Nothing of the model is on the device.
+                    Ok(Work::Memory(job)) => {
+                        let _ = job.tx.send(Ok(Vec::new()));
                     }
                     Err(_) => return,
                 }
@@ -695,11 +728,15 @@ pub fn run(opts: ServeOptions) -> Result<()> {
         vision,
         image_max_pixels: opts.image_max_pixels,
         video_max_frames: opts.video_max_frames,
+        settings_dir,
     });
     let router = Router::new()
         .route("/", get(dashboard::index))
         .route("/assets/{file}", get(dashboard::asset))
         .route("/stats", get(dashboard::stats))
+        .route("/v1/memory", get(memory::get))
+        .route("/v1/memory/free", post(memory::free))
+        .route("/v1/memory/limits", post(memory::limits))
         .route("/health", get(health))
         .route("/v1/unload", post(unload))
         .route("/v1/models", get(models))
@@ -745,6 +782,12 @@ pub fn run(opts: ServeOptions) -> Result<()> {
         let _ = std::io::stdout().flush();
         std::process::exit(0)
     })
+}
+
+/// Runs a model load with its allocations counted as the model's weights.
+fn weights<T>(load: impl FnOnce() -> T) -> T {
+    let _scope = quench6k_cuda::accounting::scope(quench6k_cuda::accounting::Kind::Weights);
+    load()
 }
 
 /// The slot scheduler over an engine (Inkling 2, Hy4-flash, Flint) once its setup succeeded, else the
@@ -902,6 +945,13 @@ fn schedule(
             let _ = ack.send(());
         }
         Work::Unload(ack) => unload.push(ack),
+        Work::Memory(job) => {
+            let r = job
+                .targets(&session_memory(session).0)
+                .and_then(|targets| release(session, &targets));
+            metrics.memory.publish(session_report(session));
+            let _ = job.tx.send(r);
+        }
     };
     // Requests that arrived while the model was unloaded.
     for w in waiting {
@@ -914,9 +964,34 @@ fn schedule(
             session,
         );
     }
+    let mut publisher = memory::Publisher::default();
     loop {
         if let Err(e) = session.poll_cache() {
             eprintln!("background context persistence: {e:#}");
+        }
+        // Idle contexts beyond the limits leave device memory (between steps, before admission).
+        let (cap, idle) = metrics.memory.limits.get();
+        let mut changed = false;
+        if cap.is_some() || idle.is_some() {
+            let over = memory::over_limits(&session_memory(session).0, cap, idle);
+            if !over.is_empty() {
+                if let Err(e) = release(session, &over) {
+                    eprintln!("moving idle contexts out of device memory: {e}");
+                }
+                changed = true;
+            }
+        }
+        if publisher.due(
+            changed,
+            session
+                .slot_memory()
+                .iter()
+                .map(|m| (m.busy, m.kv_bytes + m.snapshot_bytes > 0)),
+        ) {
+            metrics.memory.publish(session_report(session));
+            for (value, bytes) in metrics.kv_bytes.iter().zip(session.kv_bytes()) {
+                value.store(bytes as u64, Ordering::Relaxed);
+            }
         }
         metrics.running.store(
             (slots.iter().flatten().count() + prefilling.len()) as u64,
@@ -1237,6 +1312,63 @@ fn schedule(
             }
         }
     }
+}
+
+/// The session's slots and store for a memory report.
+fn session_memory(session: &Session) -> (Vec<memory::SlotReport>, Option<memory::StoreReport>) {
+    let slots = session
+        .slot_memory()
+        .into_iter()
+        .map(|m| memory::SlotReport {
+            kv_bytes: m.kv_bytes as u64,
+            snapshot_bytes: m.snapshot_bytes as u64,
+            tokens: m.tokens as u64,
+            running: m.busy,
+            idle_seconds: if m.busy {
+                0.0
+            } else {
+                m.used.elapsed().as_secs_f64()
+            },
+        })
+        .collect();
+    let store = session.stores_contexts().then(|| {
+        let u = session.store_usage();
+        memory::StoreReport {
+            entries: u.entries,
+            host_bytes: u.host_bytes as u64,
+            host_limit: u.host_limit as u64,
+            disk: u.disk,
+            disk_bytes: u.disk_bytes as u64,
+        }
+    });
+    (slots, store)
+}
+
+fn session_report(session: &Session) -> memory::Report {
+    let (slots, store) = session_memory(session);
+    memory::Report::measure(
+        slots,
+        store,
+        quench6k_cuda::mem_info().unwrap_or((0, 0)),
+    )
+}
+
+/// Moves the contexts of idle `slots` out of device memory: into the store, then released.
+fn release(session: &mut Session, slots: &[usize]) -> std::result::Result<Vec<memory::Freed>, String> {
+    let mut freed = Vec::new();
+    for &slot in slots {
+        match session.release(slot) {
+            Ok(Some(r)) => freed.push(memory::Freed {
+                slot,
+                tokens: r.tokens,
+                bytes: r.bytes as u64,
+                stored: r.stored,
+            }),
+            Ok(None) => {}
+            Err(e) => return Err(format!("slot {slot}: {e:#}")),
+        }
+    }
+    Ok(freed)
 }
 
 async fn health(State(app): State<Arc<App>>) -> Json<Value> {

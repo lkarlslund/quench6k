@@ -388,6 +388,8 @@ compares their caches, Mamba states and last logits bitwise. Development notes: 
 | `--image-max-pixels N` | 4194304 | Largest image area after resizing (each 32×32 block is one token) |
 | `--video-max-frames N` | 128 | Most frames sampled from a video (2 per second) |
 | `--unload-idle SECS` | | Unloads the model after this many seconds without requests (see [Unloading](#unloading)) |
+| `--idle-context-gib N` | no cap | Device memory idle slots' conversations may hold together; beyond it the least recently used move out (see [Device memory](#device-memory)) |
+| `--idle-context-minutes N` | never | Moves a slot's conversation out of device memory once the slot has been idle N minutes |
 
 Attention-cache memory is used per token a slot holds, not reserved per slot: about 18 KB per token
 with `--kv fp8` (36 KB with BF16). With `--context 262144 --slots 8 --kv fp8`, the weights and the
@@ -456,7 +458,8 @@ the same policies:
 ## HTTP API
 
 - `GET /`: embedded performance dashboard with stacked per-slot generation and uncached prefill
-  throughput, request concurrency, queue depth, prefix reuse and slot-level KV memory. Alpine.js and
+  throughput, request concurrency, queue depth, prefix reuse, slot-level KV memory and the device
+  memory breakdown with its controls ([Device memory](#device-memory)). Alpine.js and
   ECharts are vendored into the binary; the browser needs no external assets. The vertically aligned
   prefill, generation and activity plots share their cursor and pan/zoom window. Scroll or use the
   range slider to inspect history; Live returns to the moving view.
@@ -480,6 +483,8 @@ the same policies:
   about one second). Lifetime totals remain after graph retention expires. Persistence failures are
   logged and shown in the dashboard as `server.storage_error`. Disk work runs outside inference and
   history locks; concurrent historical scans are limited to two.
+- `GET /v1/memory`, `POST /v1/memory/free`, `POST /v1/memory/limits`: device memory by what holds it,
+  and moving idle conversations out of it (see [Device memory](#device-memory)).
 - `GET /health`: `{"status": "ok", "model": "loaded"}` once the server is up; `model` is `loaded`,
   `loading` or `unloaded` (see [Unloading](#unloading)).
 - `POST /v1/unload`: unloads the model and answers `{"status": "unloaded"}` once it is gone.
@@ -506,6 +511,49 @@ the same policies:
   the cache, generated tokens, prefill and decode seconds, attention-cache bytes in use), failed
   generations, the waiting and running requests, the model state (`quench6k_model_loaded`: 0
   unloaded, 1 loading, 2 loaded) and reloads after an unload.
+
+### Device memory
+
+The dashboard shows below its heading what holds the device's memory, from the engine's own
+accounting, refreshed every two seconds (`GET /v1/memory`: the GPU worker's report, renewed every
+0.5 s and whenever a request starts or ends or a slot's context comes or goes). Every byte of the
+device is in one category:
+
+| Category | |
+|---|---|
+| `weights` | What the model load keeps on the device: weights, drafter or MTP head, vision tower, tables built at load |
+| `buffers` | Everything else the process allocated besides the contexts: workspaces, each slot's fixed state, samplers |
+| `running_contexts` | Context memory of slots running a request (attention caches; for the slot scheduler's models, the slot's whole sequence state) |
+| `idle_contexts` | The same for idle slots: conversations kept for their next turn |
+| `snapshots` | Recurrent-state snapshots along the conversations (Flash-Next, Qwen4) |
+| `other` | Device memory in use that the process did not allocate itself: the CUDA context, kernels, CUDA graphs, allocation rounding, other processes |
+| `free` | Free device memory (`cudaMemGetInfo`) |
+
+The response also has `device` (`total`, `free`, `used`), `process_allocated`, per-slot `slots`
+(`kv_bytes`, `snapshot_bytes`, `tokens`, `running`, `idle_seconds`), `freeing` and `limits`. `freeing`
+is `store` when moved-out conversations go to the context store (Flash-Next and Qwen4 with
+`--cache-host-gib` or `--cache-dir`; `store` then reports its entries and tiers) and `drop` otherwise
+(Inkling 2, Hy4-flash, Flint and Nemotron-H have no context store: a dropped conversation is prefilled
+again when it goes on).
+
+- `POST /v1/memory/free` with `{"slot": i}` (the slot's `id`) or `{}` (every idle slot) moves idle
+  conversations out of device memory: stored first, then released, as when memory runs out, so the
+  next turn reloads the stored context (its output is the same); or dropped where there is no store.
+  A slot running a request is never touched (asking for it is HTTP 409). The GPU worker does it between
+  steps; the answer lists what it moved (`freed`: `slot`, `tokens`, `bytes`, `stored`: the tokens the
+  store holds, up to the conversation's last snapshot, or null when dropped) and the new `memory`.
+- Limits: `--idle-context-gib` caps the memory idle conversations hold together (the least recently
+  used move out first); `--idle-context-minutes` moves a conversation out once its slot has been idle
+  that long. Both are off by default. `POST /v1/memory/limits` with `{"idle_context_gib": g,
+  "idle_context_minutes": m}` (null: no limit) changes them while serving, or `{"reset": true}` returns
+  to the command line's; the dashboard's Limits panel does the same. Changes are saved per model name in
+  `memory-limits.json` in the statistics directory (`--stats-dir`) and apply over the command line's
+  values at the next start. Admission is unchanged: idle conversations count as free memory for a
+  request's plan either way.
+
+Moving a large conversation to the store copies it to host memory on the GPU worker, so running
+requests pause for that long (its size over the host link's bandwidth; contexts already in the store
+are released at once).
 
 ### Unloading
 

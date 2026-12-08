@@ -333,6 +333,9 @@ impl SlotEngine for Mock {
     fn free_bytes(&self) -> usize {
         self.o.total - self.used.load(Ordering::Relaxed) + self.o.bonus
     }
+    fn device_memory(&self) -> (usize, usize) {
+        (self.free_bytes(), self.o.total + self.o.bonus)
+    }
     fn history<'a>(&self, st: &'a MState) -> &'a [i32] {
         &st.hist
     }
@@ -435,6 +438,7 @@ struct Server {
     pace: Arc<AtomicU64>,
     used: Arc<AtomicUsize>,
     gate: Arc<Mutex<()>>,
+    metrics: Arc<Metrics>,
     worker: std::thread::JoinHandle<bool>,
 }
 
@@ -455,11 +459,12 @@ fn server_cfg(cfg: Config, o: Opts) -> Server {
     let context = cfg.context;
     let gate = Arc::new(Mutex::new(()));
     let mock = Mock { o, pace: pace.clone(), used: used.clone(), log: log.clone(), ids: 0, capacity: context, last: 0, gate: gate.clone() };
+    let metrics = Arc::new(Metrics::new(cfg.slots));
+    let worker_metrics = metrics.clone();
     let worker = std::thread::spawn(move || {
-        let metrics = Metrics::new(cfg.slots);
-        matches!(schedule(mock, &cfg, &rx, &metrics, Vec::new()), Exit::Unload(_))
+        matches!(schedule(mock, &cfg, &rx, &worker_metrics, Vec::new()), Exit::Unload(_))
     });
-    Server { jobs, log, pace, used, gate, worker }
+    Server { jobs, log, pace, used, gate, metrics, worker }
 }
 
 type Reply = tmpsc::UnboundedReceiver<Msg>;
@@ -476,6 +481,23 @@ impl Server {
     }
     fn log(&self) -> Vec<String> {
         self.log.lock().unwrap().clone()
+    }
+    /// Moves idle contexts out (one slot, or all idle ones), as POST /v1/memory/free.
+    fn free(&self, slot: Option<usize>) -> std::result::Result<Vec<memory::Freed>, String> {
+        let (tx, rx) = mpsc::channel();
+        self.jobs.send(Work::Memory(memory::FreeJob { slot, tx })).unwrap();
+        rx.recv().unwrap()
+    }
+    /// Waits (up to 5 s) for `f` of the device bytes in use.
+    fn wait_used(&self, f: impl Fn(usize) -> bool) -> usize {
+        let t = Instant::now();
+        loop {
+            let used = self.used.load(Ordering::Relaxed);
+            if f(used) || t.elapsed() > Duration::from_secs(5) {
+                return used;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
     fn stop(self) -> bool {
         drop(self.jobs);
@@ -1072,5 +1094,67 @@ fn prefill_failing_after_advancing_is_not_repeated() {
     let p = prompt(3, 20);
     let (g, e) = collect(srv.send(p.clone(), 8, false));
     assert_eq!((g, e), (expected(&p, 8, &[]), Ok((Finish::Length, 0))));
+    srv.stop();
+}
+
+/// Freeing moves idle slots' contexts out (their states dropped: the conversation is prefilled again
+/// when it goes on) and never touches a running request, which completes as it would have.
+#[test]
+fn free_drops_idle_contexts_only() {
+    let srv = server(3, 512, Opts { step_ms: 2, ..Default::default() });
+    let a = prompt(1, 9);
+    let b = prompt(2, 11);
+    let (ga, _) = collect(srv.send(a.clone(), 6, false));
+    let (_gb, _) = collect(srv.send(b.clone(), 6, false));
+    let c = prompt(3, 7);
+    let rc = srv.send(c.clone(), 200, false);
+    // Running: c's slot.
+    while srv.metrics.live.iter().all(|l| l.phase() != 2) {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let running = (0..3).find(|&i| srv.metrics.live[i].phase() == 2).unwrap();
+    let e = srv.free(Some(running)).unwrap_err();
+    assert!(e.contains("running"), "{e}");
+    let freed = srv.free(None).unwrap();
+    assert_eq!(freed.len(), 2, "{freed:?}");
+    assert!(freed.iter().all(|f| f.slot != running && f.stored.is_none() && f.bytes > 0), "{freed:?}");
+    assert_eq!(freed.iter().map(|f| f.tokens).sum::<usize>(), a.len() + b.len() + 2 * 6 - 2);
+    // Nothing left to free.
+    assert!(srv.free(None).unwrap().is_empty());
+    let (g, end) = collect(rc);
+    assert_eq!((g, end), (expected(&c, 200, &[]), Ok((Finish::Length, 0))));
+    // a's conversation goes on from nothing, with the same tokens.
+    let a2 = [a.clone(), ga.clone(), vec![5]].concat();
+    let (g, end) = collect(srv.send(a2.clone(), 5, false));
+    assert_eq!((g, end), (expected(&a2, 5, &[]), Ok((Finish::Length, 0))));
+    let log = srv.log();
+    assert_eq!(log.iter().filter(|l| l.starts_with("drop ")).count(), 2, "{log:?}");
+    srv.stop();
+}
+
+/// The idle-context limits move idle contexts out on their own: the cap least recently used first,
+/// the timer once a slot has been idle long enough.
+#[test]
+fn idle_limits_move_contexts_out() {
+    let srv = server(3, 512, Opts { growable: true, fixed: 100, ..Default::default() });
+    let (a, b) = (prompt(1, 40), prompt(2, 20));
+    let _ = collect(srv.send(a.clone(), 4, false));
+    let (gb, _) = collect(srv.send(b.clone(), 4, false));
+    let held = srv.used.load(Ordering::Relaxed);
+    assert!(held > 200, "{held}");
+    // A cap that holds b's context but not a's too: a's (least recently used) goes.
+    let limits = &srv.metrics.memory.limits;
+    limits.init(memory::Setting { idle_context_gib: Some(150.0 / (1u64 << 30) as f64), idle_context_minutes: None }, None);
+    let left = srv.wait_used(|u| u < held);
+    assert!(left > 100 && left <= 150, "{left}");
+    let b2 = [b.clone(), gb.clone(), vec![3]].concat();
+    let (_, end) = collect(srv.send(b2, 3, false));
+    assert_eq!(end, Ok((Finish::Length, b.len() + gb.len() - 1)));
+    // The timer: idle for 0 minutes moves everything idle out.
+    limits.init(memory::Setting { idle_context_gib: None, idle_context_minutes: Some(0.0) }, None);
+    assert_eq!(srv.wait_used(|u| u == 0), 0);
+    limits.init(memory::Setting::default(), None);
+    let (g, end) = collect(srv.send(a.clone(), 4, false));
+    assert_eq!((g, end), (expected(&a, 4, &[]), Ok((Finish::Length, 0))));
     srv.stop();
 }

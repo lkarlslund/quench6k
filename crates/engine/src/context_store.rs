@@ -29,6 +29,18 @@ pub struct StoreOptions {
     pub model_id: String,
 }
 
+/// A store's entries and bytes per tier ([`ContextStore::usage`]).
+#[derive(Clone, Debug, Default)]
+pub struct StoreUsage {
+    pub entries: usize,
+    /// Bytes of entries in host memory, and the most it holds.
+    pub host_bytes: usize,
+    pub host_limit: usize,
+    /// Whether there is a disk tier, and the bytes of this model's entries in it.
+    pub disk: bool,
+    pub disk_bytes: usize,
+}
+
 struct Entry {
     id: usize,
     tokens: Vec<i32>,
@@ -233,6 +245,27 @@ impl ContextStore {
 
     pub fn enabled(&self) -> bool {
         self.opts.host_bytes > 0 || self.opts.dir.is_some()
+    }
+
+    /// Entries and bytes per tier.
+    pub fn usage(&self) -> StoreUsage {
+        StoreUsage {
+            entries: self.entries.len(),
+            host_bytes: self
+                .entries
+                .iter()
+                .filter(|e| e.host.is_some())
+                .map(|e| e.bytes)
+                .sum(),
+            host_limit: self.opts.host_bytes,
+            disk: self.opts.dir.is_some(),
+            disk_bytes: self
+                .entries
+                .iter()
+                .filter(|e| e.file.is_some())
+                .map(Entry::file_bytes)
+                .sum(),
+        }
     }
 
     /// The entry of `variant` with the longest token prefix of `prompt` (shorter than the prompt):

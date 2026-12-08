@@ -1324,10 +1324,70 @@ pub fn mem_info() -> Result<(usize, usize)> {
     Ok((free, total))
 }
 
+/// Device memory held by this process's allocations ([`DeviceBuffer`]s and the mapped part of
+/// [`VmBuffer`]s), by what they were allocated for. Memory the driver allocates on its own (the
+/// context, modules, CUDA graphs) is not counted.
+pub mod accounting {
+    use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+
+    /// What an allocation is for: the kind current when it was made ([`scope`]).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    #[repr(u8)]
+    pub enum Kind {
+        /// Everything else (workspaces, sequence states, caches).
+        Other = 0,
+        /// What a model load keeps: weights, drafters, vision towers, tables built at load.
+        Weights = 1,
+    }
+
+    static BYTES: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
+    static CURRENT: AtomicU8 = AtomicU8::new(Kind::Other as u8);
+
+    pub(crate) fn current() -> Kind {
+        match CURRENT.load(Ordering::Relaxed) {
+            1 => Kind::Weights,
+            _ => Kind::Other,
+        }
+    }
+
+    pub(crate) fn add(kind: Kind, bytes: usize) {
+        BYTES[kind as usize].fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    pub(crate) fn sub(kind: Kind, bytes: usize) {
+        BYTES[kind as usize].fetch_sub(bytes, Ordering::Relaxed);
+    }
+
+    /// Live bytes of `kind`.
+    pub fn bytes(kind: Kind) -> usize {
+        BYTES[kind as usize].load(Ordering::Relaxed)
+    }
+
+    /// Live bytes of every kind.
+    pub fn total() -> usize {
+        BYTES.iter().map(|b| b.load(Ordering::Relaxed)).sum()
+    }
+
+    /// Allocations made until the guard drops count as `kind` (process-wide: the loads it brackets may
+    /// allocate on other threads).
+    pub fn scope(kind: Kind) -> Scope {
+        Scope(CURRENT.swap(kind as u8, Ordering::Relaxed))
+    }
+
+    pub struct Scope(u8);
+
+    impl Drop for Scope {
+        fn drop(&mut self) {
+            CURRENT.store(self.0, Ordering::Relaxed);
+        }
+    }
+}
+
 /// An owned device allocation.
 pub struct DeviceBuffer {
     ptr: *mut c_void,
     bytes: usize,
+    kind: accounting::Kind,
 }
 
 unsafe impl Send for DeviceBuffer {}
@@ -1341,7 +1401,9 @@ impl DeviceBuffer {
             "cudaMalloc",
         )
         .map_err(|e| e.context(format!("allocating {bytes} device bytes")))?;
-        Ok(Self { ptr, bytes })
+        let kind = accounting::current();
+        accounting::add(kind, bytes);
+        Ok(Self { ptr, bytes, kind })
     }
 
     /// Allocates and zero-fills.
@@ -1371,6 +1433,7 @@ impl DeviceBuffer {
 impl Drop for DeviceBuffer {
     fn drop(&mut self) {
         unsafe { ffi::cudaFree(self.ptr) };
+        accounting::sub(self.kind, self.bytes);
     }
 }
 
@@ -1384,6 +1447,7 @@ pub struct VmBuffer {
     reserved: usize,
     /// Mapped chunks in address order: (offset, bytes, physical allocation).
     chunks: Vec<(usize, usize, u64)>,
+    kind: accounting::Kind,
 }
 
 unsafe impl Send for VmBuffer {}
@@ -1431,6 +1495,7 @@ impl VmBuffer {
             bytes,
             reserved,
             chunks: Vec::new(),
+            kind: accounting::current(),
         })
     }
 
@@ -1470,6 +1535,7 @@ impl VmBuffer {
                 "mapping device memory",
             )?;
             self.chunks.push((at, bytes, handle));
+            accounting::add(self.kind, bytes);
             at += bytes;
         }
         Ok(())
@@ -1487,6 +1553,7 @@ impl VmBuffer {
                 "unmapping device memory",
             )?;
             self.chunks.pop();
+            accounting::sub(self.kind, b);
         }
         Ok(())
     }
