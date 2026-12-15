@@ -60,7 +60,7 @@ document.addEventListener('alpine:init', () => {
         if (!m?.loaded) return '';
         if (m.freeing !== 'store') return 'This model keeps no context store: freeing drops idle conversations, and their next turn is prefilled again.';
         const st = m.store;
-        return 'Freeing moves idle conversations to the context store (host memory' + (st.disk ? ', then disk' : '') + '); their next turn reloads them. Store: ' + st.entries + ' contexts, ' + this.bytes(st.host_bytes) + ' of ' + this.bytes(st.host_limit) + ' host' + (st.disk ? ', ' + this.bytes(st.disk_bytes) + ' on disk' : '') + '.';
+        return 'Freeing moves idle conversations to the context store (host memory' + (st.disk ? ', then disk' : '') + '); the next turn reloads retained snapshots. Contexts that do not fit are dropped. Store: ' + st.entries + ' contexts, ' + this.bytes(st.host_bytes) + ' of ' + this.bytes(st.host_limit) + ' host' + (st.disk ? ', ' + this.bytes(st.disk_bytes) + ' on disk' : '') + '.';
       },
       get limitsHelp() {
         const l = this.memory?.limits;

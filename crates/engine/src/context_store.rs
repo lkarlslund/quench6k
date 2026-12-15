@@ -287,17 +287,29 @@ impl ContextStore {
             .map(|e| (e.id, e.tokens.len()))
     }
 
-    pub fn contains(&self, tokens: &[i32], variant: &str) -> bool {
-        self.entries
-            .iter()
-            .any(|e| e.variant == variant && e.tokens == tokens)
+    pub(crate) fn entry_id(&self, tokens: &[i32], variant: &str) -> Option<usize> {
+        self.entries.iter().find(|e| e.variant == variant && e.tokens == tokens).map(|e| e.id)
+    }
+
+    pub(crate) fn stored_tokens(&self, id: usize) -> Option<usize> {
+        self.entries.iter().find(|e| e.id == id).map(|e| e.tokens.len())
+    }
+
+    /// Check before allocating host memory or transferring the state off the GPU.
+    pub(crate) fn can_store(&self, tokens: usize, bytes: usize) -> bool {
+        bytes <= self.opts.host_bytes || (self.opts.dir.is_some()
+            && (self.opts.disk_bytes == 0 || bytes + 4 * tokens <= self.opts.disk_bytes))
     }
 
     /// Adds an immutable host entry and starts eager background persistence. The writer shares this
     /// allocation; queued/in-flight bytes still count against the host budget until writing finishes.
-    pub fn insert(&mut self, tokens: Vec<i32>, variant: &str, data: Vec<u8>) -> Result<()> {
-        self.poll_io(false)?;
+    /// Returns the stable ID if retained, or None if neither tier can hold the entry.
+    pub fn insert(&mut self, tokens: Vec<i32>, variant: &str, data: Vec<u8>) -> Result<Option<usize>> {
         let bytes = data.len();
+        if !self.can_store(tokens.len(), bytes) {
+            return Ok(None);
+        }
+        self.poll_io(false)?;
         // Make room before committing the new allocation. A failed spill must not leave another
         // entry behind on every subsequent insertion attempt.
         self.evict_to(self.opts.host_bytes.saturating_sub(bytes))?;
@@ -321,7 +333,8 @@ impl ContextStore {
                 self.entries.remove(i);
             }
         }
-        result
+        result?;
+        Ok(self.index(id).ok().map(|_| id))
     }
 
     /// Returns an entry by its stable ID: its host copy, or else its file mapped (read through the page
@@ -994,9 +1007,21 @@ mod tests {
     }
 
     #[test]
+    fn oversized_context_preserves_existing_entries() {
+        let mut store = ContextStore::open(StoreOptions { host_bytes: 8, ..Default::default() }).unwrap();
+        let id = store.insert(vec![1], "", data(8, 1)).unwrap().unwrap();
+        assert_eq!(store.insert(vec![2], "", data(9, 2)).unwrap(), None);
+        assert_eq!(store.stored_tokens(id), Some(1));
+        assert_eq!(store.get(id).unwrap().1.as_slice(), &[1; 8]);
+        let next = store.insert(vec![3, 4], "", data(8, 3)).unwrap().unwrap();
+        assert_eq!(store.stored_tokens(id), None);
+        assert_eq!(store.stored_tokens(next), Some(2));
+    }
+
+    #[test]
     fn oversized_disk_entries_do_not_loop_or_leave_partial_files() {
         let (mut store, dir) = test_store("oversize-cache", 0, 1000);
-        store.insert(vec![1], "", data(1000, 2)).unwrap();
+        assert_eq!(store.insert(vec![1], "", data(1000, 2)).unwrap(), None);
         store.persist().unwrap();
         assert!(store.is_empty());
         assert!(files(&dir).is_empty());

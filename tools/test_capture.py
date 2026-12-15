@@ -41,6 +41,7 @@ class CaptureTest(unittest.TestCase):
                 "--model", os.environ["QUENCH6K_TEST_MODEL"], "--listen", addr,
                 "--slots", "2", "--context", "8192", "--no-vision",
                 "--stats-dir", str(Path(tmp) / "stats"), "--capture-dir", tmp,
+                "--cache-host-gib", "0.001",
             ])
             try:
                 deadline = time.monotonic() + 180
@@ -66,6 +67,11 @@ class CaptureTest(unittest.TestCase):
                     meta = json.loads(header["__metadata__"]["quench6k.capture"])
                     self.assertEqual(meta["sites"][0]["position"], length - 1)
                     self.assertEqual(meta["sites"][0]["token"], meta["prompt_ids"][-1])
+                # No Qwen recurrent snapshot fits the tiny host tier.
+                result = self.request("/v1/memory/free", {})
+                self.assertEqual(len(result["freed"]), 2)
+                self.assertTrue(all(slot["stored"] is None for slot in result["freed"]))
+                self.assertEqual(result["memory"]["store"]["entries"], 0)
             finally:
                 server.send_signal(signal.SIGINT)
                 try:

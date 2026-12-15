@@ -1025,28 +1025,36 @@ impl Session {
         self.store.usage()
     }
 
-    /// Moves the context of idle `slot` out of device memory, as when memory runs out: saved to the
-    /// store first (unless it is there already), then its attention caches and snapshots are released.
-    /// A later request continuing the conversation loads it from the store. None when a request runs on
-    /// the slot or it holds no context.
+    /// Moves an idle context out of device memory, retaining it if it fits either store tier.
     pub fn release(&mut self, slot: usize) -> Result<Option<Released>> {
-        let Some(lane) = self.lanes.get(slot) else {
-            return Ok(None);
-        };
-        if lane.busy || (lane.state.kv_bytes() == 0 && lane.snapshots.is_empty()) {
-            return Ok(None);
-        }
-        // The device may still use the caches and snapshots.
-        quench6k_cuda::synchronize()?;
-        self.evict(slot).map(Some)
+        Ok(self.release_many(&[slot])?.pop().map(|(_, r)| r))
     }
 
-    /// Saves `slot`'s context to the store and releases its caches and snapshots.
-    fn evict(&mut self, slot: usize) -> Result<Released> {
-        let held = &self.slot_memory()[slot];
-        let bytes = held.kv_bytes + held.snapshot_bytes;
-        let stored = self.stash(slot, usize::MAX)?;
+    /// Report retention after the entire batch. Saving one slot may evict an earlier slot.
+    pub fn release_many(&mut self, slots: &[usize]) -> Result<Vec<(usize, Released)>> {
+        let mut moved = Vec::new();
+        for &slot in slots {
+            let Some(lane) = self.lanes.get(slot) else { continue };
+            if lane.busy || (lane.state.kv_bytes() == 0 && lane.snapshots.is_empty()) {
+                continue;
+            }
+            if moved.is_empty() {
+                quench6k_cuda::synchronize()?;
+            }
+            let (tokens, bytes, id) = self.evict(slot).with_context(|| format!("slot {slot}"))?;
+            moved.push((slot, tokens, bytes, id));
+        }
+        Ok(moved.into_iter().map(|(slot, tokens, bytes, id)| {
+            let stored = id.and_then(|id| self.store.stored_tokens(id));
+            (slot, Released { tokens, bytes, stored })
+        }).collect())
+    }
+
+    /// Releases the caches and snapshots and returns tokens, freed bytes and optional store ID.
+    fn evict(&mut self, slot: usize) -> Result<(usize, usize, Option<usize>)> {
+        let id = self.stash(slot, usize::MAX)?;
         let lane = &mut self.lanes[slot];
+        let bytes = lane.state.kv_bytes() + lane.snapshots.iter().map(|sn| sn.buf.bytes()).sum::<usize>();
         let tokens = lane.kv_tokens.len();
         eprintln!("slot {slot}: context of {tokens} tokens moved out of device memory");
         lane.kv_tokens.clear();
@@ -1054,11 +1062,7 @@ impl Session {
         lane.snapshots.clear();
         lane.state.tokens.clear();
         lane.state.trim_kv(0)?;
-        Ok(Released {
-            tokens,
-            bytes,
-            stored,
-        })
+        Ok((tokens, bytes, id))
     }
 
     /// Maps the attention-cache memory `run`'s next step needs (a step fails if this fails).
@@ -1499,7 +1503,7 @@ impl Session {
     }
 
     /// Saves the GPU context of `slot` at its largest snapshot position (at most `limit`) to the store
-    /// unless it is stored already. Returns the tokens the store holds of it (None: not stored).
+    /// unless it is stored already. Returns the stable ID of the retained entry.
     fn stash(&mut self, slot: usize, limit: usize) -> Result<Option<usize>> {
         if !self.store.enabled() {
             return Ok(None);
@@ -1513,14 +1517,17 @@ impl Session {
         else {
             return Ok(None);
         };
-        let tokens = lane.kv_tokens[..snap.pos].to_vec();
+        let tokens = &lane.kv_tokens[..snap.pos];
         let tag = variant_tag(lane.kv_variant);
-        if self.store.contains(&tokens, &tag) {
-            return Ok(Some(snap.pos));
+        if let Some(id) = self.store.entry_id(tokens, &tag) {
+            return Ok(Some(id));
         }
         let rec: usize = lane.pieces().iter().map(|p| p.1).sum();
         let kv = lane.kv_pieces(snap.pos);
         let total = rec + kv.iter().map(|p| p.1).sum::<usize>();
+        if !self.store.can_store(tokens.len(), total) {
+            return Ok(None);
+        }
         let t0 = std::time::Instant::now();
         // Pageable: the store writes it to disk and frees it (a PCIe Gen3 x4 link is the bound anyway).
         let mut buf = vec![0u8; total];
@@ -1537,7 +1544,7 @@ impl Session {
         s.synchronize()?;
         let t2 = std::time::Instant::now();
         let pos = snap.pos;
-        self.store.insert(tokens, &tag, buf)?;
+        let id = self.store.insert(tokens.to_vec(), &tag, buf)?;
         if t0.elapsed() >= std::time::Duration::from_millis(100)
             || std::env::var_os("QUENCH6K_TIMING").is_some()
         {
@@ -1549,7 +1556,7 @@ impl Session {
                 t2.elapsed().as_secs_f64()
             );
         }
-        Ok(Some(pos))
+        Ok(id)
     }
 
     /// Loads stored entry `i` into the live caches of `slot` and makes it the slot's GPU context (one

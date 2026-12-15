@@ -1381,20 +1381,13 @@ fn session_report(session: &Session) -> memory::Report {
 
 /// Moves the contexts of idle `slots` out of device memory: into the store, then released.
 fn release(session: &mut Session, slots: &[usize]) -> std::result::Result<Vec<memory::Freed>, String> {
-    let mut freed = Vec::new();
-    for &slot in slots {
-        match session.release(slot) {
-            Ok(Some(r)) => freed.push(memory::Freed {
-                slot,
-                tokens: r.tokens,
-                bytes: r.bytes as u64,
-                stored: r.stored,
-            }),
-            Ok(None) => {}
-            Err(e) => return Err(format!("slot {slot}: {e:#}")),
-        }
-    }
-    Ok(freed)
+    let moved = session.release_many(slots).map_err(|e| format!("{e:#}"))?;
+    Ok(moved.into_iter().map(|(slot, r)| memory::Freed {
+        slot,
+        tokens: r.tokens,
+        bytes: r.bytes as u64,
+        stored: r.stored,
+    }).collect())
 }
 
 async fn health(State(app): State<Arc<App>>) -> Json<Value> {

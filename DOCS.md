@@ -537,8 +537,9 @@ is `store` when moved-out conversations go to the context store (Flash-Next and 
 again when it goes on).
 
 - `POST /v1/memory/free` with `{"slot": i}` (the slot's `id`) or `{}` (every idle slot) moves idle
-  conversations out of device memory: stored first, then released, as when memory runs out, so the
-  next turn reloads the stored context (its output is the same); or dropped where there is no store.
+  conversations out of device memory. The next turn reloads retained contexts. A conversation without
+  a snapshot, or one too large for both tiers, is dropped and prefilled again on its next turn.
+  The response reflects what remains in the store after all requested slots have been released.
   A slot running a request is never touched (asking for it is HTTP 409). The GPU worker does it between
   steps; the answer lists what it moved (`freed`: `slot`, `tokens`, `bytes`, `stored`: the tokens the
   store holds, up to the conversation's last snapshot, or null when dropped) and the new `memory`.
