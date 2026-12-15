@@ -1236,3 +1236,32 @@ Dropped or neutral:
 
 Left: the in_proj's convert-once staging; at the power cap, fewer bytes per MMA (larger tiles need more
 registers than 8 warps have; clusters cannot share operand tiles without multicast).
+
+## 2026-12-08: Qwen4-35B-A3B decode GEMV shapes (kept, same bits)
+
+kbench on the served model (Qwen4-35B-A3B, BF16 projections, fp8 KV, 4 layers, 4 rows): the verify
+step's GEMV prefetch depth and warps per CTA were tuned for Flash-Next's INT8G/MXFP8 weights and never
+re-checked for this model's BF16 ones. Sweeps at `--rows 4`:
+
+| config | 8K | 64K | 160K |
+|---|---|---|---|
+| `gemv.pre=3` (from 5) | -2.4% | -2.2% | -2.2% |
+| `gemv.warps=4` (from 8) | -0.98% | -0.98% | |
+| both | -2.87% | -3.50% | -3.14% |
+
+Plain decode (`--rows 1`) prefers the old shapes (pre=3 +0.6%, warps=4 neutral), so the change is
+gated to `M == 4` and `sq_qwen_shape_id == 1` in `gemv.cu`'s `launch_m`: Qwen4's four-row steps take
+pre 3 and 4 warps, everything else (Flash-Next, plain decode, prefill) keeps its defaults. Per-shape
+keys (`gemv.pre/16480`, `/2048`, `/4096`) move less than the global one: the win is spread over the
+wide BF16 projections, not one shape. `gemv.rows` stays 2 (1 and 4 are +1.6-2.0%).
+
+Exactness: kbench bitwise yes at all three contexts; `score` on the six Qwen4 fixtures byte-identical
+to the pre-change build (only the wall-clock field differs); gate PASS (all 12 rows, worst completion
+0.66 of the bound); spec-check 128/128 identical on code and multiturn (graphs); batch-check 4
+sequences and group rounds of 2-4 identical. Full model (interleaved A/B, 6 rounds, 64K): verify
+6.01 -> 5.90 ms per round; end-to-end decode tok/s is within noise because the adaptive draft policy
+re-picks widths. Flash-Next is untouched: its kbench defaults still prefer pre=8 (+0.5% over 3) and
+the change is shape-gated.
+
+Rejected along the way: `gemv.pre=12` (not compiled in), `gemv.warps=16` (+3.0%), per-shape pre=3 on
+the 16480 GDN in-projection alone (-0.7%, less than the global change).

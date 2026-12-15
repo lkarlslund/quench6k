@@ -229,9 +229,13 @@ cudaError_t launch_m(const __nv_bfloat16* X, int ldx, const uint8_t* W, const fl
     splits = (K + k_per_split - 1) / k_per_split;
     const int variant = M == 1 || M == 4;
     // Four-row steps over long rows (K >= 4096: the attention and GDN output projections) prefetch 8
-    // chunks per lane (kbench, MXFP8 at K 6144: -0.9% per verify step).
-    const int pre_default = M == 4 && K >= 4096 ? 8 : 5;
-    const int pre = variant ? sq_variant_shape("gemv.pre", N, pre_default) : 5, nw = variant ? sq_variant_shape("gemv.warps", N, WARPS) : WARPS;
+    // chunks per lane (kbench, MXFP8 at K 6144: -0.9% per verify step). Qwen4-35B-A3B's four-row steps
+    // prefetch 3 with 4 warps per CTA instead (kbench 2026-12-08: -2.9 to -3.5% per verify step at
+    // 8K/64K/160K, bitwise equal, gate PASS; plain decode stays at 5 and 8 warps).
+    const int pre_default = M == 4 && sq_qwen_shape_id == 1 ? 3 : M == 4 && K >= 4096 ? 8 : 5;
+    const int nw_default = M == 4 && sq_qwen_shape_id == 1 ? 4 : WARPS;
+    const int pre = variant ? sq_variant_shape("gemv.pre", N, pre_default) : 5,
+              nw = variant ? sq_variant_shape("gemv.warps", N, nw_default) : WARPS;
     int rows = variant ? sq_variant_shape("gemv.rows", N, 0) : 0;
     // Default: two rows per warp when that still gives at least one CTA per SM, otherwise one; four-row
     // steps (MTP verify rounds) always take two (kbench: 1.1% faster per verify step). Qwen4-35B-A3B's
