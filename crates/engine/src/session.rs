@@ -130,6 +130,13 @@ fn keyed(tokens: &[i32], marks: &[(usize, i32)]) -> Vec<i32> {
     v
 }
 
+/// Keep the already keyed prefix across steps. Speculation has discarded rejected drafts
+/// before we get here. A new prompt explicitly rewinds the key to its restored snapshot.
+fn sync_suffix(key: &mut Vec<i32>, committed: &[i32]) {
+    key.truncate(committed.len());
+    key.extend_from_slice(&committed[key.len()..]);
+}
+
 /// Prepare a content-aware cache key once per request, before it reaches the GPU worker. In
 /// particular, do not hash a queued request's image pixels again on every admission attempt.
 pub fn prompt_key(tokens: &[i32], images: &[std::sync::Arc<ImageInput>]) -> Vec<i32> {
@@ -251,9 +258,6 @@ struct Lane {
     pen: Penalties,
     /// Tokens whose attention K/V are cached at their positions (the committed sequence).
     kv_tokens: Vec<i32>,
-    /// Prompt positions whose `kv_tokens` entry is an image's content key instead of its placeholder
-    /// ID (the first placeholder of each image), so the cache matches images by content.
-    kv_marks: Vec<(usize, i32)>,
     /// Recurrent-state snapshots at prompt positions, oldest first.
     snapshots: Vec<Snapshot>,
     /// Steering strength and adapter scale the cached state was computed with (reuse needs the same).
@@ -301,7 +305,6 @@ impl Lane {
             spec,
             pen,
             kv_tokens: Vec::new(),
-            kv_marks: Vec::new(),
             snapshots: Vec::new(),
             kv_variant: (0.0, 0.0, 0),
             reused: 0,
@@ -312,9 +315,9 @@ impl Lane {
         })
     }
 
-    /// `kv_tokens` for the sequence: its tokens with image placeholders keyed by content.
+    /// Prefill already keyed every image. Only committed text tokens can follow it.
     fn sync_kv_tokens(&mut self) {
-        self.kv_tokens = keyed(&self.state.tokens, &self.kv_marks);
+        sync_suffix(&mut self.kv_tokens, &self.state.tokens);
     }
 
     fn pieces(&self) -> Vec<(u64, usize)> {
@@ -776,7 +779,6 @@ impl Session {
             lane.sync_kv_tokens();
             if edits_last {
                 lane.kv_tokens.clear();
-                lane.kv_marks.clear();
                 lane.snapshots.clear();
                 lane.state.tokens.clear();
                 lane.state.trim_kv(0)?;
@@ -1058,7 +1060,6 @@ impl Session {
         let tokens = lane.kv_tokens.len();
         eprintln!("slot {slot}: context of {tokens} tokens moved out of device memory");
         lane.kv_tokens.clear();
-        lane.kv_marks.clear();
         lane.snapshots.clear();
         lane.state.tokens.clear();
         lane.state.trim_kv(0)?;
@@ -1707,7 +1708,6 @@ impl Session {
         // Snapshots past the common prefix describe tokens the new prompt overwrites.
         lane.snapshots.retain(|sn| sn.pos <= lcp);
         lane.state.reset(s)?;
-        lane.kv_marks = marks;
         let best = lane
             .snapshots
             .iter()
@@ -1765,7 +1765,8 @@ impl Session {
         pauses.sort_unstable();
         pauses.dedup();
         // The cache holds the prompt as far as it is computed.
-        lane.kv_tokens = key[..start].to_vec();
+        lane.kv_tokens.clear();
+        lane.kv_tokens.extend_from_slice(&key[..start]);
         Ok(PrefillPlan {
             key,
             start,
@@ -1859,7 +1860,7 @@ impl Session {
                     .map(|f| f as &(dyn Fn(usize) + Send + Sync)),
             )
         })?;
-        self.lanes[slot].kv_tokens = plan.key[..stop].to_vec();
+        sync_suffix(&mut self.lanes[slot].kv_tokens, &plan.key[..stop]);
         plan.pos = stop;
         Ok(())
     }
@@ -2097,6 +2098,19 @@ impl Rng {
 mod cache_key_tests {
     use super::*;
     use std::sync::Arc;
+
+    #[test]
+    fn decode_extends_the_key_without_replacing_image_marks() {
+        let mut key = Vec::with_capacity(16);
+        key.extend_from_slice(&[1, -7, 3]);
+        let ptr = key.as_ptr();
+        sync_suffix(&mut key, &[1, 2, 3, 4, 5]);
+        assert_eq!(key, [1, -7, 3, 4, 5]);
+        sync_suffix(&mut key, &[1, 2, 3, 4]);
+        sync_suffix(&mut key, &[1, 2, 3, 4, 6, 7]);
+        assert_eq!(key, [1, -7, 3, 4, 6, 7]);
+        assert_eq!(key.as_ptr(), ptr);
+    }
 
     #[test]
     fn prepared_keys_preserve_image_content_and_span_identity() {
