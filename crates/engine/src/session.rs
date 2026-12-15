@@ -925,6 +925,9 @@ impl Session {
     /// Ends the request on `slot`: its context stays cached, and may now be evicted for others.
     pub fn end(&mut self, slot: usize) {
         if let Some(lane) = self.lanes.get_mut(slot) {
+            // Cached positions and snapshots are self-contained. A later prompt rebuilds
+            // its spans and only re-encodes images beyond the restored prefix.
+            lane.state.mm.clear();
             lane.busy = false;
             lane.planned = 0;
             lane.floor = 0;
@@ -1062,6 +1065,7 @@ impl Session {
         lane.kv_tokens.clear();
         lane.snapshots.clear();
         lane.state.tokens.clear();
+        lane.state.mm.clear();
         lane.state.trim_kv(0)?;
         Ok((tokens, bytes, id))
     }
