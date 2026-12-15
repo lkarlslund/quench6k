@@ -50,6 +50,9 @@ quench6k batch-check --model $M --fixture oracle/fixtures/code oracle/fixtures/m
 quench6k vision-check --model $M --reference out/vision/shapes
 ```
 
+`gate` requires candidates for every fixture. Use `--allow-partial` for an explicitly labeled subset
+during development. An incomplete JSON and binary pair always fails.
+
 Changes that are meant to be exact must leave the `score` outputs byte-identical; changes to
 numerics must pass `gate`. `spec-check` requires speculative greedy decoding to match plain greedy
 decoding token for token; `batch-check` requires the same of batched plain steps and of speculative

@@ -587,6 +587,9 @@ enum Command {
         positions: Vec<usize>,
     },
     Gate {
+        /// Check only available candidates. A partial result is not a full release gate.
+        #[arg(long)]
+        allow_partial: bool,
         /// Fixture root containing one directory per fixture.
         #[arg(long, default_value = "oracle/fixtures")]
         fixtures: PathBuf,
@@ -994,6 +997,7 @@ fn main() -> Result<()> {
         Command::Nemotron(cmd) => nemotron::run(cmd)?,
         Command::LongctxCheck { model, context, seqs, steps, positions } => longctx::run(&model, context, &seqs, steps, &positions)?,
         Command::Gate {
+            allow_partial,
             fixtures,
             candidates,
             suffix,
@@ -1001,15 +1005,17 @@ fn main() -> Result<()> {
             ref_b,
         } => {
             let mut all = true;
-            let mut any = false;
-            for dir in oracle::fixtures(&fixtures)? {
+            let dirs = oracle::fixtures(&fixtures)?;
+            let total = dirs.len();
+            let mut checked = 0;
+            for dir in dirs {
                 let name = dir.file_name().unwrap().to_string_lossy().into_owned();
                 let stem = candidates.join(format!("{name}{suffix}"));
-                if !stem.with_extension("json").exists() {
+                if !stem.with_extension("json").try_exists()? && !stem.with_extension("bin").try_exists()? {
                     println!("{name:14} (no candidate)");
                     continue;
                 }
-                any = true;
+                checked += 1;
                 let verdict = oracle::gate_with(&dir, &oracle::Distributions::load(&stem)?, &ref_a, &ref_b)?;
                 for r in &verdict.regions {
                     println!(
@@ -1030,8 +1036,16 @@ fn main() -> Result<()> {
                 }
                 all &= verdict.pass;
             }
-            ensure!(any, "no candidate files found in {}", candidates.display());
-            println!("gate: {}", if all { "PASS" } else { "FAIL" });
+            ensure!(checked > 0, "no candidate files found in {}", candidates.display());
+            if checked < total {
+                ensure!(
+                    allow_partial,
+                    "incomplete gate ({checked}/{total} fixtures). Use --allow-partial for a subset"
+                );
+                println!("partial check ({checked}/{total} fixtures): {}", if all { "PASS" } else { "FAIL" });
+            } else {
+                println!("gate: {}", if all { "PASS" } else { "FAIL" });
+            }
             if !all {
                 std::process::exit(1);
             }
