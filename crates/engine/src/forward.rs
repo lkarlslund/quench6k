@@ -231,14 +231,12 @@ impl SequenceState {
 
     /// Sets this sequence's steering strength (read on the device by every later step).
     pub fn set_steering_strength(&self, s: &Stream, strength: f32) -> Result<()> {
-        s.upload(&self.steer_strength, &[strength])?;
-        s.synchronize()
+        s.upload(&self.steer_strength, &[strength])
     }
 
     /// Sets this sequence's adapter scale (read on the device by every later step).
     pub fn set_adapter_scale(&self, s: &Stream, scale: f32) -> Result<()> {
-        s.upload(&self.adapter_scale, &[scale])?;
-        s.synchronize()
+        s.upload(&self.adapter_scale, &[scale])
     }
 
     pub fn len(&self) -> usize {

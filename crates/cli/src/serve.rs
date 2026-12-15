@@ -850,7 +850,7 @@ fn schedule(
     waiting: Vec<Work>,
     unload_idle: Option<std::time::Duration>,
 ) -> Exit {
-    use quench6k_engine::session::Run;
+    use quench6k_engine::session::{ReservationFailure, Run};
     struct Active {
         run: Run,
         tx: tmpsc::UnboundedSender<Msg>,
@@ -1276,22 +1276,6 @@ fn schedule(
             (slots.iter().flatten().count() + prefilling.len()) as u64,
             Ordering::Relaxed,
         );
-        // Memory for each running request's next step; a request that cannot get it ends with an error.
-        for slot in slots.iter_mut() {
-            if let Some(a) = slot
-                && let Err(e) = session.reserve(&a.run)
-            {
-                let a = slot.take().unwrap();
-                eprintln!(
-                    "reserving KV for slot {}, prompt {}, {} generated: {e:#}",
-                    a.run.slot,
-                    a.prompt,
-                    a.generated.len()
-                );
-                end(session, a.run.slot, true);
-                let _ = a.tx.send(Msg::Error(format!("{e:#}")));
-            }
-        }
         // Step the running requests together.
         let mut runs: Vec<&mut quench6k_engine::session::Run> =
             slots.iter_mut().flatten().map(|a| &mut a.run).collect();
@@ -1314,6 +1298,14 @@ fn schedule(
                         }
                     }
                 }
+            }
+            Err(e) if e.is::<ReservationFailure>() => {
+                // Step reserves the whole batch before decoding. Only this slot failed.
+                let failed = e.downcast_ref::<ReservationFailure>().unwrap().0;
+                let a = slots[failed].take().unwrap();
+                eprintln!("{e:#}, prompt {}, {} generated", a.prompt, a.generated.len());
+                end(session, failed, true);
+                let _ = a.tx.send(Msg::Error(format!("{e:#}")));
             }
             Err(e) => {
                 let active: Vec<_> = slots

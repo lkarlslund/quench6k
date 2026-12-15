@@ -518,6 +518,16 @@ impl Penalties {
 }
 
 
+/// A reservation failed before any run in the step advanced. Other slots can retry.
+#[derive(Debug)]
+pub struct ReservationFailure(pub usize);
+
+impl std::fmt::Display for ReservationFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "reserving KV for slot {}", self.0)
+    }
+}
+
 /// A request in progress on a slot (0: the main slot; 1: the second slot).
 pub struct Run {
     pub slot: usize,
@@ -1238,7 +1248,6 @@ impl Session {
         self.lanes[slot].planned = self.plan_positions(prompt.len(), p.max_tokens);
         self.lanes[slot].floor = prompt.len() + 2 * (self.lanes[slot].dec.drafts + 2);
         let lane = &mut self.lanes[slot];
-        lane.state.reset(s)?;
         lane.state.set_steering_strength(s, p.steering_strength)?;
         lane.state.set_adapter_scale(s, p.adapter_scale)?;
         lane.pen.reset(s, p, prompt)?;
@@ -1371,16 +1380,16 @@ impl Session {
         s: &Stream,
         runs: &mut [&mut Run],
     ) -> Result<Vec<Vec<i32>>> {
-        let mut seen = vec![false; self.lanes.len()];
+        let mut seen = [false; MAX_SLOTS];
         for r in runs.iter() {
             ensure!(
-                r.slot < seen.len() && !std::mem::replace(&mut seen[r.slot], true),
+                r.slot < self.lanes.len() && !std::mem::replace(&mut seen[r.slot], true),
                 "step takes one run per slot (slot {})",
                 r.slot
             );
         }
         for r in runs.iter() {
-            self.reserve(r)?;
+            self.reserve(r).with_context(|| ReservationFailure(r.slot))?;
         }
         let mut out = vec![Vec::new(); runs.len()];
         let spec: Vec<usize> = (0..runs.len()).filter(|&i| runs[i].spec).collect();
@@ -1710,6 +1719,7 @@ impl Session {
         lane.kv_variant = variant;
         // Snapshots past the common prefix describe tokens the new prompt overwrites.
         lane.snapshots.retain(|sn| sn.pos <= lcp);
+        // Reset once, after saving any displaced cache and before restoring a snapshot.
         lane.state.reset(s)?;
         let best = lane
             .snapshots
@@ -1890,7 +1900,6 @@ impl Session {
             "penalties need begin/step"
         );
         let lane = &mut self.lanes[0];
-        lane.state.reset(s)?;
         lane.state.set_steering_strength(s, p.steering_strength)?;
         lane.state.set_adapter_scale(s, p.adapter_scale)?;
         lane.pen.active = false;
