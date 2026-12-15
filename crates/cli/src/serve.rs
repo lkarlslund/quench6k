@@ -973,9 +973,9 @@ fn schedule(
         Work::Unload(ack) => unload.push(ack),
         Work::Memory(job) => {
             let r = job
-                .targets(&session_memory(session).0)
+                .targets(&session_slots(session).collect::<Vec<_>>())
                 .and_then(|targets| release(session, &targets));
-            metrics.memory.publish(session_report(session));
+            metrics.memory.publish(session_report(session, session_slots(session).collect()));
             let _ = job.tx.send(r);
         }
     };
@@ -991,33 +991,32 @@ fn schedule(
         );
     }
     let mut publisher = memory::Publisher::default();
+    let mut reports = Vec::with_capacity(nslots);
     loop {
         if let Err(e) = session.poll_cache() {
             eprintln!("background context persistence: {e:#}");
         }
         // Idle contexts beyond the limits leave device memory (between steps, before admission).
         let (cap, idle) = metrics.memory.limits.get();
+        reports.clear();
+        reports.extend(session_slots(session));
         let mut changed = false;
         if cap.is_some() || idle.is_some() {
-            let over = memory::over_limits(&session_memory(session).0, cap, idle);
+            let over = memory::over_limits(&reports, cap, idle);
             if !over.is_empty() {
                 if let Err(e) = release(session, &over) {
                     eprintln!("moving idle contexts out of device memory: {e}");
                 }
+                reports.clear();
+                reports.extend(session_slots(session));
                 changed = true;
             }
         }
-        if publisher.due(
-            changed,
-            session
-                .slot_memory()
-                .iter()
-                .map(|m| (m.busy, m.kv_bytes + m.snapshot_bytes > 0)),
-        ) {
-            metrics.memory.publish(session_report(session));
-            for (value, bytes) in metrics.kv_bytes.iter().zip(session.kv_bytes()) {
-                value.store(bytes as u64, Ordering::Relaxed);
-            }
+        for (value, slot) in metrics.kv_bytes.iter().zip(&reports) {
+            value.store(slot.kv_bytes, Ordering::Relaxed);
+        }
+        if publisher.due(changed, reports.iter().map(|m| (m.running, m.bytes() > 0))) {
+            metrics.memory.publish(session_report(session, reports.clone()));
         }
         metrics.running.store(
             (slots.iter().flatten().count() + prefilling.len()) as u64,
@@ -1185,9 +1184,6 @@ fn schedule(
             (slots.iter().flatten().count() + prefilling.len()) as u64,
             Ordering::Relaxed,
         );
-        for (value, bytes) in metrics.kv_bytes.iter().zip(session.kv_bytes()) {
-            value.store(bytes as u64, Ordering::Relaxed);
-        }
         // Prefill the oldest pending request: alone in full chunks, else in slices taking turns with
         // the running requests' steps by time (--prefill-share), so running requests keep decoding.
         let running = slots.iter().any(Option::is_some);
@@ -1296,9 +1292,6 @@ fn schedule(
                 let _ = a.tx.send(Msg::Error(format!("{e:#}")));
             }
         }
-        for (v, b) in metrics.kv_bytes.iter().zip(session.kv_bytes()) {
-            v.store(b as u64, Ordering::Relaxed);
-        }
         // Step the running requests together.
         let mut runs: Vec<&mut quench6k_engine::session::Run> =
             slots.iter_mut().flatten().map(|a| &mut a.run).collect();
@@ -1340,11 +1333,9 @@ fn schedule(
     }
 }
 
-/// The session's slots and store for a memory report.
-fn session_memory(session: &Session) -> (Vec<memory::SlotReport>, Option<memory::StoreReport>) {
-    let slots = session
+fn session_slots(session: &Session) -> impl Iterator<Item = memory::SlotReport> + '_ {
+    session
         .slot_memory()
-        .into_iter()
         .map(|m| memory::SlotReport {
             kv_bytes: m.kv_bytes as u64,
             snapshot_bytes: m.snapshot_bytes as u64,
@@ -1356,7 +1347,9 @@ fn session_memory(session: &Session) -> (Vec<memory::SlotReport>, Option<memory:
                 m.used.elapsed().as_secs_f64()
             },
         })
-        .collect();
+}
+
+fn session_report(session: &Session, slots: Vec<memory::SlotReport>) -> memory::Report {
     let store = session.stores_contexts().then(|| {
         let u = session.store_usage();
         memory::StoreReport {
@@ -1367,11 +1360,6 @@ fn session_memory(session: &Session) -> (Vec<memory::SlotReport>, Option<memory:
             disk_bytes: u.disk_bytes as u64,
         }
     });
-    (slots, store)
-}
-
-fn session_report(session: &Session) -> memory::Report {
-    let (slots, store) = session_memory(session);
     memory::Report::measure(
         slots,
         store,

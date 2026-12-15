@@ -1007,7 +1007,7 @@ impl Session {
     }
 
     /// Device memory each slot holds for its context (what [`release`](Self::release) gives up).
-    pub fn slot_memory(&self) -> Vec<SlotMemory> {
+    pub fn slot_memory(&self) -> impl Iterator<Item = SlotMemory> + '_ {
         self.lanes
             .iter()
             .map(|l| SlotMemory {
@@ -1017,7 +1017,6 @@ impl Session {
                 busy: l.busy,
                 used: l.used,
             })
-            .collect()
     }
 
     /// Whether contexts moved out of device memory are kept in a store (host memory or disk).

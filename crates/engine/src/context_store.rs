@@ -71,6 +71,11 @@ pub struct ContextStore {
     foreign: Vec<(PathBuf, usize, SystemTime)>,
     writer: Option<DiskWriter>,
     next_id: usize,
+    host_bytes: usize,
+    written_bytes: usize,
+    /// A completion (including one collected by get or insert) can unblock the writer.
+    maintenance_due: bool,
+    next_expiry: Option<SystemTime>,
 }
 
 /// One bounded disk task; its buffer remains owned and accounted for by its host-tier entry.
@@ -231,6 +236,10 @@ impl ContextStore {
         };
         let mut store = Self {
             next_id,
+            host_bytes: 0,
+            written_bytes: entries.iter().map(Entry::file_bytes).sum(),
+            maintenance_due: false,
+            next_expiry: None,
             writer,
             opts,
             entries,
@@ -256,20 +265,10 @@ impl ContextStore {
     pub fn usage(&self) -> StoreUsage {
         StoreUsage {
             entries: self.entries.len(),
-            host_bytes: self
-                .entries
-                .iter()
-                .filter(|e| e.host.is_some())
-                .map(|e| e.bytes)
-                .sum(),
+            host_bytes: self.host_bytes,
             host_limit: self.opts.host_bytes,
             disk: self.opts.dir.is_some(),
-            disk_bytes: self
-                .entries
-                .iter()
-                .filter(|e| e.file.is_some())
-                .map(Entry::file_bytes)
-                .sum(),
+            disk_bytes: self.written_bytes,
         }
     }
 
@@ -315,6 +314,7 @@ impl ContextStore {
         self.evict_to(self.opts.host_bytes.saturating_sub(bytes))?;
         let id = self.next_id;
         self.next_id += 1;
+        self.host_bytes += bytes;
         self.entries.push(Entry {
             id,
             tokens,
@@ -330,7 +330,7 @@ impl ContextStore {
         let result = self.schedule_write().and_then(|()| self.evict());
         if result.is_err() {
             if let Some(i) = self.entries.iter().position(|e| e.id == id && !e.pending) {
-                self.entries.remove(i);
+                self.remove_entry(i);
             }
         }
         result?;
@@ -343,6 +343,7 @@ impl ContextStore {
         self.poll_io(false)?;
         let i = self.index(id)?;
         self.entries[i].used = SystemTime::now();
+        self.maintenance_due |= self.entries[i].disk_evicted;
         self.entries[i].disk_evicted = false;
         let e = &self.entries[i];
         let data = match (&e.host, &e.file) {
@@ -372,8 +373,11 @@ impl ContextStore {
     /// Collect completed writes and keep the eager writer busy, without waiting on disk I/O.
     pub fn poll(&mut self) -> Result<()> {
         self.poll_io(false)?;
-        self.schedule_write()?;
-        self.trim_disk();
+        if self.maintenance_due || self.next_expiry.is_some_and(|t| SystemTime::now() >= t) {
+            self.schedule_write()?;
+            self.trim_disk();
+            self.maintenance_due = false;
+        }
         Ok(())
     }
 
@@ -383,6 +387,7 @@ impl ContextStore {
             None => None,
         };
         if let Some(result) = result {
+            self.maintenance_due = true;
             let i = self.index(result.id)?;
             self.entries[i].pending = false;
             match result.result {
@@ -399,6 +404,8 @@ impl ContextStore {
                             result.path.display()
                         );
                     }
+                    self.host_bytes -= e.bytes;
+                    self.written_bytes += e.file_bytes();
                     e.file = Some(result.path);
                     // Reads map the file from now on.
                     e.host = None;
@@ -497,12 +504,15 @@ impl ContextStore {
         }
     }
 
-    fn host_bytes(&self) -> usize {
-        self.entries
-            .iter()
-            .filter(|e| e.host.is_some())
-            .map(|e| e.bytes)
-            .sum()
+    fn remove_entry(&mut self, i: usize) {
+        let e = self.entries.remove(i);
+        debug_assert!(!e.pending);
+        if e.host.is_some() {
+            self.host_bytes -= e.bytes;
+        }
+        if e.file.is_some() {
+            self.written_bytes -= e.file_bytes();
+        }
     }
 
     fn disk_bytes(&self) -> usize {
@@ -521,8 +531,11 @@ impl ContextStore {
     }
 
     fn evict_to(&mut self, budget: usize) -> Result<()> {
-        while self.host_bytes() > budget {
+        while self.host_bytes > budget {
             self.poll_io(false)?;
+            if self.host_bytes <= budget {
+                break;
+            }
             let Some(id) = self
                 .entries
                 .iter()
@@ -541,11 +554,9 @@ impl ContextStore {
                     self.poll_io(true)?;
                     continue;
                 }
-                self.entries.remove(i);
+                self.remove_entry(i);
             } else {
                 self.ensure_file(id)?;
-                let i = self.index(id)?;
-                self.entries[i].host = None;
                 self.trim_disk();
             }
         }
@@ -584,9 +595,10 @@ impl ContextStore {
                 }
                 let bytes = self.entries[i].file_bytes();
                 let path = self.entries[i].file.take().unwrap();
+                self.written_bytes -= bytes;
                 self.entries[i].disk_evicted = true;
                 if self.entries[i].host.is_none() {
-                    self.entries.remove(i);
+                    self.remove_entry(i);
                 }
                 (path, bytes)
             };
@@ -597,6 +609,12 @@ impl ContextStore {
             }
             total -= bytes;
         }
+        // A read can postpone expiry. Waking once at the earlier deadline is harmless.
+        self.next_expiry = self.opts.max_age.and_then(|age| {
+            self.entries.iter().filter(|e| e.file.is_some()).map(|e| e.used)
+                .chain(self.foreign.first().map(|f| f.2))
+                .min()?.checked_add(age)
+        });
     }
 
     /// Drain background writes and persist each eligible host entry once before shutdown.
@@ -878,11 +896,11 @@ mod tests {
         ready.recv_timeout(Duration::from_secs(2)).unwrap();
         assert!(store.entries[0].pending);
         assert!(store.entries[0].file.is_none());
-        assert_eq!(store.host_bytes(), 1000);
+        assert_eq!(store.host_bytes, 1000);
         let id = store.best(&[1, 2], "").unwrap().0;
         assert_eq!(store.get(id).unwrap().1.as_slice()[999], 7);
         store.insert(vec![2], "", data(500, 9)).unwrap();
-        assert_eq!(store.host_bytes(), 1500);
+        assert_eq!(store.host_bytes, 1500);
         assert_eq!(store.entries.iter().filter(|e| e.pending).count(), 1);
         release.send(()).unwrap();
         store.persist().unwrap();
@@ -914,7 +932,7 @@ mod tests {
         release.send(()).unwrap();
         done.recv_timeout(Duration::from_secs(2)).unwrap();
         let mut store = thread.join().unwrap();
-        assert!(store.host_bytes() <= 1000);
+        assert!(store.host_bytes <= 1000);
         store.persist().unwrap();
         assert!(!store.writer.as_ref().unwrap().busy);
         drop(store);
@@ -942,15 +960,34 @@ mod tests {
                 .unwrap();
         }
         store.persist().unwrap();
-        assert_eq!(store.host_bytes(), 0);
+        assert_eq!(store.host_bytes, 0);
         for value in [1, 2, 3, 1] {
             let id = store.best(&[value, 9], "").unwrap().0;
             let (_, d) = store.get(id).unwrap();
             assert!(matches!(d, ContextData::File { .. }));
             assert_eq!(d.as_slice(), &data(1000, value as u8)[..]);
-            assert_eq!(store.host_bytes(), 0);
+            assert_eq!(store.host_bytes, 0);
         }
         drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn idle_poll_expires_files_and_updates_usage() {
+        let (mut store, dir) = test_store("poll-age", 0, 0);
+        store.insert(vec![1], "", data(128, 1)).unwrap();
+        assert_eq!(store.usage().host_bytes, 0);
+        assert_eq!(store.usage().disk_bytes, 132);
+        store.opts.max_age = Some(Duration::from_secs(60));
+        store.poll().unwrap();
+        assert!(store.next_expiry.is_some());
+        assert!(!store.maintenance_due);
+        store.entries[0].used = SystemTime::UNIX_EPOCH;
+        store.next_expiry = Some(SystemTime::UNIX_EPOCH);
+        store.poll().unwrap();
+        assert_eq!(store.usage().disk_bytes, 0);
+        assert!(store.next_expiry.is_none());
+        assert!(store.is_empty());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -996,7 +1033,7 @@ mod tests {
         assert_eq!(store.get(id).unwrap().1.as_slice()[0], 4);
         assert!(store.persist().is_err());
         assert!(store.insert(vec![2], "", data(1000, 5)).is_err());
-        assert_eq!(store.host_bytes(), 1000);
+        assert_eq!(store.host_bytes, 1000);
         assert_eq!(
             store.len(),
             1,
