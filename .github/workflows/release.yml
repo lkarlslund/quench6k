@@ -76,6 +76,14 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: cargo build --release --locked -p quench6k-cli
+      - name: CPU correctness checks
+        if: matrix.target == 'linux-x86_64'
+        run: |
+          # The CLI links the driver even for file-only operations. Only this step uses the stub.
+          stub=$(find "$CUDA_HOME" -path '*/stubs/libcuda.so' -print -quit)
+          test -n "$stub"
+          ln -s "$stub" "$RUNNER_TEMP/libcuda.so.1"
+          LD_LIBRARY_PATH="$RUNNER_TEMP" ci/check-fast.sh
       - name: Package
         run: |
           name=quench6k-${{ needs.plan.outputs.tag }}-${{ matrix.target }}

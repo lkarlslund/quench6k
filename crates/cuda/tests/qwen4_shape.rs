@@ -2,6 +2,9 @@
 //! the code paths only that shape takes. Every test of this binary sets the shape, so they may run
 //! concurrently; the Flash-Next shape is covered by `kernels.rs`.
 
+mod common;
+use common::finite_max;
+
 use quench6k_cuda::kernels::QwenShape;
 use quench6k_cuda::{DeviceBuffer, Stream, kernels, variants};
 
@@ -154,8 +157,9 @@ fn gdn_chunked_matches_sequential() {
         };
         let (o0, s0) = run(0);
         let err = |a: &[f32], b: &[f32]| {
-            let scale = a.iter().map(|v| v.abs()).fold(0f32, f32::max).max(1e-6);
-            a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max) / scale
+            assert_eq!(a.len(), b.len());
+            let scale = a.iter().map(|v| v.abs()).fold(0f32, finite_max).max(1e-6);
+            a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0f32, finite_max) / scale
         };
         for mode in [1, 2] {
             let (o, st) = run(mode);
@@ -253,8 +257,8 @@ fn attention_paths_agree() {
         for (name, got) in [("multi-query", prefill(false)), ("single-query", prefill(true))] {
             let (mut max_err, mut max_ref) = (0f32, 0f32);
             for (&a, &b) in got.iter().zip(&base) {
-                max_err = max_err.max((f(a) - f(b)).abs());
-                max_ref = max_ref.max(f(b).abs());
+                max_err = finite_max(max_err, (f(a) - f(b)).abs());
+                max_ref = finite_max(max_ref, f(b).abs());
             }
             println!("fp8 {fp8} {name}: max |err| {max_err:.3e} of max |out| {max_ref:.3e}");
             assert!(max_err <= 0.02 * max_ref, "fp8 {fp8} {name}: {max_err} vs {max_ref}");

@@ -20,6 +20,12 @@ cargo build --release
 cargo test --release
 ```
 
+For a quick check after a release build, run `ci/check-fast.sh`. It runs the CPU engine tests,
+the CLI oracle tests and the A/B runner tests. No GPU or model weights are needed at run time.
+The Linux x86-64 release build runs this check before packaging, using the CUDA toolkit driver stub
+for linking and loading. A failure blocks publication. The local GPU suite still covers the loader
+upload test.
+
 Kernel tests (`cargo test -p quench6k-cuda --test kernels`) compare every kernel with a CPU
 implementation and need the GPU's memory: stop a running server first.
 
@@ -51,13 +57,22 @@ quench6k vision-check --model $M --reference out/vision/shapes
 ```
 
 `gate` requires candidates for every fixture. Use `--allow-partial` for an explicitly labeled subset
-during development. An incomplete JSON and binary pair always fails.
+during development. An incomplete JSON and binary pair always fails. Both references and the
+candidate must match the fixture's sequence dimensions and prompt length. The gate rejects
+non-finite scores, negative or duplicate ranked IDs, misordered logits and target scores that
+contradict the rankings. Top-1 agreement is diagnostic. Run `generate` separately to check greedy
+generation and near-ties.
 
 Changes that are meant to be exact must leave the `score` outputs byte-identical; changes to
 numerics must pass `gate`. `spec-check` requires speculative greedy decoding to match plain greedy
 decoding token for token; `batch-check` requires the same of batched plain steps and of speculative
 group rounds (`--seqs N` sequences, fixtures cycled; group rounds of every size from 2 to N), and
-prints the eager and graph speeds of the batched plain steps.
+checks the eager and captured graph paths from the same prompts before reporting each speed.
+
+`vision-check` requires matching grids and allows one 8-bit level of pixel rounding. For the
+embedding comparisons, cosine similarity must reach 0.90 for every token and 0.99 on average.
+Mean absolute error must stay within 10% of the reference's mean absolute value. These limits
+allow for BF16 and resize differences seen on the local image and video fixtures.
 
 The other models are gated against independent PyTorch references on the same checkpoint, in BF16
 (reference A) and FP32 (B), over the oracle conversations re-rendered in the model's chat template and

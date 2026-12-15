@@ -43,12 +43,17 @@ impl Distributions {
         let raw = std::fs::read(stem.with_extension("bin"))
             .with_context(|| format!("reading {}.bin", stem.display()))?;
         let (p, k) = (meta.positions, meta.top_k);
+        ensure!(p > 0 && k > 0, "{}: empty distribution", stem.display());
+        let expected = k
+            .checked_add(1)
+            .and_then(|n| n.checked_mul(p))
+            .and_then(|n| n.checked_mul(8))
+            .context("distribution dimensions overflow")?;
         ensure!(
-            raw.len() == 4 * (2 * p + 2 * p * k),
-            "{}.bin has {} bytes, expected {}",
+            raw.len() == expected,
+            "{}.bin has {} bytes, expected {expected}",
             stem.display(),
-            raw.len(),
-            4 * (2 * p + 2 * p * k)
+            raw.len()
         );
         let words: Vec<[u8; 4]> = raw.chunks_exact(4).map(|c| c.try_into().unwrap()).collect();
         let f = |r: std::ops::Range<usize>| {
@@ -68,6 +73,58 @@ impl Distributions {
             top_logits: f(2 * p + p * k..2 * p + 2 * p * k),
             meta,
         })
+    }
+
+    /// Validate the stored rankings against the same logits used for teacher forcing.
+    pub fn validate(&self, tokens: &[i32], prompt_len: usize) -> Result<()> {
+        let (p, k) = (self.meta.positions, self.meta.top_k);
+        ensure!(
+            p > 0 && k > 0 && tokens.len().checked_sub(1) == Some(p),
+            "invalid distribution dimensions"
+        );
+        ensure!(
+            (1..=tokens.len()).contains(&prompt_len) && self.meta.prompt_len == prompt_len,
+            "prompt length {} differs from fixture {prompt_len} or is invalid",
+            self.meta.prompt_len
+        );
+        ensure!(
+            self.lse.len() == p
+                && self.target.len() == p
+                && p.checked_mul(k) == Some(self.top_ids.len())
+                && self.top_logits.len() == self.top_ids.len(),
+            "incomplete distribution"
+        );
+        let mut sorted = Vec::with_capacity(k);
+        for (i, &token) in tokens[1..].iter().enumerate() {
+            let ids = &self.top_ids[i * k..(i + 1) * k];
+            let logits = &self.top_logits[i * k..(i + 1) * k];
+            let (lse, target) = (self.lse[i], self.target[i]);
+            ensure!(
+                lse.is_finite() && target.is_finite() && logits.iter().all(|v| v.is_finite()),
+                "non-finite score at position {i}"
+            );
+            sorted.clear();
+            sorted.extend_from_slice(ids);
+            sorted.sort_unstable();
+            ensure!(
+                token >= 0 && sorted[0] >= 0 && sorted.windows(2).all(|w| w[0] != w[1]),
+                "invalid token IDs at position {i}"
+            );
+            ensure!(
+                logits[0] <= lse && logits.windows(2).all(|w| w[0] >= w[1]),
+                "inconsistent top logits at position {i}"
+            );
+            // A missing target may tie the last ranked token.
+            let consistent = match ids.iter().position(|&id| id == token) {
+                Some(j) => logits[j] == target,
+                None => target <= logits[k - 1],
+            };
+            ensure!(
+                consistent,
+                "target logit disagrees with ranking at position {i}"
+            );
+        }
+        Ok(())
     }
 
     pub fn save(&self, stem: &Path) -> Result<()> {
@@ -155,18 +212,27 @@ pub fn gate(fixture: &Path, candidate: &Distributions) -> Result<FixtureVerdict>
 }
 
 /// [`gate`] against references A and B stored as `<fixture>/<ref_a>` and `<fixture>/<ref_b>`.
-pub fn gate_with(fixture: &Path, candidate: &Distributions, ref_a: &str, ref_b: &str) -> Result<FixtureVerdict> {
+pub fn gate_with(
+    fixture: &Path,
+    candidate: &Distributions,
+    ref_a: &str,
+    ref_b: &str,
+) -> Result<FixtureVerdict> {
+    #[derive(Deserialize)]
+    struct Sequence {
+        tokens: Vec<i32>,
+        prompt_len: usize,
+    }
+    let seq: Sequence = serde_json::from_slice(&std::fs::read(fixture.join("sequence.json"))?)?;
     let a = Distributions::load(&fixture.join(ref_a))?;
     let b = Distributions::load(&fixture.join(ref_b))?;
+    for (name, dist) in [(ref_a, &a), (ref_b, &b), ("candidate", candidate)] {
+        dist.validate(&seq.tokens, seq.prompt_len)
+            .with_context(|| format!("{}: {name}", fixture.display()))?;
+    }
     let p = a.meta.positions;
-    ensure!(
-        b.meta.positions == p && candidate.meta.positions == p,
-        "position counts differ: A {p}, B {}, candidate {}",
-        b.meta.positions,
-        candidate.meta.positions
-    );
     let (la, lb, lc) = (a.logprob(), b.logprob(), candidate.logprob());
-    let split = a.meta.prompt_len.saturating_sub(1).min(p);
+    let split = seq.prompt_len - 1;
     let mut regions = Vec::new();
     for (region, range) in [("prompt", 0..split), ("completion", split..p)] {
         if range.is_empty() {
@@ -206,10 +272,13 @@ pub fn gate_with(fixture: &Path, candidate: &Distributions, ref_a: &str, ref_b: 
 
 /// The fixture directories under `root` (each with a `sequence.json`).
 pub fn fixtures(root: &Path) -> Result<Vec<PathBuf>> {
-    let mut dirs: Vec<PathBuf> = std::fs::read_dir(root)?
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.join("sequence.json").exists())
-        .collect();
+    let mut dirs = Vec::new();
+    for entry in std::fs::read_dir(root)? {
+        let dir = entry?.path();
+        if dir.metadata()?.is_dir() && dir.join("sequence.json").try_exists()? {
+            dirs.push(dir);
+        }
+    }
     dirs.sort();
     Ok(dirs)
 }

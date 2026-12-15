@@ -5,6 +5,9 @@
 //! transcendental functions, or FP64) and checks bitwise invariances on the GPU alone: prefill split
 //! points, batch composition, deferred speculative steps against plain ones, prefill against decode.
 
+mod common;
+use common::finite_max;
+
 use quench6k_cuda::bf16;
 use quench6k_cuda::kernels;
 use quench6k_cuda::nemotron::reference::*;
@@ -31,12 +34,13 @@ fn seqs_buf(s: &Stream, q: &Seqs) -> DeviceBuffer {
 
 /// Count of differing values and the largest difference relative to max(|b|, floor).
 fn compare(a: &[f32], b: &[f32], floor: f32) -> (usize, f32) {
+    assert_eq!(a.len(), b.len());
     let mut n = 0;
     let mut worst = 0.0f32;
     for (x, y) in a.iter().zip(b) {
         if x != y {
             n += 1;
-            worst = worst.max((x - y).abs() / y.abs().max(floor));
+            worst = finite_max(worst, (x - y).abs() / y.abs().max(floor));
         }
     }
     (n, worst)
@@ -187,8 +191,8 @@ fn conv_of(s: &Stream, b: &DeviceBuffer) -> Vec<f32> {
 fn check_against_emu(s: &Stream, what: &str, gpu_out: &[f32], emu_out: &[f32], block: &DeviceBuffer, emu: &MambaSeq) {
     let (n, worst) = compare(gpu_out, emu_out, 1e-2);
     let ssm = ssm_of(s, block);
-    let smax = emu.ssm.iter().fold(0.0f32, |m, x| m.max(x.abs()));
-    let sdiff = ssm.iter().zip(&emu.ssm).fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+    let smax = emu.ssm.iter().fold(0.0f32, |m, x| finite_max(m, x.abs()));
+    let sdiff = ssm.iter().zip(&emu.ssm).fold(0.0f32, |m, (a, b)| finite_max(m, (a - b).abs()));
     let conv_eq = conv_of(s, block) == emu.conv;
     eprintln!("{what}: out differs in {n} of {} (worst {worst:.2e}); state max diff {sdiff:.2e} (max |S| {smax:.2e}); conv state equal {conv_eq}", gpu_out.len());
     assert!(n * 200 < gpu_out.len().max(200), "{what}: too many output differences");
@@ -321,7 +325,7 @@ fn moe_route_vs_reference() {
         let (ce, cw) = route_emu(&logits[r * EXPERTS..(r + 1) * EXPERTS], &bias, 5.0);
         assert_eq!(&ge[r * TOPK..(r + 1) * TOPK], &ce[..], "row {r} experts");
         for k in 0..TOPK {
-            worst = worst.max((gw[r * TOPK + k] - cw[k]).abs() / cw[k]);
+            worst = finite_max(worst, (gw[r * TOPK + k] - cw[k]).abs() / cw[k]);
         }
     }
     eprintln!("route: experts equal, weights worst rel diff {worst:.2e}");
@@ -409,12 +413,12 @@ fn moe_experts_vs_reference() {
     }
     // Down outputs against FP64 dots of the GPU's activations.
     let mut worst = 0.0f64;
-    let ymax = y.iter().fold(0.0f32, |m, v| m.max(v.abs())) as f64;
+    let ymax = y.iter().fold(0.0f32, |m, v| finite_max(m, v.abs())) as f64;
     for pair in 0..rows * TOPK {
         let e = sel[pair] as usize;
         for n in 0..LATENT {
             let want = h_down.dot_f64(e, n, &act[pair * MOE_INTER..(pair + 1) * MOE_INTER]);
-            worst = worst.max((y[pair * LATENT + n] as f64 - want).abs() / ymax);
+            worst = finite_max(worst, (y[pair * LATENT + n] as f64 - want).abs() / ymax);
         }
     }
     eprintln!("experts small: act BF16 flips {flips} of {}; down max diff {worst:.2e} of max |y|", act.len());
@@ -461,9 +465,9 @@ fn moe_experts_vs_reference() {
         let (_, yc) = experts_small_run(&s, &ex, &xp[c * 16 * LATENT..(c + 1) * 16 * LATENT], &selp[c * 16 * TOPK..(c + 1) * 16 * TOPK], 16);
         got_s.extend(combine_emu(&yc, &swp[c * 16 * TOPK..(c + 1) * 16 * TOPK], 16));
     }
-    let omax = got_s.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+    let omax = got_s.iter().fold(0.0f32, |m, v| finite_max(m, v.abs()));
     let (n, _) = compare(&got_p, &got_s, 1.0);
-    let worst = got_p.iter().zip(&got_s).fold(0.0f32, |m, (a, b)| m.max((a - b).abs())) / omax;
+    let worst = got_p.iter().zip(&got_s).fold(0.0f32, |m, (a, b)| finite_max(m, (a - b).abs())) / omax;
     eprintln!("experts prefill vs small: {n} of {} differ, max diff {worst:.2e} of max |out|", got_p.len());
     assert!(worst < 2e-2);
 }
@@ -627,9 +631,9 @@ fn attention_vs_reference() {
         for &p in &positions {
             let qf: Vec<f32> = q_all[p * QH * HD..(p + 1) * QH * HD].iter().map(|&v| bf16::to_f32(v)).collect();
             let want = attention_f64(&qf, &rows, p, fp8);
-            let m = want.iter().fold(0.0f64, |m, x| m.max(x.abs()));
+            let m = want.iter().fold(0.0f64, |m, x| finite_max(m, x.abs()));
             for i in 0..QH * HD {
-                worst = worst.max((full[p * QH * HD + i] as f64 - want[i]).abs() / m);
+                worst = finite_max(worst, (full[p * QH * HD + i] as f64 - want[i]).abs() / m);
             }
         }
         eprintln!("attention fp8 {fp8}: prep bitwise, prefill split / decode / batch bitwise; max diff vs FP64 {worst:.2e} of max |out|");

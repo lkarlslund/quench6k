@@ -204,6 +204,7 @@ fn set_all(keys: &[(String, i32)]) {
 
 pub fn run(model_dir: &Path, o: &Options) -> Result<()> {
     ensure!(o.rows >= 1 && o.rows <= 16, "rows in 1..=16");
+    ensure!(o.steps > 0 && o.pairs > 0, "kbench needs positive steps and pairs");
     // SASS checks first: they need no GPU, and a missing instruction should stop a run before it loads.
     let exe = std::env::current_exe()?;
     let mut sass = Vec::new();
@@ -222,6 +223,7 @@ pub fn run(model_dir: &Path, o: &Options) -> Result<()> {
         for k in &absent {
             println!("  ABSENT in {k}");
         }
+        ensure!(absent.is_empty(), "{spec}: {} kernel(s) lack an expected instruction", absent.len());
         sass.push(serde_json::json!({"check": spec, "kernels": found.len(), "absent": absent}));
     }
     quench6k_cuda::set_device(0)?;

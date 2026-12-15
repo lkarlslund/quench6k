@@ -1220,6 +1220,9 @@ fn generate(
             oracle::Distributions::load(&dir.join("llama-w4a4"))?,
             oracle::Distributions::load(&dir.join("llama-q8"))?,
         ];
+        for reference in &refs {
+            reference.validate(&seq.tokens, seq.prompt_len).with_context(|| name.clone())?;
+        }
         let mut state = SequenceState::new(seq.tokens.len())?;
         state.set_steering_strength(&stream, strength)?;
         state.set_adapter_scale(&stream, steer.adapter_scale())?;
@@ -1407,6 +1410,8 @@ fn batch_check(
         "--seqs: 2 to {}",
         forward::MAX_SEGMENTS
     );
+    ensure!(n >= 2, "batch-check needs at least two tokens to test decode");
+    ensure!(!fixtures.is_empty(), "batch-check needs a fixture");
     let (mut model, s) = load(model_dir, Precision::Default, true)?;
     if let Some(dir) = adapter {
         let a = quench6k_engine::adapter::Adapter::load(dir, &model, &s)?;
@@ -1462,53 +1467,48 @@ fn batch_check(
         );
         single.insert((f, adapted), got);
     }
-    // Batched plain steps, eager.
-    let mut states = Vec::new();
-    let mut toks = Vec::new();
-    for i in 0..seqs {
-        let (st, t) = prefill(&mut ws, &distinct[fixture_of(i)], scale_of(i))?;
-        states.push(st);
-        toks.push(t);
-    }
-    let mut batched: Vec<Vec<i32>> = toks.iter().map(|&t| vec![t]).collect();
-    let t1 = std::time::Instant::now();
-    for _ in 1..n {
-        let mut refs: Vec<&mut SequenceState> = states.iter_mut().collect();
-        let bytes = forward::prepare_batch(&model, &mut refs, &mut ws, &toks)?;
-        let refs: Vec<&SequenceState> = states.iter().collect();
-        forward::forward_batch(&model, &refs, &ws, &s, bytes)?;
-        forward::head_argmax_into(&model, &hw, &s, ws.out, seqs, out.addr())?;
-        toks = s.download(out.addr(), seqs)?;
-        for (b, &t) in batched.iter_mut().zip(&toks) {
-            b.push(t);
+    // Start both paths at the same prompt so the single-sequence reference covers every step.
+    for use_graph in [false, true] {
+        let mode = if use_graph { "graph" } else { "eager" };
+        let mut states = Vec::new();
+        let mut toks = Vec::new();
+        for i in 0..seqs {
+            let (st, t) = prefill(&mut ws, &distinct[fixture_of(i)], scale_of(i))?;
+            states.push(st);
+            toks.push(t);
         }
+        let graph = if use_graph {
+            let refs: Vec<_> = states.iter().collect();
+            Some(forward::BatchGraph::capture(&model, &refs, &ws, &hw, &s, out.addr())?)
+        } else {
+            None
+        };
+        let mut batched = Vec::with_capacity(n * seqs);
+        batched.extend_from_slice(&toks);
+        let start = std::time::Instant::now();
+        for _ in 1..n {
+            let mut refs: Vec<_> = states.iter_mut().collect();
+            if let Some(g) = &graph {
+                g.step(&model, &mut refs, &mut ws, &s, &toks)?;
+            } else {
+                let bytes = forward::prepare_batch(&model, &mut refs, &mut ws, &toks)?;
+                let refs: Vec<_> = states.iter().collect();
+                forward::forward_batch(&model, &refs, &ws, &s, bytes)?;
+                forward::head_argmax_into(&model, &hw, &s, ws.out, seqs, out.addr())?;
+            }
+            toks = s.download(out.addr(), seqs)?;
+            batched.extend_from_slice(&toks);
+        }
+        let speed = seqs as f64 * (n - 1) as f64 / start.elapsed().as_secs_f64();
+        for (step, row) in batched.chunks_exact(seqs).enumerate() {
+            for (i, &got) in row.iter().enumerate() {
+                let want = single[&variant_of(i)][step];
+                ensure!(got == want, "{mode} sequence {i} token {step}: got {got}, expected {want}");
+            }
+        }
+        println!("batched plain {mode} ({seqs} sequences): {speed:.1} tok/s, {n}/{n} tokens identical per sequence");
     }
-    let eager = seqs as f64 * (n - 1) as f64 / t1.elapsed().as_secs_f64();
-    // The same with a captured graph, continuing every sequence.
-    let refs: Vec<&SequenceState> = states.iter().collect();
-    let g = forward::BatchGraph::capture(&model, &refs, &ws, &hw, &s, out.addr())?;
-    let t2 = std::time::Instant::now();
-    for _ in 0..n {
-        let mut refs: Vec<&mut SequenceState> = states.iter_mut().collect();
-        g.step(&model, &mut refs, &mut ws, &s, &toks)?;
-        toks = s.download(out.addr(), seqs)?;
-    }
-    println!(
-        "batched plain steps ({seqs} sequences): {eager:.1} tok/s eager, {:.1} tok/s as a graph",
-        seqs as f64 * n as f64 / t2.elapsed().as_secs_f64()
-    );
     let mut ok = true;
-    for (i, b) in batched.iter().enumerate() {
-        let same = b
-            .iter()
-            .zip(&single[&variant_of(i)])
-            .take_while(|(x, y)| x == y)
-            .count();
-        println!("sequence {i}: {same}/{n} tokens identical to single-sequence decoding");
-        ok &= same == n;
-    }
-    drop(g);
-    drop(states);
     // Speculative group rounds (each sequence drafts, one batched verification), greedy, for every
     // group size: each sequence must reproduce its single-sequence decoding.
     use quench6k_engine::spec::{GroupRounds, SpecDecoder, SpecGraphs};
@@ -1600,107 +1600,66 @@ fn vision_check(
     println!("vision tower loaded in {:.1}s", t0.elapsed().as_secs_f64());
     let meta: serde_json::Value =
         serde_json::from_slice(&std::fs::read(reference.join("meta.json"))?)?;
-    let grid: Vec<usize> = meta["grid_thw"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|v| v.as_u64().unwrap() as usize)
-        .collect();
+    let grid: [usize; 3] = serde_json::from_value(meta["grid_thw"].clone())?;
     let read_f32 = |name: &str| -> Result<Vec<f32>> {
-        Ok(std::fs::read(reference.join(name))?
-            .chunks_exact(4)
+        let bytes = std::fs::read(reference.join(name))?;
+        ensure!(bytes.len() % 4 == 0, "truncated {name}");
+        let values: Vec<_> = bytes.chunks_exact(4)
             .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-            .collect())
+            .collect();
+        ensure!(values.iter().all(|v| v.is_finite()), "non-finite reference in {name}");
+        Ok(values)
     };
-    let input = VisionInput {
-        pixels: read_f32("pixels.f32")?,
-        grid: [grid[0], grid[1], grid[2]],
-    };
+    let input = VisionInput { pixels: read_f32("pixels.f32")?, grid };
     let want = read_f32("embeds.f32")?;
+    let d = quench6k_engine::model::dims().d;
+    let size = grid.iter().try_fold(quench6k_engine::vision::PATCH_DIM, |n, &x| n.checked_mul(x));
+    ensure!(size == Some(input.pixels.len()) && input.tokens() > 0, "invalid pixel grid {grid:?}");
+    ensure!(input.tokens().checked_mul(d) == Some(want.len()), "invalid reference embedding size");
+    let check_pixels = |own: &VisionInput| -> Result<()> {
+        ensure!(own.grid == grid, "preprocessing grid {:?} differs from {grid:?}", own.grid);
+        ensure!(own.pixels.len() == input.pixels.len(), "pixel count differs");
+        let (mut max, mut sum, mut off) = (0f32, 0f64, 0);
+        for (x, y) in own.pixels.iter().zip(&input.pixels) {
+            let diff = (x - y).abs();
+            max = max.max(diff);
+            sum += diff as f64;
+            off += usize::from(diff > 1e-6);
+        }
+        let mean = sum / own.pixels.len() as f64;
+        println!("preprocessing: grid {grid:?}; pixel |diff| max {max:.4} mean {mean:.5}; {off} values differ");
+        // Bicubic resize and video decoding can round to adjacent 8-bit levels in [-1, 1].
+        ensure!(mean.is_finite() && max <= 2.0 / 255.0 + 1e-6, "preprocessing exceeds one pixel level");
+        Ok(())
+    };
     if let Some(path) = meta["video"].as_str() {
         let clip = quench6k_engine::vision::preprocess_video(
-            std::path::Path::new(path),
-            4096,
-            25165824,
-            768,
+            std::path::Path::new(path), 4096, 25165824, 768,
         )?;
         println!("video timestamps {:?}", clip.timestamps);
-        if clip.input.grid == input.grid {
-            let d: Vec<f32> = clip
-                .input
-                .pixels
-                .iter()
-                .zip(&input.pixels)
-                .map(|(a, b)| (a - b).abs())
-                .collect();
-            println!(
-                "video preprocessing: grid {:?}; pixel |diff| max {:.4} mean {:.5}",
-                clip.input.grid,
-                d.iter().cloned().fold(0f32, f32::max),
-                d.iter().sum::<f32>() / d.len() as f32
-            );
-            let own = vm.encode(&s, &clip.input)?;
-            let got: Vec<f32> = s.download(own.addr(), want.len())?;
-            let d = quench6k_engine::model::dims().d;
-            let cos: f64 = (0..input.tokens())
-                .map(|t| {
-                    let (a, b) = (
-                        &got[t * d..(t + 1) * d],
-                        &want[t * d..(t + 1) * d],
-                    );
-                    let dot: f64 = a
-                        .iter()
-                        .zip(b)
-                        .map(|(x, y)| (*x as f64) * (*y as f64))
-                        .sum();
-                    dot / (a.iter().map(|x| (*x as f64).powi(2)).sum::<f64>().sqrt()
-                        * b.iter().map(|x| (*x as f64).powi(2)).sum::<f64>().sqrt())
-                })
-                .sum::<f64>()
-                / input.tokens() as f64;
-            println!(
-                "embeddings from quench6k's own preprocessing vs the reference: mean cosine {cos:.6}"
-            );
-        } else {
-            println!(
-                "video preprocessing: grid {:?} differs from the reference {:?}",
-                clip.input.grid, input.grid
-            );
-        }
+        check_pixels(&clip.input)?;
+        let own = vm.encode(&s, &clip.input)?;
+        let got: Vec<f32> = s.download(own.addr(), want.len())?;
+        check_embeddings(&got, &want, d).context("video preprocessing")?;
     }
     if let Some(path) = meta["image"].as_str() {
-        let own =
-            quench6k_engine::vision::preprocess_image(&std::fs::read(path)?, 65536, max_pixels)?;
-        if own.grid == input.grid {
-            let d: Vec<f32> = own
-                .pixels
-                .iter()
-                .zip(&input.pixels)
-                .map(|(a, b)| (a - b).abs())
-                .collect();
-            let off = d.iter().filter(|&&x| x > 1e-6).count();
-            println!(
-                "preprocessing: grid {:?}; pixel |diff| max {:.4} mean {:.5}; {off} of {} values differ",
-                own.grid,
-                d.iter().cloned().fold(0f32, f32::max),
-                d.iter().sum::<f32>() / d.len() as f32,
-                d.len()
-            );
-        } else {
-            println!(
-                "preprocessing: grid {:?} differs from the reference {:?}",
-                own.grid, input.grid
-            );
-        }
+        let own = quench6k_engine::vision::preprocess_image(&std::fs::read(path)?, 65536, max_pixels)?;
+        check_pixels(&own)?;
     }
     vm.encode(&s, &input)?; // warm-up
     let t1 = std::time::Instant::now();
     let out = vm.encode(&s, &input)?;
     let ms = t1.elapsed().as_secs_f64() * 1e3;
     let got: Vec<f32> = s.download(out.addr(), want.len())?;
+    println!("{} patches -> {} tokens in {ms:.1} ms", input.patches(), input.tokens());
+    check_embeddings(&got, &want, d)
+}
+
+fn check_embeddings(got: &[f32], want: &[f32], d: usize) -> Result<()> {
+    ensure!(d > 0 && !want.is_empty() && want.len() % d == 0 && got.len() == want.len(),
+        "invalid embedding dimensions");
+    let tokens = want.len() / d;
     let (mut max_err, mut sum_err, mut min_cos, mut sum_cos) = (0f64, 0f64, 1f64, 0f64);
-    let tokens = input.tokens();
-    let d = quench6k_engine::model::dims().d;
     for t in 0..tokens {
         let (a, b) = (
             &got[t * d..(t + 1) * d],
@@ -1716,18 +1675,27 @@ fn vision_check(
             nb += y * y;
         }
         let c = dot / (na.sqrt() * nb.sqrt());
+        ensure!(c.is_finite(), "undefined cosine for token {t}");
         min_cos = min_cos.min(c);
         sum_cos += c;
     }
     let scale = want.iter().map(|v| v.abs() as f64).sum::<f64>() / want.len() as f64;
+    let mean_err = sum_err / want.len() as f64;
+    let mean_cos = sum_cos / tokens as f64;
     println!(
-        "{} patches -> {tokens} tokens in {ms:.1} ms",
-        input.patches()
+        "|err| max {max_err:.5} mean {mean_err:.6} (mean |ref| {scale:.5}); cosine min {min_cos:.6} mean {mean_cos:.6}"
     );
-    println!(
-        "|err| max {max_err:.5} mean {:.6} (mean |ref| {scale:.5}); cosine min {min_cos:.6} mean {:.6}",
-        sum_err / want.len() as f64,
-        sum_cos / tokens as f64
-    );
+    ensure!(min_cos >= 0.90 && mean_cos >= 0.99 && mean_err <= 0.10 * scale,
+        "embedding mismatch: cosine min {min_cos:.6}, mean {mean_cos:.6}, relative mean error {:.6}", mean_err / scale);
     Ok(())
+}
+
+#[test]
+fn vision_gate_checks_direction_scale_and_finiteness() {
+    let want = [1.0, 0.0, 0.0, 1.0];
+    check_embeddings(&want, &want, 2).unwrap();
+    for x in [0.0, -1.0, 2.0, f32::NAN, f32::INFINITY] {
+        assert!(check_embeddings(&[x, 0.0, 0.0, 1.0], &want, 2).is_err());
+    }
+    assert!(check_embeddings(&want[..2], &want, 2).is_err());
 }

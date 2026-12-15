@@ -1,5 +1,8 @@
 //! Kernel tests against straightforward CPU implementations.
 
+mod common;
+use common::finite_max;
+
 use quench6k_cuda::kernels::WeightFormat;
 use quench6k_cuda::{DeviceBuffer, Stream, bf16, kernels};
 
@@ -77,7 +80,7 @@ fn gemm_matches_cpu() {
                     .sum();
                 let want = y0[i * n + j] as f64 + 0.5 * dot;
                 let scale = (k as f64).sqrt() * 0.5;
-                worst = worst.max((y[i * n + j] as f64 - want).abs() / scale);
+                worst = finite_max(worst, (y[i * n + j] as f64 - want).abs() / scale);
             }
         }
         assert!(worst < 1e-4, "gemm {m}x{n}x{k}: relative error {worst}");
@@ -97,10 +100,17 @@ fn cpu_matmul(x: &[f32], w: &[f32], m: usize, n: usize, k: usize) -> Vec<f64> {
 }
 
 fn max_rel(got: &[f32], want: &[f64], k: usize) -> f64 {
+    assert_eq!(got.len(), want.len());
     got.iter()
         .zip(want)
         .map(|(g, w)| (*g as f64 - w).abs() / (k as f64).sqrt())
-        .fold(0.0, f64::max)
+        .fold(0.0, finite_max)
+}
+
+#[test]
+#[should_panic(expected = "non-finite comparison value")]
+fn max_rel_rejects_nan() {
+    max_rel(&[1.0, f32::NAN], &[1.0, 2.0], 1024);
 }
 
 #[test]
@@ -284,13 +294,12 @@ fn nvfp4_value(code: u8) -> f32 {
 fn expert_gate_up_small_matches_cpu() {
     quench6k_cuda::set_device(0).unwrap();
     let s = Stream::new().unwrap();
-    let mut rng = Rng(0xfeed_beef);
     const E: usize = 512;
     let (n, k) = (640usize, 2560usize);
     for t in [2usize, 4, 8] {
         let mut rng = Rng(0xfeed_beef + t as u64);
         // Two experts with random NVFP4 weights for gate and up.
-        let mut make = |rng: &mut Rng| -> (Vec<u8>, Vec<u8>, f32) {
+        let make = |rng: &mut Rng| -> (Vec<u8>, Vec<u8>, f32) {
             let codes: Vec<u8> = (0..n * k / 2)
                 .map(|_| ((rng.next() * 127.0 + 128.0) as u32 & 0xff) as u8)
                 .collect();
@@ -627,11 +636,12 @@ fn gdn_chunked_matches_sequential() {
         let (o1, s1) = run(1);
         let (o2, s2) = run(2);
         let err = |a: &[f32], b: &[f32]| {
-            let scale = a.iter().map(|v| v.abs()).fold(0f32, f32::max).max(1e-6);
+            assert_eq!(a.len(), b.len());
+            let scale = a.iter().map(|v| v.abs()).fold(0f32, finite_max).max(1e-6);
             a.iter()
                 .zip(b)
                 .map(|(x, y)| (x - y).abs())
-                .fold(0f32, f32::max)
+                .fold(0f32, finite_max)
                 / scale
         };
         let (eo, es) = (err(&o0, &o1), err(&s0, &s1));
@@ -804,7 +814,7 @@ fn fp4_grouped_gemm_matches_cpu() {
                     .sum::<f64>()
                     * rs[i] as f64
                     * 0.5;
-                worst = worst.max((y[i * n + j] as f64 - want).abs() / mag.max(1e-30));
+                worst = finite_max(worst, (y[i * n + j] as f64 - want).abs() / mag.max(1e-30));
             }
         }
         assert!(worst < 1e-5, "fp4 gemm {m}x{n}x{k}: relative error {worst}");
@@ -865,7 +875,7 @@ fn fp4_grouped_gemm_matches_cpu() {
         let mut err = 0f64;
         for i in 0..m {
             for t in 0..k {
-                err = err.max(
+                err = finite_max(err,
                     ((deq(&codes_a, &scales_a, i, t) * rs[i]) as f64 - x[i * k + t] as f64).abs()
                         / (rs[i] as f64 * 6.0 * 448.0),
                 );
@@ -1091,7 +1101,7 @@ fn gemm_tiles_match_cpu(m: usize, n: usize, k: usize) {
             let i = (((rng.next() + 1.0) * 0.5) * m as f32) as usize % m;
             let j = (((rng.next() + 1.0) * 0.5) * n as f32) as usize % n;
             let dot: f64 = (0..k).map(|t| x[i * k + t] as f64 * wv(j, t) as f64).sum();
-            worst = worst.max((y[i * n + j] as f64 - dot).abs() / (k as f64).sqrt());
+            worst = finite_max(worst, (y[i * n + j] as f64 - dot).abs() / (k as f64).sqrt());
         }
         assert!(worst < 1e-4, "{fmt:?}: error {worst}");
     }
@@ -1177,7 +1187,7 @@ fn index_scores_tc_match_fp32() {
     for r in 0..t {
         let complete = (start + r + 1) / 4;
         for g in 0..complete.min(ld) {
-            worst = worst.max((a[r * ld + g] - b[r * ld + g]).abs() / (1.0 + a[r * ld + g].abs()));
+            worst = finite_max(worst, (a[r * ld + g] - b[r * ld + g]).abs() / (1.0 + a[r * ld + g].abs()));
         }
         let set: std::collections::HashSet<i32> =
             sa[r * 512..(r + 1) * 512].iter().copied().collect();
@@ -1253,7 +1263,7 @@ fn mxfp8_gemm_matches_cpu() {
                 dot += p;
                 mag += p.abs();
             }
-            worst = worst.max((y[i * n + j] as f64 - dot).abs() / mag.max(1e-30));
+            worst = finite_max(worst, (y[i * n + j] as f64 - dot).abs() / mag.max(1e-30));
         }
     }
     assert!(worst < 1e-5, "mxfp8 gemm relative error {worst}");
@@ -1285,7 +1295,7 @@ fn mxfp8_gemm_matches_cpu() {
             let dot: f64 = (0..k)
                 .map(|t| x[i * k + t] as f64 * deq(&cwv, &swv, j, t) as f64)
                 .sum();
-            gw = gw.max((g[i * n + j] as f64 - dot).abs() / (k as f64).sqrt());
+            gw = finite_max(gw, (g[i * n + j] as f64 - dot).abs() / (k as f64).sqrt());
         }
     }
     assert!(gw < 1e-4, "mxfp8 gemv error {gw}");
@@ -1338,7 +1348,7 @@ fn gemm_split_matches_cpu() {
             let dot: f64 = (0..k)
                 .map(|t| x[i * k + t] as f64 * w[j * k + t] as f64)
                 .sum();
-            worst = worst.max(
+            worst = finite_max(worst,
                 (y[i * n + j] as f64 - (y0[i * n + j] as f64 + 0.5 * dot)).abs()
                     / (k as f64).sqrt(),
             );
@@ -1395,7 +1405,7 @@ fn gemm_wide_matches_cpu() {
                         * bf16::round(q[j * k + t] as f32 * sc[(j * k + t) / 64]) as f64
                 })
                 .sum();
-            worst = worst.max((y[i * 330 + j] as f64 - dot).abs() / (k as f64).sqrt());
+            worst = finite_max(worst, (y[i * 330 + j] as f64 - dot).abs() / (k as f64).sqrt());
         }
     }
     assert!(worst < 1e-4, "wide gemm error {worst}");
@@ -1954,7 +1964,7 @@ fn dflash_attention_matches_cpu() {
                     let want: f32 =
                         keys.iter().zip(&w).map(|((_, v), w)| v[d] * w).sum::<f32>() / l;
                     let have = bf16::to_f32(got[(i * qh + h) * hd + d]);
-                    worst = worst.max((have - want).abs());
+                    worst = finite_max(worst, (have - want).abs());
                 }
             }
         }

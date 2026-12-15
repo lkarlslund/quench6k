@@ -163,15 +163,17 @@ too. SM clock 2.5-2.85 GHz, at most 54 °C. Data: `bench/flint11.jsonl`.
 
 ## Method
 
-- `quench6k bench`: the prompt is the first N tokens of `bench/context.ids` (the 256K row uses
-  260,000 tokens, the corpus length); decode generates 256 tokens after it, greedy. Plain decode
-  reports the median of three runs of 85 tokens.
-- Every run first checks 64 greedy tokens of the code fixture against the reference. Each context is
+- `quench6k bench` uses the first N tokens of `bench/context.ids`. The 256K row uses 260,000
+  of the 261,760 available tokens. With a target of 256 tokens, plain decode reports the median
+  speed of three consecutive 85-token segments. MTP finishes the round that reaches the target.
+- Every run first checks 64 greedy tokens of the code fixture against the oracle for its checkpoint
+  or against eager decoding for other checkpoints. Each context is
   measured after an unreported run at the same context, so the embedding rows of the generated
   tokens are in the page cache, as in a running server.
-- Sampled rows use the server's default parameters and report the mean over four seeds of 256
-  tokens each. They are checked through the same sampling kernels with top_k 1 against the
-  reference, and print the start of their output.
+- Sampled rows use the server's default parameters. Throughput divides the total tokens generated
+  across four seeds by their total decode time. Each seed targets 256 tokens. The sanity check
+  runs the same sampling kernels with top_k 1 against the
+  reference. The benchmark prints the start of the first sample.
 - Each measurement records the GPU's temperature, SM clock, power and clock-event reasons (NVML) and
   warns when the GPU slowed down. Prefill depends on the SM clock, which falls as the GPU heats
   (2.8 GHz cool, about 2.25 GHz at 90 °C); decode is bound by memory bandwidth and barely changes.

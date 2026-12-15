@@ -153,7 +153,8 @@ fn inkling_experts() {
                 Some((ba, by)) => {
                     let da = ba.iter().zip(&a).filter(|(p, q)| p != q).count();
                     let dy = by.iter().zip(&yy).filter(|(p, q)| p != q).count();
-                    if da == 0 && dy == 0 { "same".to_string() } else { format!("DIFF act {da} y {dy}") }
+                    assert_eq!((da, dy), (0, 0), "{name} T={t}: differing activations and outputs");
+                    "same".to_string()
                 }
             };
             let g = Graph::capture(&s, run).unwrap();
@@ -234,10 +235,11 @@ fn inkling_lm_rows() {
         let a: Vec<u32> = s.download::<f32>(y0.addr(), m * n).unwrap().iter().map(|f| f.to_bits()).collect();
         let b: Vec<u32> = s.download::<f32>(y1.addr(), m * n).unwrap().iter().map(|f| f.to_bits()).collect();
         let diff = a.iter().zip(&b).filter(|(p, q)| p != q).count();
+        assert_eq!(diff, 0, "M={m}: lm_rows differs from GEMV");
         let ga = Graph::capture(&s, gemv).unwrap();
         let gb = Graph::capture(&s, lm).unwrap();
         let (ta, tb) = (time_graph(&s, &ga), time_graph(&s, &gb));
-        println!("M {m:2}: gemv {ta:7.1} us, lm_rows {tb:7.1} us ({:.2} TB/s), {}", (n * kk) as f64 / tb / 1e6, if diff == 0 { "bitwise same".to_string() } else { format!("{diff} DIFFER") });
+        println!("M {m:2}: gemv {ta:7.1} us, lm_rows {tb:7.1} us ({:.2} TB/s), bitwise same", (n * kk) as f64 / tb / 1e6);
         if m % 8 == 0 {
             // The drafter's blocks of 8 rows without their first rows: m / 8 * 7 rows.
             let mb = m / 8 * 7;
@@ -246,8 +248,10 @@ fn inkling_lm_rows() {
             let b: Vec<u32> = s.download::<f32>(y1.addr(), m * n).unwrap().iter().map(|f| f.to_bits()).collect();
             let diff = (0..m).filter(|r| r % 8 != 0).map(|r| (0..n).filter(|&c| a[r * n + c] != b[r * n + c]).count()).sum::<usize>();
             let zero = (0..m).filter(|r| r % 8 == 0).all(|r| b[r * n..(r + 1) * n].iter().all(|&v| v == 0));
+            assert_eq!(diff, 0, "M={m}, rows={mb}: selected rows differ");
+            assert!(zero, "M={m}, rows={mb}: skipped rows overwritten");
             let gb = Graph::capture(&s, |s| ik::lm_rows(s, x.addr(), ldx, mb, 8, 7, w.addr(), sc.addr(), y1.addr(), n, n, kk)).unwrap();
-            println!("  {mb} rows of blocks of 8 (first rows skipped): {:7.1} us, {}", time_graph(&s, &gb), if diff == 0 && zero { "bitwise same".to_string() } else { format!("{diff} DIFFER, skipped rows untouched {zero}") });
+            println!("  {mb} rows of blocks of 8 (first rows skipped): {:7.1} us, bitwise same", time_graph(&s, &gb));
             // Only the first 3 rows after each block's first (a drafter pass for 3 drafts).
             let mp = m / 8 * 3;
             s.memset(y1.addr(), 0, m * n * 4).unwrap();
@@ -256,8 +260,10 @@ fn inkling_lm_rows() {
             let used = |r: usize| (1..=3).contains(&(r % 8));
             let diff = (0..m).filter(|&r| used(r)).map(|r| (0..n).filter(|&c| a[r * n + c] != b[r * n + c]).count()).sum::<usize>();
             let zero = (0..m).filter(|&r| !used(r)).all(|r| b[r * n..(r + 1) * n].iter().all(|&v| v == 0));
+            assert_eq!(diff, 0, "M={m}, rows={mp}: selected rows differ");
+            assert!(zero, "M={m}, rows={mp}: skipped rows overwritten");
             let gb = Graph::capture(&s, |s| ik::lm_rows(s, x.addr(), ldx, mp, 8, 3, w.addr(), sc.addr(), y1.addr(), n, n, kk)).unwrap();
-            println!("  {mp} rows of blocks of 8 (3 after the first): {:7.1} us, {}", time_graph(&s, &gb), if diff == 0 && zero { "bitwise same".to_string() } else { format!("{diff} DIFFER, other rows untouched {zero}") });
+            println!("  {mp} rows of blocks of 8 (3 after the first): {:7.1} us, bitwise same", time_graph(&s, &gb));
         }
     }
 }
@@ -302,7 +308,8 @@ fn topk_odd_rows() {
                 };
                 let (a1, b1, t1) = run(true);
                 let (a2, b2, t2) = run(false);
-                println!("n {n} k {kk:3} by_index {by_index}: one pass {t1:6.1} us, two stages {t2:6.1} us (1 row): {}", if a1 == a2 && b1 == b2 { "bitwise same" } else { "DIFFER" });
+                assert!(a1 == a2 && b1 == b2, "topk differs: n={n}, k={kk}, by_index={by_index}");
+                println!("n {n} k {kk:3} by_index {by_index}: one pass {t1:6.1} us, two stages {t2:6.1} us (1 row): bitwise same");
             }
         }
     }

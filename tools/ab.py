@@ -14,6 +14,7 @@ Prints each metric's median and range per variant and the median's ratio to the 
 
 import argparse
 import collections
+import math
 import os
 import re
 import statistics
@@ -49,6 +50,8 @@ def main():
     ap.add_argument("--metric", help="regex with a named group `value` (and optionally `name`)")
     ap.add_argument("--quiet", action="store_true", help="no line per run")
     args = ap.parse_args(argv)
+    if args.runs < 1:
+        ap.error("--runs must be positive")
     if not cmd:
         ap.error("no command after `--`")
     pattern = re.compile(args.metric) if args.metric else TOKS
@@ -69,13 +72,20 @@ def main():
         for name, extra in variants + variants[::-1]:
             run = [bins.get(name, cmd[0]), *cmd[1:]]
             p = subprocess.run(run, env={**os.environ, **extra}, capture_output=True, text=True)
+            if p.returncode:
+                sys.stderr.write(p.stdout[-2000:] + p.stderr[-2000:])
+                sys.exit(f"{name}: command failed (exit status {p.returncode})")
             got = metrics(p.stdout + p.stderr, pattern)
             if not got:
                 sys.stderr.write(p.stdout[-2000:] + p.stderr[-2000:])
                 sys.exit(f"{name}: no metric in the output (exit status {p.returncode})")
+            if not order:
+                order = list(got)
+            elif got.keys() != set(order):
+                sys.exit(f"{name}: inconsistent metrics in round {r + 1}: {sorted(got.keys() ^ set(order))}")
             for k, x in got.items():
-                if k not in order:
-                    order.append(k)
+                if not math.isfinite(x):
+                    sys.exit(f"{name}: non-finite metric {k}")
                 results[k][name].append(x)
             if not args.quiet:
                 print(f"round {r + 1} {name}: " + ", ".join(f"{k} {x:g}" for k, x in got.items()), flush=True)
