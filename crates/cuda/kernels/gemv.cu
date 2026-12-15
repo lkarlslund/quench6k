@@ -159,7 +159,7 @@ __global__ void __launch_bounds__(NW * 32) gemv_kernel(const XT* __restrict__ X,
             for (int m = 0; m < M; ++m) v[r * M + m] = acc[r][m];
         const float sum = warp_sum_slots(v);
         const int slot = lane / (32 / NS), r = slot / M, m = slot % M;
-        if (lane % (32 / NS) == 0 && (r == 0 ? row_live[0] : row_live[R - 1]) && (!GRP || m < mv)) store(r, m, sum);
+        if (lane % (32 / NS) == 0 && n0 + r < N && (!GRP || m < mv)) store(r, m, sum);
     } else {
 #pragma unroll
         for (int r = 0; r < R; ++r) {
