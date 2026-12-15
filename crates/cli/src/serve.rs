@@ -74,9 +74,14 @@ pub struct ServeOptions {
 
 /// Identity of the served model and numerics for stored contexts: config.json (and an overlay's
 /// manifest), the weight files' names, sizes and modification times, plus the profile.
-pub fn model_id(model_dir: &std::path::Path) -> String {
+fn model_id(model_dir: &std::path::Path, steer: &crate::SteerArgs) -> Result<String> {
     let mut config = quench6k_engine::checkpoint::identity(model_dir);
-    config.extend(quench6k_engine::checkpoint::weights_stamp(model_dir));
+    config.extend(quench6k_engine::checkpoint::weights_stamp(model_dir)?);
+    if let Some(dir) = crate::DFLASH.get().and_then(Option::as_ref) {
+        config.extend(b"/dflash");
+        config.extend(quench6k_engine::checkpoint::identity(dir));
+        config.extend(quench6k_engine::checkpoint::weights_stamp(dir)?);
+    }
     let mut h = 0xcbf2_9ce4_8422_2325u64;
     let kv: &[u8] = if quench6k_engine::forward::KV_FP8.load(std::sync::atomic::Ordering::Relaxed) {
         b"/kv8"
@@ -88,7 +93,23 @@ pub fn model_id(model_dir: &std::path::Path) -> String {
         h ^= *b as u64;
         h = h.wrapping_mul(0x100_0000_01b3);
     }
-    format!("{h:016x}")
+    // Packs are small relative to the checkpoint. Hash the bytes so replacing a pack
+    // with an equally sized one under the same name also invalidates saved state.
+    let mut include = |tag: &[u8], path: &std::path::Path| -> Result<()> {
+        let data = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+        for b in tag.iter().chain(&data.len().to_le_bytes()).chain(&data) {
+            h = (h ^ *b as u64).wrapping_mul(0x100_0000_01b3);
+        }
+        Ok(())
+    };
+    if let Some(dir) = &steer.adapter {
+        include(b"/adapter-config", &dir.join("adapter_config.json"))?;
+        include(b"/adapter", &dir.join("adapter_model.safetensors"))?;
+    }
+    if let Some(path) = &steer.steering {
+        include(b"/steering", path)?;
+    }
+    Ok(format!("{h:016x}"))
 }
 
 enum Work {
@@ -407,7 +428,6 @@ struct App {
     capture_dir: Option<PathBuf>,
     atlas_dir: Option<PathBuf>,
     atlases: atlas::Atlases,
-    model_id: String,
     /// Longest prompt + completion in tokens (per slot), reported as `max_model_len`.
     context: usize,
     /// Server start (the `created` time of the models).
@@ -467,7 +487,7 @@ pub fn run(opts: ServeOptions) -> Result<()> {
         max_age: opts
             .cache_max_age_days
             .map(|d| std::time::Duration::from_secs_f64(d * 86400.0)),
-        model_id: model_id(&opts.model),
+        model_id: String::new(),
     };
     let steering = steer.steering.is_some();
     let hy4 = quench6k_engine::hy4::Hy4Model::is_hy4(&opts.model);
@@ -572,9 +592,13 @@ pub fn run(opts: ServeOptions) -> Result<()> {
                     let (mut model, stream) = weights(|| {
                         crate::load(&model_dir, quench6k_engine::model::Precision::Default, true)
                     })?;
-                    let strength = weights(|| steer.attach(&mut model, &stream))?;
+                    weights(|| steer.attach(&mut model, &stream))?;
+                    // Refresh on every load, including the first request after an idle unload.
+                    let id = model_id(&model_dir, &steer)?;
+                    let mut store = store.clone();
+                    store.model_id = id.clone();
                     let mut session =
-                        Session::new(&model, &stream, context, 8192, drafts, store.clone())?;
+                        Session::new(&model, &stream, context, 8192, drafts, store)?;
                     session.set_plan_tokens(plan_tokens);
                     let observer_metrics = metrics.clone();
                     session.set_prefill_observer(move |slot, done, cached| {
@@ -594,9 +618,9 @@ pub fn run(opts: ServeOptions) -> Result<()> {
                         "context store: {} stored contexts",
                         session.stored_contexts()
                     );
-                    Ok((model, stream, session, strength))
+                    Ok((model, stream, session, id))
                 })();
-                setup.map(|(model, stream, mut session, _strength)| {
+                setup.map(|(model, stream, mut session, id)| {
                     // Fixed-size slots: a sequence of `context` positions fits, or the session failed.
                     if let Some(tx) = ready.take() {
                         let _ = tx.send(Ok(context));
@@ -616,6 +640,7 @@ pub fn run(opts: ServeOptions) -> Result<()> {
                         &model,
                         &stream,
                         &mut session,
+                        &id,
                         &jobs_rx,
                         &metrics,
                         prefill_share,
@@ -722,7 +747,6 @@ pub fn run(opts: ServeOptions) -> Result<()> {
         capture_dir: opts.capture_dir.clone(),
         atlas_dir: opts.atlas_dir.clone(),
         atlases: Default::default(),
-        model_id: model_id(&opts.model),
         context,
         started: now(),
         vision,
@@ -819,6 +843,7 @@ fn schedule(
     model: &quench6k_engine::model::Model,
     s: &quench6k_cuda::Stream,
     session: &mut Session,
+    model_id: &str,
     jobs: &mpsc::Receiver<Work>,
     metrics: &Metrics,
     prefill_share: f64,
@@ -868,7 +893,8 @@ fn schedule(
     }
     // Completes a finished run: writes its capture, then reports.
     let complete = |mut a: Active, f: Finish, session: &mut Session| {
-        if let Some((path, meta)) = &a.capture {
+        if let Some((path, meta)) = &mut a.capture {
+            meta["model_id"] = json!(model_id);
             let result = session
                 .finish_capture(model, s, &mut a.run)
                 .and_then(|c| match c {
@@ -1813,7 +1839,7 @@ fn prepare_ids(
                     "capture requested but the server has no --capture-dir",
                 ));
             };
-            let meta = json!({"engine": "quench6k", "model_id": app.model_id, "prompt_ids": ids, "temperature": temperature, "top_p": top_p,
+            let meta = json!({"engine": "quench6k", "prompt_ids": ids, "temperature": temperature, "top_p": top_p,
                               "top_k": top_k, "min_p": min_p, "presence_penalty": presence_penalty, "repetition_penalty": repetition_penalty, "seed": seed, "steering_strength": steering_strength, "request": c});
             Some((dir.join(format!("{name}.safetensors")), meta))
         }
@@ -3187,6 +3213,26 @@ async fn count_tokens(State(app): State<Arc<App>>, Json(req): Json<Value>) -> Re
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn model_id_includes_adapter_and_steering_contents() {
+        let dir = std::env::temp_dir().join(format!("quench6k-id-{}", std::process::id()));
+        let adapter = dir.join("adapter");
+        std::fs::create_dir_all(&adapter).unwrap();
+        std::fs::write(dir.join("weights.safetensors"), [0]).unwrap();
+        let pack = dir.join("steering.bin");
+        let files = [adapter.join("adapter_config.json"), adapter.join("adapter_model.safetensors"), pack.clone()];
+        let steer = crate::SteerArgs { adapter: Some(adapter), steering: Some(pack), ..Default::default() };
+        for path in &files {
+            std::fs::write(path, [1]).unwrap();
+        }
+        for path in &files {
+            let before = super::model_id(&dir, &steer).unwrap();
+            std::fs::write(path, [2]).unwrap();
+            assert_ne!(before, super::model_id(&dir, &steer).unwrap());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn trace_records_are_buffered_and_round_trip() {
         struct Counted {

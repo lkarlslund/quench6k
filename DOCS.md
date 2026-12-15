@@ -712,8 +712,10 @@ This only covers calls this server generates: block the domain at the client's e
   recently used contexts first (a file's modification time is its last use; reusing a context renews
   it). Files written for another model configuration count toward the limit and go first.
 - Stored contexts are keyed by their tokens (images by content) and are valid only for the model
-  configuration (checkpoint config, weight files by name, size and modification time, KV format) that
-  wrote them: replacing or re-downloading a weight file starts a fresh cache for that model.
+  configuration that wrote them. Each load checks the config, KV format, and the name, size and
+  modification time of the loaded weight files, including indexed shards, symlink targets, overlay
+  bases and DFlash weights. Adapter and steering pack contents also contribute to the cache key.
+  A change to a pack invalidates the whole served model's disk cache, including its base variant.
 
 Cache operations taking at least 100 ms log allocation, transfer, disk-read/write or writer-wait
 timings. `QUENCH6K_TIMING=1` also logs shorter operations. Pinned-memory allocation and cache restores

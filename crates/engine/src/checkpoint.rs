@@ -105,34 +105,23 @@ pub fn identity(dir: &Path) -> Vec<u8> {
 /// Bytes that change when a checkpoint's weight files change: each `*.safetensors` file's name, size
 /// and modification time (an overlay's and its base's), so state computed from other weights under the
 /// same config.json (an updated drafter layer, a re-downloaded file) is not taken for this checkpoint's.
-pub fn weights_stamp(dir: &Path) -> Vec<u8> {
-    let mut dirs = vec![dir.to_path_buf()];
-    if let Ok(manifest) = std::fs::read(dir.join(OVERLAY)) {
-        if let Ok(overlay) = serde_json::from_slice::<Overlay>(&manifest) {
-            dirs.push(dir.join(overlay.base));
-        }
-    }
+pub fn weights_stamp(dir: &Path) -> Result<Vec<u8>> {
     let mut stamp = Vec::new();
-    for d in dirs {
-        let mut files: Vec<_> = std::fs::read_dir(&d)
-            .into_iter()
-            .flatten()
-            .filter_map(|e| e.ok())
-            .filter(|e| e.path().extension().is_some_and(|x| x == "safetensors"))
-            .collect();
-        files.sort_by_key(|e| e.file_name());
-        for e in files {
-            let Ok(meta) = e.metadata() else { continue };
-            let modified = meta
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map_or(0, |t| t.as_nanos());
-            stamp.extend_from_slice(e.file_name().to_string_lossy().as_bytes());
-            stamp.extend_from_slice(format!(" {} {modified}\n", meta.len()).as_bytes());
-        }
+    for path in Checkpoint::weight_paths(dir)? {
+        // Follow symlinks, just like File::open in the loader.
+        let meta = std::fs::metadata(&path)
+            .with_context(|| format!("reading metadata for {}", path.display()))?;
+        let modified = meta.modified()?.duration_since(std::time::UNIX_EPOCH)?.as_nanos();
+        let name = path.strip_prefix(dir).unwrap_or(&path);
+        stamp.extend_from_slice(name.as_os_str().as_encoded_bytes());
+        stamp.extend_from_slice(format!(" {} {modified}\n", meta.len()).as_bytes());
     }
-    stamp
+    let manifest = dir.join(OVERLAY);
+    if manifest.try_exists()? {
+        let overlay: Overlay = serde_json::from_slice(&std::fs::read(manifest)?)?;
+        stamp.extend(weights_stamp(&dir.join(overlay.base))?);
+    }
+    Ok(stamp)
 }
 
 impl Checkpoint {
@@ -170,7 +159,7 @@ impl Checkpoint {
         Ok(ckpt)
     }
 
-    fn read_dir(dir: &Path) -> Result<Self> {
+    fn weight_paths(dir: &Path) -> Result<Vec<PathBuf>> {
         let mut paths: Vec<PathBuf> = std::fs::read_dir(dir)
             .with_context(|| format!("reading {}", dir.display()))?
             .map(|entry| entry.map(|e| e.path()))
@@ -202,6 +191,11 @@ impl Checkpoint {
             dir.display()
         );
 
+        Ok(paths)
+    }
+
+    fn read_dir(dir: &Path) -> Result<Self> {
+        let paths = Self::weight_paths(dir)?;
         let mut files = Vec::with_capacity(paths.len());
         let mut tensors = HashMap::new();
         for path in paths {
@@ -297,6 +291,31 @@ mod tests {
     }
 
     #[test]
+    fn stamp_tracks_indexed_shards_and_symlink_targets() {
+        let dir = std::env::temp_dir().join(format!("quench6k-shards-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("nested")).unwrap();
+        std::fs::write(
+            dir.join("model.safetensors.index.json"),
+            r#"{"weight_map":{"x":"nested/a.safetensors"}}"#,
+        ).unwrap();
+        let shard = dir.join("nested/a.safetensors");
+        write(&shard, &[("x", &[1], &[1])]);
+        let before = weights_stamp(&dir).unwrap();
+        write(&shard, &[("x", &[2], &[1, 2])]);
+        assert_ne!(before, weights_stamp(&dir).unwrap());
+        #[cfg(unix)]
+        {
+            let target = dir.join("weights.bin");
+            std::fs::write(&target, [1]).unwrap();
+            std::os::unix::fs::symlink(&target, dir.join("linked.safetensors")).unwrap();
+            let before = weights_stamp(&dir).unwrap();
+            std::fs::write(&target, [1, 2]).unwrap();
+            assert_ne!(before, weights_stamp(&dir).unwrap());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn overlay_replaces_tensors() {
         let dir =
             std::env::temp_dir().join(format!("quench6k-overlay-test-{}", std::process::id()));
@@ -318,15 +337,15 @@ mod tests {
         );
         assert_ne!(identity(&over), identity(&base));
         // Rewriting a weight file changes the stamp, not the identity.
-        let (id, stamp) = (identity(&base), weights_stamp(&base));
-        assert!(!stamp.is_empty() && weights_stamp(&over).ends_with(&stamp));
+        let (id, stamp) = (identity(&base), weights_stamp(&base).unwrap());
+        assert!(!stamp.is_empty() && weights_stamp(&over).unwrap().ends_with(&stamp));
         std::thread::sleep(std::time::Duration::from_millis(20));
         write(
             &base.join("a.safetensors"),
             &[("x", &[2], &[1, 2]), ("y", &[2], &[3, 7])],
         );
         assert_eq!(identity(&base), id);
-        assert_ne!(weights_stamp(&base), stamp);
+        assert_ne!(weights_stamp(&base).unwrap(), stamp);
         // A tensor the base lacks, or one of another shape, is an error.
         write(&over.join("overlay.safetensors"), &[("y", &[1], &[5])]);
         assert!(Checkpoint::open(&over).is_err());
