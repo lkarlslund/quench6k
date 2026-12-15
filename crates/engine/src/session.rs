@@ -1575,6 +1575,10 @@ impl Session {
         let t2 = std::time::Instant::now();
         let kv = lane.kv_pieces(tokens.len());
         let data = data.as_slice();
+        ensure!(
+            data.len() == rec + kv.iter().map(|p| p.1).sum::<usize>(),
+            "stored context does not match the current cache layout"
+        );
         unsafe {
             s.copy_h2d(snap_buf.addr(), data.as_ptr(), rec)?;
             let mut off = rec;

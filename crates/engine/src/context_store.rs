@@ -188,9 +188,14 @@ impl ContextStore {
                 let path = e?.path();
                 match path.extension().and_then(|x| x.to_str()) {
                     Some("ctx") => {}
-                    // Left by a write that did not finish.
+                    // Another store may still be writing in this directory.
                     Some("tmp") => {
-                        let _ = std::fs::remove_file(&path);
+                        if std::fs::metadata(&path)
+                            .and_then(|m| m.modified())
+                            .is_ok_and(|t| t.elapsed().is_ok_and(|age| age >= Duration::from_secs(86400)))
+                        {
+                            let _ = std::fs::remove_file(&path);
+                        }
                         continue;
                     }
                     _ => continue,
@@ -329,7 +334,7 @@ impl ContextStore {
         let e = &self.entries[i];
         let data = match (&e.host, &e.file) {
             (Some(host), _) => ContextData::Host(host.clone()),
-            (None, Some(path)) => map_data(path, e.bytes)?,
+            (None, Some(path)) => map_data(path, &file_model_id(&self.opts.model_id, &e.variant), e)?,
             (None, None) => anyhow::bail!("context has neither host data nor a disk file"),
         };
         if let Some(path) = &self.entries[i].file {
@@ -403,9 +408,9 @@ impl ContextStore {
         let i = self.index(id)?;
         let e = &self.entries[i];
         let dir = self.opts.dir.as_ref().context("disk cache disabled")?;
-        let path = dir.join(file_name(&e.tokens, &e.variant));
         let tokens = e.tokens.clone();
         let model_id = file_model_id(&self.opts.model_id, &e.variant);
+        let path = dir.join(file_name(&tokens, &model_id));
         let data = e.host.as_ref().context("context has no host data")?.clone();
         let used = e.used;
         let bytes = e.bytes;
@@ -606,12 +611,12 @@ impl ContextStore {
     }
 }
 
-/// File name of an entry: FNV-1a over the token bytes, then the variant's (none for the base model).
-fn file_name(tokens: &[i32], variant: &str) -> String {
+/// Namespace the token hash by the complete model and variant identity.
+fn file_name(tokens: &[i32], model_id: &str) -> String {
     let h = tokens
         .iter()
         .flat_map(|t| t.to_le_bytes())
-        .chain(variant.bytes())
+        .chain(model_id.bytes())
         .fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
             (h ^ b as u64).wrapping_mul(0x100_0000_01b3)
         });
@@ -649,7 +654,11 @@ fn write_file(
     let header =
         serde_json::json!({"model_id": model_id, "tokens": tokens.len(), "bytes": data.len()})
             .to_string();
-    let tmp = path.with_extension("tmp");
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let tmp = path.with_extension(format!(
+        "{}.{}.tmp", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
     {
         let mut f = std::io::BufWriter::new(std::fs::File::create(&tmp)?);
         f.write_all(MAGIC)?;
@@ -673,48 +682,47 @@ pub fn file_tokens(path: &Path) -> Result<Vec<i32>> {
 }
 
 fn read_header(path: &Path) -> Result<(String, Vec<i32>, usize)> {
-    let mut f = std::io::BufReader::new(std::fs::File::open(path)?);
-    let mut magic = [0u8; 8];
-    f.read_exact(&mut magic)?;
-    ensure!(&magic == MAGIC, "not a quench6k context file");
-    let mut len = [0u8; 8];
-    f.read_exact(&mut len)?;
-    let mut header = vec![0u8; u64::from_le_bytes(len) as usize];
+    read_header_from(&std::fs::File::open(path)?)
+}
+
+fn read_header_from(file: &std::fs::File) -> Result<(String, Vec<i32>, usize)> {
+    let size = file.metadata()?.len();
+    let mut f = std::io::BufReader::new(file);
+    let mut head = [0u8; 16];
+    f.read_exact(&mut head)?;
+    ensure!(&head[..8] == MAGIC, "not a quench6k context file");
+    let len = u64::from_le_bytes(head[8..].try_into().unwrap());
+    ensure!(len <= size - 16, "truncated context header");
+    let mut header = vec![0u8; len.try_into()?];
     f.read_exact(&mut header)?;
     let h: serde_json::Value = serde_json::from_slice(&header)?;
-    let n = h["tokens"].as_u64().context("tokens")? as usize;
-    let mut raw = vec![0u8; n * 4];
+    let tokens = h["tokens"].as_u64().context("tokens")?;
+    let bytes = h["bytes"].as_u64().context("bytes")?;
+    let token_bytes = tokens.checked_mul(4).context("context token count overflow")?;
+    ensure!(
+        token_bytes.checked_add(bytes) == Some(size - 16 - len),
+        "inconsistent context file length"
+    );
+    let mut raw = vec![0u8; token_bytes.try_into()?];
     f.read_exact(&mut raw)?;
     let tokens = raw
         .chunks_exact(4)
         .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
         .collect();
-    Ok((
-        h["model_id"].as_str().unwrap_or("").to_string(),
-        tokens,
-        h["bytes"].as_u64().context("bytes")? as usize,
-    ))
+    Ok((h["model_id"].as_str().context("model_id")?.to_owned(), tokens, bytes.try_into()?))
 }
 
-/// Maps a context file; its data starts after the header and token IDs.
-fn map_data(path: &Path, bytes: usize) -> Result<ContextData> {
-    let mut f = std::fs::File::open(path)?;
-    let mut head = [0u8; 16];
-    f.read_exact(&mut head)?;
-    ensure!(&head[..8] == MAGIC, "not a quench6k context file");
-    let len = u64::from_le_bytes(head[8..].try_into().unwrap()) as usize;
-    let mut header = vec![0u8; len];
-    f.read_exact(&mut header)?;
-    let h: serde_json::Value = serde_json::from_slice(&header)?;
-    let n = h["tokens"].as_u64().context("tokens")? as usize;
-    let offset = 16 + len + 4 * n;
-    // Safety: context files are written once (to a temporary name, then renamed) and never modified.
-    let map = unsafe { memmap2::Mmap::map(&f)? };
+/// Check the identity on the same open file we map, even if a writer replaced the path since indexing.
+fn map_data(path: &Path, expected: &str, entry: &Entry) -> Result<ContextData> {
+    let f = std::fs::File::open(path)?;
+    let (model_id, tokens, bytes) = read_header_from(&f)?;
     ensure!(
-        map.len() == offset + bytes,
-        "context file {} is truncated",
-        path.display()
+        model_id == expected && tokens == entry.tokens && bytes == entry.bytes,
+        "context file {} changed since indexing", path.display()
     );
+    // Safety: writers replace files by rename and never modify an existing mapping.
+    let map = unsafe { memmap2::Mmap::map(&f)? };
+    let offset = map.len().checked_sub(bytes).context("truncated context")?;
     let _ = map.advise(memmap2::Advice::Sequential);
     Ok(ContextData::File { map, offset })
 }
@@ -752,6 +760,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("left.tmp"), b"partial").unwrap();
+        age(&dir.join("left.tmp"), 2);
         let opts = |disk_bytes, max_age| StoreOptions {
             host_bytes: 1000,
             dir: Some(dir.clone()),
@@ -1001,6 +1010,26 @@ mod tests {
         assert_eq!(variant_of("m+adapter=1", "m"), Some("adapter=1"));
         assert_eq!(variant_of("mx", "m"), None);
         assert_ne!(file_name(&[1, 2], ""), file_name(&[1, 2], "adapter=1"));
+    }
+
+    #[test]
+    fn models_share_a_directory_without_sharing_contexts() {
+        let (mut a, dir) = test_store("model-cache", 0, 0);
+        a.insert(vec![1], "", data(16, 42)).unwrap();
+        let mut b = ContextStore::open(StoreOptions {
+            model_id: "other".into(),
+            ..a.opts.clone()
+        }).unwrap();
+        b.insert(vec![1], "", data(16, 93)).unwrap();
+        assert_eq!(a.get(0).unwrap().1.as_slice()[0], 42);
+        assert_eq!(b.get(0).unwrap().1.as_slice()[0], 93);
+        assert_eq!(ContextStore::open(a.opts.clone()).unwrap().len(), 1);
+        let path = a.entries[0].file.as_ref().unwrap().clone();
+        for (id, token) in [("other", 1), ("test", 2)] {
+            write_file(&path, id, &[token], &data(16, 93), SystemTime::now()).unwrap();
+            assert!(a.get(0).is_err());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
