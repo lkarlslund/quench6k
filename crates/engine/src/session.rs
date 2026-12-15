@@ -233,9 +233,8 @@ pub struct Session {
     top_val: DeviceBuffer,
     /// Host and disk tiers of stored contexts, shared by the slots.
     store: ContextStore,
-    /// Activation capture records (two sites x 48 layers), and the prompt_last site of the current run.
+    /// Scratch space for activation capture, downloaded before another slot uses it.
     capture_buf: Option<DeviceBuffer>,
-    prompt_site: Option<CaptureSite>,
     vision: Option<crate::vision::VisionModel>,
     /// Lightweight telemetry after target prefill chunks, without extra device synchronization.
     prefill_observer: Option<Box<dyn Fn(usize, usize, usize) + Send + Sync>>,
@@ -525,6 +524,8 @@ pub struct Run {
     spec: bool,
     /// Plain mode: the token to feed next (already emitted).
     pending: i32,
+    /// Downloaded at prefill and owned by this request until completion.
+    prompt_site: Option<CaptureSite>,
     rng: Rng,
     budget: usize,
 }
@@ -656,7 +657,6 @@ impl Session {
             top_val: DeviceBuffer::new(MAX_TOP_K * 4)?,
             store: ContextStore::open(store)?,
             capture_buf: None,
-            prompt_site: None,
             vision: None,
             prefill_observer: None,
         })
@@ -699,14 +699,12 @@ impl Session {
         &mut self,
         model: &Model,
         s: &Stream,
-        run: &Run,
+        run: &mut Run,
     ) -> Result<Option<CaptureResult>> {
-        let Some(prompt_site) = self.prompt_site.take() else {
-            return Ok(None);
-        };
         if !run.params.capture || run.spec {
             return Ok(None);
         }
+        let prompt_site = run.prompt_site.take().context("missing prompt capture")?;
         let buf = self.capture_buf()? + (crate::model::dims().layers * forward::CaptureLayout::bytes()) as u64;
         let lane = &mut self.lanes[run.slot];
         let pos = lane.state.len();
@@ -1223,10 +1221,10 @@ impl Session {
             produced: 0,
             spec: false,
             pending: 0,
+            prompt_site: None,
             rng: Rng::new(p.seed),
             budget,
         };
-        self.prompt_site = None;
         self.lanes[slot].busy = true;
         self.lanes[slot].used = std::time::Instant::now();
         self.lanes[slot].planned = self.plan_positions(prompt.len(), p.max_tokens);
@@ -1317,7 +1315,7 @@ impl Session {
         r?;
         if let Some(c) = capture {
             let logits = self.lanes[slot].dec.last_logits_addr();
-            self.prompt_site =
+            pf.run.prompt_site =
                 Some(self.read_site(s, "prompt_last", c.buf, c.pos, pf.prompt[c.pos], logits)?);
         }
         Ok(pf.remaining() == 0)

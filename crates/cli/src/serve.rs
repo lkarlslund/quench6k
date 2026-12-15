@@ -867,10 +867,10 @@ fn schedule(
         None
     }
     // Completes a finished run: writes its capture, then reports.
-    let complete = |a: Active, f: Finish, session: &mut Session| {
+    let complete = |mut a: Active, f: Finish, session: &mut Session| {
         if let Some((path, meta)) = &a.capture {
             let result = session
-                .finish_capture(model, s, &a.run)
+                .finish_capture(model, s, &mut a.run)
                 .and_then(|c| match c {
                     Some(c) => write_capture(path, meta, &a.generated, &c),
                     None => Ok(()),
