@@ -1789,6 +1789,47 @@ impl Session {
         })
     }
 
+    /// Makes device memory for the message-boundary snapshots that prefilling `slot` up to `stop` takes,
+    /// moving the least recently used idle contexts to the store while it is short. A later turn that
+    /// rewrites the previous reply resumes from such a snapshot; without it the whole prompt is computed
+    /// again, which costs far more than reloading a moved context. Periodic snapshots are not made room
+    /// for: they are taken only when memory is free.
+    fn room_for_boundary_snapshots(&mut self, slot: usize, plan: &PrefillPlan, stop: usize) -> Result<()> {
+        if !self.store.enabled() {
+            return Ok(());
+        }
+        let lane = &self.lanes[slot];
+        let boundaries = plan
+            .pauses
+            .iter()
+            .filter(|&&p| p > plan.pos && p <= stop && !plan.periodic.contains(&p))
+            .count();
+        let new = boundaries.min(MAX_SNAPSHOTS.saturating_sub(lane.snapshots.len()));
+        if new == 0 {
+            return Ok(());
+        }
+        let need = new * snapshot_bytes(&lane.state, lane.dec.pending_addr())
+            + SNAPSHOT_HEADROOM
+            + self.outstanding_bytes();
+        let mut synced = false;
+        while quench6k_cuda::mem_info().is_ok_and(|(free, _)| free < need) {
+            let idle = (0..self.lanes.len())
+                .filter(|&i| {
+                    let l = &self.lanes[i];
+                    i != slot && !l.busy && (l.state.kv_bytes() > 0 || !l.snapshots.is_empty())
+                })
+                .min_by_key(|&i| self.lanes[i].used);
+            let Some(i) = idle else { break };
+            if !synced {
+                // The device may still use the caches and snapshots.
+                quench6k_cuda::synchronize()?;
+                synced = true;
+            }
+            self.evict(i).with_context(|| format!("slot {i}"))?;
+        }
+        Ok(())
+    }
+
     /// Prefills `plan`'s prompt from where it stands up to `stop` (the whole prompt at its end),
     /// taking the planned snapshots on the way.
     #[allow(clippy::too_many_arguments)]
@@ -1807,6 +1848,7 @@ impl Session {
         if stop <= plan.pos {
             return Ok(());
         }
+        self.room_for_boundary_snapshots(slot, plan, stop)?;
         let (start, pos0) = (plan.start, plan.pos);
         let report = progress.map(|f| move |pos: usize| (f.0)(pos, start));
         let observe = self
