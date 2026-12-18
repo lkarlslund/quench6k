@@ -2047,10 +2047,13 @@ SQ_DEVICE void split_pair(float2 x, uint32_t& hi, uint32_t& lo) {
 // the BF16 matrix at half the bytes. A step stages 8 rows x 128 codes (rows padded by 16 B) and their 4
 // exponents each; lane (g, t4) takes the bytes k = 16 c + {2 t4, 2 t4 + 1} and {8 + 2 t4, 9 + 2 t4} of row g.
 constexpr int SK_KS = 64, SK_WROW = 2 * SK_KS + 16, SK_W = 8 * SK_WROW, SK_XROW = 4 * SK_KS + 32, SK_XFULL_BYTES = 52 * 1024;
-constexpr int SK_KS8 = 128, SK_R8 = SK_KS8 + 16, SK_W8 = 8 * SK_R8 + 32;  // F8: 128 k per step, XFULL only
+constexpr int SK_KS8 = 128, SK_R8 = SK_KS8 + 16, SK_W8 = 8 * SK_R8 + 32;  // F8: 128 k per step
+// Without XFULL, F8 stages X rows of 128 k (padded by 32 B) with W; XFULL for F8 up to SK_XFULL_BYTES8 of X (its
+// ring is smaller than BF16's, so the block still fits).
+constexpr int SK_XROW8 = 4 * SK_KS8 + 32, SK_XFULL_BYTES8 = 70 * 1024;
 
 __host__ __device__ constexpr int skinny_stage(bool xfull, int m, bool f8 = false) {
-    return (f8 ? SK_W8 : SK_W) + (xfull ? 0 : m * SK_XROW);
+    return (f8 ? SK_W8 : SK_W) + (xfull ? 0 : m * (f8 ? SK_XROW8 : SK_XROW));
 }
 
 // Two E4M3 codes (low byte first) times 2^(e - 127) as BF16x2: exact for MXFP8 values that are BF16 numbers.
@@ -2066,9 +2069,9 @@ __global__ void __launch_bounds__(SK_WARPS * 32) skinny_kernel(const float* __re
                                                               const uint8_t* __restrict__ WE, int N, int K, float* __restrict__ Y,
                                                               int ldy, int M, float act_c) {
     extern __shared__ __align__(128) uint8_t sk_smem[];
-    static_assert(!F8 || XFULL, "F8 needs XFULL");
     constexpr int SKW = F8 ? SK_W8 : SK_W;
     constexpr int KS = F8 ? SK_KS8 : SK_KS, SUBS = KS / 16;
+    constexpr int XROW = F8 ? SK_XROW8 : SK_XROW;
     const __nv_bfloat16* W = reinterpret_cast<const __nv_bfloat16*>(Wv);
     const uint8_t* W8 = reinterpret_cast<const uint8_t*>(Wv);
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
@@ -2084,14 +2087,14 @@ __global__ void __launch_bounds__(SK_WARPS * 32) skinny_kernel(const float* __re
     uint8_t* ring = sk_smem + xbytes + (size_t)warp * STAGES * stage;
     const int g = lane >> 2, t4 = lane & 3;
     const int wdst = g * SK_WROW + t4 * 16;
-    const int xpieces = XFULL ? 0 : M * (SK_KS / 4);
+    const int xpieces = XFULL ? 0 : M * (KS / 4);
     // ldmatrix row address: matrix c = lane / 8 (k offset 8 c), row lane % 8.
     const int lds = (lane & 7) * SK_WROW + (lane >> 3) * 16;
     const bool va = g < M, vb = g + 8 < M;
     // XFULL: lane's words of rows g (and g + 8) of the split X (hi, lo).
     const uint32_t* xfh = reinterpret_cast<const uint32_t*>(sk_smem) + g * (xld / 2) + t4;
     const uint32_t* xfl = xfh + M * xld / 2;
-    const int xa = SKW + g * SK_XROW + 8 * t4, xb = xa + 8 * SK_XROW;
+    const int xa = SKW + g * XROW + 8 * t4, xb = xa + 8 * XROW;
     float ch[4] = {0.0f, 0.0f, 0.0f, 0.0f}, cl[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     // Producer position: job j = (group gi, step si); lane copies 16 B of W row n0 + g at k offset 8 t4 (rows
     // past N repeat the last row) and, unless XFULL, its share of the M X rows (8 x 16 B per row).
@@ -2114,8 +2117,8 @@ __global__ void __launch_bounds__(SK_WARPS * 32) skinny_kernel(const float* __re
         }
         if (!XFULL)
             for (int p = lane; p < xpieces; p += 32)
-                cp_async16(slot + SKW + (p / (SK_KS / 4)) * SK_XROW + (p % (SK_KS / 4)) * 16,
-                           X + (size_t)(p / (SK_KS / 4)) * ldx + sc * SK_KS + (p % (SK_KS / 4)) * 4, ok);
+                cp_async16(slot + SKW + (p / (KS / 4)) * XROW + (p % (KS / 4)) * 16,
+                           X + (size_t)(p / (KS / 4)) * ldx + sc * KS + (p % (KS / 4)) * 4, ok);
         cp_async_commit();
         ++pj;
         if (++ps == steps) {
@@ -2247,8 +2250,8 @@ cudaError_t skinny_launch(const float* x, int ldx, const void* w, const uint8_t*
     const size_t smem = xbytes + (size_t)SK_WARPS * STAGES * skinny_stage(XFULL, M, F8);
     static bool attr = false;
     if (!attr) {
-        const size_t most = XFULL ? SK_XFULL_BYTES + (size_t)SK_WARPS * STAGES * skinny_stage(true, 0, F8)
-                                  : (size_t)SK_WARPS * STAGES * skinny_stage(false, STAGES >= 8 ? 4 : 16, F8);
+        const size_t most = XFULL ? (F8 ? SK_XFULL_BYTES8 : SK_XFULL_BYTES) + (size_t)SK_WARPS * STAGES * skinny_stage(true, 0, F8)
+                                  : (size_t)SK_WARPS * STAGES * skinny_stage(false, F8 ? (STAGES >= 6 ? 4 : STAGES >= 3 ? 8 : 16) : (STAGES >= 8 ? 4 : 16), F8);
         const cudaError_t e = cudaFuncSetAttribute(skinny_kernel<SPLIT, XFULL, STAGES, SK_WARPS, F8>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)most);
         if (e != cudaSuccess) return e;
         attr = true;
@@ -2274,11 +2277,15 @@ cudaError_t skinny_pick(const float* x, int ldx, const void* w, const uint8_t* w
     // XFULL: 3 (shared memory).
     constexpr int S = F8 ? 6 : 8;
     const size_t xb = (size_t)M * (K + 8) * 4;
-    if (xb <= SK_XFULL_BYTES) {
+    if (xb <= (F8 ? SK_XFULL_BYTES8 : SK_XFULL_BYTES)) {
         return skinny_launch<SPLIT, true, S, 4, F8>(x, ldx, w, we, N, K, y, ldy, M, act_c, st);
     }
-    if constexpr (F8) return cudaErrorInvalidValue;
-    else {
+    if constexpr (F8) {
+        // X staged with W per step: rows of 128 k (544 B) per stage.
+        if (M > 8) return skinny_launch<SPLIT, false, 2, 4, true>(x, ldx, w, we, N, K, y, ldy, M, act_c, st);
+        if (M > 4) return skinny_launch<SPLIT, false, 3, 4, true>(x, ldx, w, we, N, K, y, ldy, M, act_c, st);
+        return skinny_launch<SPLIT, false, 6, 4, true>(x, ldx, w, we, N, K, y, ldy, M, act_c, st);
+    } else {
         if (M > 4) return skinny_launch<SPLIT, false, 3, 4, false>(x, ldx, w, we, N, K, y, ldy, M, act_c, st);
         return skinny_launch<SPLIT, false, S, 4, false>(x, ldx, w, we, N, K, y, ldy, M, act_c, st);
     }
@@ -2573,7 +2580,7 @@ cudaError_t quench6k_m5_skinny(const float* x, int ldx, const void* w, int N, in
 cudaError_t quench6k_m5_skinny8_act(const float* x, int ldx, const uint8_t* w, const uint8_t* we, int N, int K, float* y, int ldy,
                                     int M, int split, float act_c, cudaStream_t st) {
     if (M == 0 || N == 0) return cudaSuccess;
-    if (M > 16 || K % SK_KS8 != 0 || (size_t)M * (K + 8) * 4 > SK_XFULL_BYTES || N % 8 != 0 || ldx % 4 != 0 || (uintptr_t)x % 16 != 0 || (uintptr_t)w % 16 != 0 ||
+    if (M > 16 || K % SK_KS8 != 0 || N % 8 != 0 || ldx % 4 != 0 || (uintptr_t)x % 16 != 0 || (uintptr_t)w % 16 != 0 ||
         (uintptr_t)we % 4 != 0)
         return cudaErrorInvalidValue;
     return split ? skinny_pick<true, true>(x, ldx, w, we, N, K, y, ldy, M, act_c, st)

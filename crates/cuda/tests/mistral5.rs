@@ -397,7 +397,23 @@ fn skinny8_matches_bf16_bitwise() {
     quench6k_cuda::set_device(0).unwrap();
     let s = Stream::new().unwrap();
     let mut rng = Rng(0x7a3d_19c4_55e2_0b81);
-    for &(m, n, kk) in &[(1usize, 8usize, 128usize), (1, 64, 3072), (2, 200, 3072), (3, 136, 4096), (9, 336, 768), (4, 512, 3072)] {
+    // The last six: X over 52 KB (all of it in shared memory up to 70 KB, else staged with W per step: 6, 3 and
+    // 2 stages for up to 4, 8 and 16 rows).
+    let cases = [
+        (1usize, 8usize, 128usize),
+        (1, 64, 3072),
+        (2, 200, 3072),
+        (3, 136, 4096),
+        (9, 336, 768),
+        (4, 512, 3072),
+        (4, 136, 4096),
+        (4, 64, 12288),
+        (3, 8, 12288),
+        (6, 72, 6144),
+        (12, 40, 6144),
+        (16, 8, 3072),
+    ];
+    for &(m, n, kk) in &cases {
         let x: Vec<f32> = (0..m * kk).map(|_| rng.next() * (2f32).powi((rng.next() * 12.0) as i32)).collect();
         // E4M3 codes without NaN (0x7f / 0xff); exponents 2^-14 .. 2^-4.
         let codes: Vec<u8> = (0..n * kk).map(|_| ((rng.next().abs() * 127.0) as u8).min(0x7e) | if rng.next() < 0.0 { 0x80 } else { 0 }).collect();

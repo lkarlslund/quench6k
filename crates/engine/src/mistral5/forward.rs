@@ -346,7 +346,7 @@ fn fuse_on() -> bool {
 fn lin_act(f8: &F8Map, s: &Stream, ws: &Workspace, x: u64, ldx: usize, w: u64, y: u64, ldy: usize, m: usize, n: usize, kk: usize, c: f32) -> Result<()> {
     if fuse_on() && m <= SKINNY_ROWS && kk.is_multiple_of(64) {
         if let Some(&e) = f8.get(&w) {
-            if kk.is_multiple_of(128) && m * (kk + 8) * 4 <= 52 * 1024 {
+            if kk.is_multiple_of(128) {
                 return m5::skinny8_act(s, x, ldx, w, e, n, kk, y, ldy, m, ws.split, c);
             }
         } else {
@@ -366,7 +366,7 @@ fn lin(f8: &F8Map, s: &Stream, ws: &Workspace, x: u64, ldx: usize, w: u64, y: u6
     if m <= SKINNY_ROWS && kk.is_multiple_of(64) {
         // The same bits as the two GEMMs below, reading W once.
         if let Some(e) = mx {
-            if kk.is_multiple_of(128) && m * (kk + 8) * 4 <= 52 * 1024 {
+            if kk.is_multiple_of(128) {
                 return m5::skinny8(s, x, ldx, w, e, n, kk, y, ldy, m, ws.split);
             }
         } else {
@@ -551,8 +551,9 @@ impl Model {
                     Ffn::Moe(m) => {
                         let (lat, eh, ke) = (m5::LAT, m5::EH, m5::KE);
                         // The shared expert (on the FFN read) beside the routed path.
-                        // Only while every GEMM of both paths is a skinny one: the others share the split scratch.
-                        let skinny_fits = |kk: usize| t <= SKINNY_ROWS && t * (kk + 8) * 4 <= 52 * 1024;
+                        // Only while every GEMM of both paths is a skinny one (MXFP8, k a multiple of 128): the others
+                        // share the split scratch.
+                        let skinny_fits = |kk: usize| t <= SKINNY_ROWS && kk.is_multiple_of(128);
                         let overlap = overlap_on() && skinny_fits(d) && skinny_fits(eh) && skinny_fits(lat);
                         let shared = |s: &Stream| -> Result<()> {
                             op!(s, "moe.shared", {
