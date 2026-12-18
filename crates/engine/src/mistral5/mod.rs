@@ -368,6 +368,39 @@ fn bf16_to_f32(b: u16) -> f32 {
     f32::from_bits((b as u32) << 16)
 }
 
+/// E4M3 codes and E8M0 exponents of MXFP8-valued BF16 rows [n, k] (scales [n, k / 32]), or None when some value
+/// is not exactly code x scale.
+fn mxfp8_codes(w: &[u16], scale: &[f32], k: usize) -> Option<(Vec<u8>, Vec<u8>)> {
+    if !k.is_multiple_of(32) || scale.len() * 32 != w.len() {
+        return None;
+    }
+    let table: Vec<f32> = (0..=255u8).map(e4m3_value).collect();
+    let exps: Vec<u8> = scale.iter().map(|s| (s.to_bits() >> 23) as u8).collect();
+    let mut codes = vec![0u8; w.len()];
+    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(16);
+    let per = (w.len() / 32).div_ceil(threads).max(1) * 32;
+    let ok = std::thread::scope(|sc| {
+        let hs: Vec<_> = codes
+            .chunks_mut(per)
+            .zip(w.chunks(per))
+            .enumerate()
+            .map(|(ci, (o, src))| {
+                let table = &table;
+                sc.spawn(move || {
+                    o.iter_mut().zip(src).enumerate().all(|(j, (dst, &bits))| {
+                        let s = scale[(ci * per + j) / 32];
+                        let q = e4m3_code(bf16_to_f32(bits) / s);
+                        *dst = q;
+                        (table[q as usize] * s).to_bits() == (bits as u32) << 16
+                    })
+                })
+            })
+            .collect();
+        hs.into_iter().all(|h| h.join().unwrap_or(false))
+    });
+    ok.then_some((codes, exps))
+}
+
 /// MXFP8 weight quantization: BF16 master rows [n, k] with F32 scales [n, k / 32] -> E4M3(w / s) * s as BF16
 /// bits (exact: the value has at most 4 significant bits and s is a power of two). Errors on a scale that is
 /// not a positive power of two.
@@ -502,8 +535,13 @@ pub struct Block {
     pub ffn: Option<(Read, Write, Ffn)>,
 }
 
+/// Decode copies of MXFP8-valued BF16 matrices, by the BF16 matrix's address: (codes, exponents) packed by
+/// [`m5::mxfp8_pack`].
+pub type F8Map = std::collections::HashMap<u64, (u64, u64)>;
+
 pub struct Model {
     pub cfg: Config,
+    pub f8: F8Map,
     pub blocks: Vec<Block>,
     /// BF16 [vocab, D].
     pub embed: u64,
@@ -522,6 +560,7 @@ struct Loader<'a> {
     buffers: Vec<DeviceBuffer>,
     parts: Vec<(String, usize)>,
     read_bytes: usize,
+    f8: F8Map,
 }
 
 impl<'a> Loader<'a> {
@@ -603,8 +642,12 @@ impl<'a> Loader<'a> {
         mxfp8_weight(&w, &sc, k).with_context(|| base.to_string())
     }
 
-    /// Projections of the same input stacked row-wise into one BF16 matrix.
+    /// Projections of the same input stacked row-wise into one BF16 matrix. When every part is MXFP8-valued,
+    /// also a packed MXFP8 copy for the decode GEMM (the same bits at half the bytes).
     fn linear(&mut self, part: &str, parts: &[(&str, usize)], k: usize) -> Result<u64> {
+        let rows: usize = parts.iter().map(|p| p.1).sum();
+        let f8 = rows.is_multiple_of(8) && k.is_multiple_of(64) && parts.iter().all(|p| self.ck.tensors.contains_key(&format!("{}.qscale_weight", p.0)));
+        let f8_part = format!("{part} (decode MXFP8)");
         if self.s.is_none() {
             for &(base, n) in parts {
                 self.info(&format!("{base}.weight"), DType::BF16, &[n, k])?;
@@ -613,13 +656,27 @@ impl<'a> Loader<'a> {
                     self.info(&sname, DType::F32, &[n, k / 32])?;
                 }
             }
-            return self.alloc(part, parts.iter().map(|p| p.1).sum::<usize>() * k * 2);
+            if f8 {
+                self.alloc(&f8_part, rows * k + rows * k / 32)?;
+            }
+            return self.alloc(part, rows * k * 2);
         }
-        let mut all = Vec::with_capacity(parts.iter().map(|p| p.1).sum::<usize>() * k);
+        let mut all = Vec::with_capacity(rows * k);
+        let mut scales = Vec::new();
         for &(base, n) in parts {
             all.extend(self.rows(base, n, k)?);
+            if f8 {
+                scales.extend(self.f32s(&format!("{base}.qscale_weight"), n * k / 32)?);
+            }
         }
-        self.upload(part, &all)
+        let a = self.upload(part, &all)?;
+        if f8 && let Some((codes, exps)) = mxfp8_codes(&all, &scales, k) {
+            let (pw, pe) = m5::mxfp8_pack(&codes, &exps, rows, k);
+            let w = self.upload(&f8_part, &pw)?;
+            let e = self.upload(&f8_part, &pe)?;
+            self.f8.insert(a, (w, e));
+        }
+        Ok(a)
     }
 
     /// A large BF16 tensor uploaded in pieces.
@@ -719,7 +776,7 @@ impl Model {
         ensure!(cov.unknown.is_empty(), "checkpoint has {} tensors of no known part, e.g. {}", cov.unknown.len(), cov.unknown[0]);
         ensure!(cov.unused.is_empty(), "checkpoint has {} unused text tensors, e.g. {}", cov.unused.len(), cov.unused[0]);
         let dry = s.is_none();
-        let mut l = Loader { ck: &ck, s, buffers: Vec::new(), parts: Vec::new(), read_bytes: 0 };
+        let mut l = Loader { ck: &ck, s, buffers: Vec::new(), parts: Vec::new(), read_bytes: 0, f8: F8Map::new() };
         let d = m5::D;
         let mf = cfg.max_forget;
         let mut blocks = Vec::with_capacity(cfg.blocks.len());
@@ -824,12 +881,13 @@ impl Model {
         let device_bytes = l.parts.iter().map(|p| p.1).sum();
         let parts = std::mem::take(&mut l.parts);
         let buffers = std::mem::take(&mut l.buffers);
+        let f8 = std::mem::take(&mut l.f8);
         if dry {
             return Ok((cov, parts, None));
         }
         eprintln!("loaded in {:.1}s: {:.2} GiB on the device", t0.elapsed().as_secs_f64(), device_bytes as f64 / (1u64 << 30) as f64);
         let pc = parts.clone();
-        Ok((cov, pc, Some(Model { cfg, blocks, embed, head, readout, device_bytes, parts, _buffers: buffers })))
+        Ok((cov, pc, Some(Model { cfg, f8, blocks, embed, head, readout, device_bytes, parts, _buffers: buffers })))
     }
 }
 

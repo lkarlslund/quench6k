@@ -79,6 +79,7 @@ pub mod ffi {
         pub fn quench6k_m5_moe_combine(y: *const f32, ldy: c_int, pair_of: *const i32, wts: *const f32, t: c_int, acc: *mut f32, lda: c_int, st: Stream) -> Error;
         pub fn quench6k_m5_split(x: *const f32, ldx: c_int, rows: c_int, n: c_int, hi: *mut c_void, lo: *mut c_void, ldo: c_int, st: Stream) -> Error;
         pub fn quench6k_m5_skinny(x: *const f32, ldx: c_int, w: *const c_void, n: c_int, k: c_int, y: *mut f32, ldy: c_int, m: c_int, split: c_int, st: Stream) -> Error;
+        pub fn quench6k_m5_skinny8(x: *const f32, ldx: c_int, w: *const u8, we: *const u8, n: c_int, k: c_int, y: *mut f32, ldy: c_int, m: c_int, split: c_int, st: Stream) -> Error;
         pub fn quench6k_m5_mxfp4_decode(wc: *const u8, ws: *const u8, n: c_int, k: c_int, out: *mut f32, st: Stream) -> Error;
     }
 }
@@ -157,7 +158,6 @@ pub fn mxfp8_rows(s: &Stream, x: u64, ldx: usize, rows: usize, cols: usize, out:
 }
 
 /// E4M3 codes with one power-of-two scale (rounded up) per 128 values.
-#[allow(clippy::too_many_arguments)]
 /// `rowoff` (0: none): a device i32 added to the destination row (codes and scales).
 #[allow(clippy::too_many_arguments)]
 pub fn fp8_group(s: &Stream, x: u64, ldx: usize, rows: usize, cols: usize, codes: u64, ldc: usize, scales: u64, lds: usize, rowoff: u64) -> Result<()> {
@@ -344,6 +344,40 @@ pub fn skinny(s: &Stream, x: u64, ldx: usize, w: u64, n: usize, k: usize, y: u64
         unsafe { ffi::quench6k_m5_skinny(x as *const f32, ldx as c_int, w as *const c_void, n as c_int, k as c_int, y as *mut f32, ldy as c_int, m as c_int, split as c_int, s.raw()) },
         "m5_skinny",
     )
+}
+
+/// [`skinny`] with W as MXFP8 packed by [`mxfp8_pack`] (codes `w`, exponents `we`): the same bits as the BF16
+/// matrix the codes stand for, at about half the bytes. n % 8 == 0, k % 128 == 0, m (k + 8) x 4 <= 52 KiB.
+#[allow(clippy::too_many_arguments)]
+pub fn skinny8(s: &Stream, x: u64, ldx: usize, w: u64, we: u64, cols: usize, k: usize, y: u64, ldy: usize, m: usize, split: bool) -> Result<()> {
+    go!("m5_skinny8", ffi::quench6k_m5_skinny8(f(x), n(ldx), b(w), b(we), n(cols), n(k), fm(y), n(ldy), n(m), split as c_int, s.raw()))
+}
+
+/// Packs MXFP8 rows for [`skinny8`]: E4M3 `codes` [n, k] and E8M0 exponents `exps` [n, k / 32] to (codes in
+/// fragment order: per row and 64-k block, 4 x 16 B, the t-th holding k = 16 c + {2t, 2t + 1, 8 + 2t, 9 + 2t}
+/// for c = 0..4; exponents [k / 64, n, 2]).
+pub fn mxfp8_pack(codes: &[u8], exps: &[u8], n: usize, k: usize) -> (Vec<u8>, Vec<u8>) {
+    assert!(k.is_multiple_of(64) && codes.len() == n * k && exps.len() * 32 == n * k);
+    let mut w = vec![0u8; n * k];
+    let mut e = vec![0u8; n * k / 32];
+    for r in 0..n {
+        for blk in 0..k / 64 {
+            let src = &codes[r * k + blk * 64..][..64];
+            let dst = &mut w[r * k + blk * 64..][..64];
+            for t in 0..4 {
+                for c in 0..4 {
+                    let o = t * 16 + c * 4;
+                    dst[o] = src[16 * c + 2 * t];
+                    dst[o + 1] = src[16 * c + 2 * t + 1];
+                    dst[o + 2] = src[16 * c + 8 + 2 * t];
+                    dst[o + 3] = src[16 * c + 9 + 2 * t];
+                }
+            }
+            e[(blk * n + r) * 2] = exps[r * (k / 32) + 2 * blk];
+            e[(blk * n + r) * 2 + 1] = exps[r * (k / 32) + 2 * blk + 1];
+        }
+    }
+    (w, e)
 }
 
 /// The decode form of [`expert_gemm`] (the same bits) for `pairs` = T * KE pairs, a grid over the active

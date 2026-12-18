@@ -366,6 +366,39 @@ fn skinny_matches_split_gemm_bitwise() {
     }
 }
 
+/// The MXFP8 skinny GEMM gives the bits of the BF16 skinny GEMM on the BF16 matrix its codes stand for.
+#[test]
+fn skinny8_matches_bf16_bitwise() {
+    quench6k_cuda::set_device(0).unwrap();
+    let s = Stream::new().unwrap();
+    let mut rng = Rng(0x7a3d_19c4_55e2_0b81);
+    for &(m, n, kk) in &[(1usize, 8usize, 128usize), (1, 64, 3072), (2, 200, 3072), (3, 136, 4096), (9, 336, 768), (4, 512, 3072)] {
+        let x: Vec<f32> = (0..m * kk).map(|_| rng.next() * (2f32).powi((rng.next() * 12.0) as i32)).collect();
+        // E4M3 codes without NaN (0x7f / 0xff); exponents 2^-14 .. 2^-4.
+        let codes: Vec<u8> = (0..n * kk).map(|_| ((rng.next().abs() * 127.0) as u8).min(0x7e) | if rng.next() < 0.0 { 0x80 } else { 0 }).collect();
+        let exps: Vec<u8> = (0..n * kk / 32).map(|_| (113.0 + rng.next().abs() * 10.0) as u8).collect();
+        let w: Vec<u16> = (0..n * kk)
+            .map(|i| {
+                let v = e4m3(codes[i]) * f32::from_bits((exps[i / 32] as u32) << 23);
+                assert_eq!(v.to_bits() & 0xffff, 0);
+                (v.to_bits() >> 16) as u16
+            })
+            .collect();
+        let (pw, pe) = m5::mxfp8_pack(&codes, &exps, n, kk);
+        let (dx, dw, dpw, dpe) = (upload(&s, &x), upload(&s, &w), upload(&s, &pw), upload(&s, &pe));
+        let want = zeroed(m * n * 4);
+        let got = zeroed(m * n * 4);
+        for split in [true, false] {
+            m5::skinny(&s, dx.addr(), kk, dw.addr(), n, kk, want.addr(), n, m, split).unwrap();
+            m5::skinny8(&s, dx.addr(), kk, dpw.addr(), dpe.addr(), n, kk, got.addr(), n, m, split).unwrap();
+            let a = s.download::<u32>(want.addr(), m * n).unwrap();
+            let b = s.download::<u32>(got.addr(), m * n).unwrap();
+            let bad = (0..m * n).filter(|&i| a[i] != b[i]).count();
+            assert_eq!(bad, 0, "m {m} n {n} k {kk} split {split}: {bad} of {} differ", m * n);
+        }
+    }
+}
+
 /// BF16 bits of an f32 (round to nearest even).
 fn half_bits(v: f32) -> u16 {
     let b = v.to_bits();
@@ -380,7 +413,8 @@ fn skinny_bench() {
     let s = Stream::new().unwrap();
     let shapes = [(262144usize, 3072usize), (18528, 3072), (3072, 1536), (768, 3072), (3072, 4096), (4096, 3072), (3072, 12288), (18528, 3072)];
     for &(n, kk) in &shapes {
-        let copies = if n * kk * 2 > 400 << 20 { 1 } else { 4 };
+        // At least 600 MB of rotated copies (4 x L2) unless one copy is that big.
+        let copies = (600usize << 20).div_ceil(n * kk * 2).max(1);
         let ws: Vec<DeviceBuffer> = (0..copies).map(|_| zeroed(n * kk * 2)).collect();
         let x = zeroed(16 * kk * 4);
         let y = zeroed(16 * n * 4);
@@ -397,6 +431,20 @@ fn skinny_bench() {
             s.synchronize().unwrap();
             let us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
             println!("n {n:6} k {kk:5} split {split}: {us:8.1} us  {:6.0} GB/s", (n * kk * 2) as f64 / us / 1e3);
+        }
+        if n % 8 == 0 && n * kk < 100 << 20 {
+            // MXFP8 form: codes + exponents (zero exponents are fine for timing).
+            let w8: Vec<DeviceBuffer> = (0..copies).map(|_| zeroed(n * kk)).collect();
+            let e8: Vec<DeviceBuffer> = (0..copies).map(|_| zeroed(n * kk / 32)).collect();
+            let iters = 400;
+            s.synchronize().unwrap();
+            let t0 = std::time::Instant::now();
+            for i in 0..iters {
+                m5::skinny8(&s, x.addr(), kk, w8[i % copies].addr(), e8[i % copies].addr(), n, kk, y.addr(), n, 1, true).unwrap();
+            }
+            s.synchronize().unwrap();
+            let us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+            println!("n {n:6} k {kk:5} mxfp8     : {us:8.1} us  {:6.0} GB/s", (n * kk + n * kk / 32) as f64 / us / 1e3);
         }
     }
 }

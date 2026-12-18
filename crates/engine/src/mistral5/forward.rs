@@ -15,7 +15,7 @@ use quench6k_cuda::kernels::{self as k, WeightFormat};
 use quench6k_cuda::mistral5 as m5;
 use quench6k_cuda::{DeviceBuffer, Graph, Stream};
 
-use super::{Ffn, Mixer, MixerKind, Model};
+use super::{F8Map, Ffn, Mixer, MixerKind, Model};
 
 const F32: usize = 4;
 const BF: usize = 2;
@@ -301,6 +301,12 @@ const GRAPH_ROWS: usize = 16;
 const GRAPH_KEYS: usize = 4096;
 const MAX_GRAPHS: usize = 64;
 
+/// QUENCH6K_M5_F8=0: the BF16 matrices in the decode GEMMs too (the same bits).
+fn f8_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("QUENCH6K_M5_F8").map_or(true, |v| v != "0"))
+}
+
 fn graphs_on(ws: &Workspace) -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("QUENCH6K_M5_GRAPHS").map_or(true, |v| v != "0")) && !prof::on() && ws.dump.is_none()
@@ -309,9 +315,16 @@ fn graphs_on(ws: &Workspace) -> bool {
 /// Y [m, n] (FP32) = X [m, kk] (FP32) . W [n, kk]^T (BF16): X split into hi + lo BF16 (two GEMMs, about 16
 /// significant bits of the activation) or rounded to BF16 (`ws.split` false).
 #[allow(clippy::too_many_arguments)]
-fn lin(s: &Stream, ws: &Workspace, x: u64, ldx: usize, w: u64, y: u64, ldy: usize, m: usize, n: usize, kk: usize) -> Result<()> {
+fn lin(f8: &F8Map, s: &Stream, ws: &Workspace, x: u64, ldx: usize, w: u64, y: u64, ldy: usize, m: usize, n: usize, kk: usize) -> Result<()> {
     if m <= SKINNY_ROWS && kk.is_multiple_of(64) {
-        // The same bits as the two GEMMs below, reading W once.
+        // The same bits as the two GEMMs below, reading W once (as MXFP8 when the BF16 values are MXFP8 ones).
+        if let Some(&(c, e)) = f8.get(&w)
+            && kk.is_multiple_of(128)
+            && m * (kk + 8) * 4 <= 52 * 1024
+            && f8_on()
+        {
+            return m5::skinny8(s, x, ldx, c, e, n, kk, y, ldy, m, ws.split);
+        }
         return m5::skinny(s, x, ldx, w, n, kk, y, ldy, m, ws.split);
     }
     m5::split(s, x, ldx, m, kk, ws.xhi, if ws.split { ws.xlo } else { 0 }, kk)?;
@@ -381,17 +394,17 @@ impl Model {
                 Mixer::Gdp(g) => {
                     let (state, conv) = st.gdp[bi].unwrap();
                     let ld = m5::G_PROJ;
-                    op!(s, "gdp.proj", lin(s, ws, ws.a_f, d, g.proj, ws.proj, ld, t, ld, d))?;
+                    op!(s, "gdp.proj", lin(&self.f8, s, ws, ws.a_f, d, g.proj, ws.proj, ld, t, ld, d))?;
                     op!(s, "gdp.conv", m5::gdp_conv(s, ws.proj, ld, t, g.conv, conv, ws.conv))?;
                     op!(s, "gdp.scan", m5::gdp_scan(s, ws.conv, ws.proj, ld, g.a_log, g.dt_bias, state, t, ws.o, m5::GZ))?;
                     op!(s, "gdp.norm", m5::gdp_gated_norm(s, ws.o, m5::GZ, ws.proj + (m5::G_Z_COL * F32) as u64, ld, g.o_norm, eps, t, 0, ws.x_f))?;
-                    op!(s, "gdp.wo", lin(s, ws, ws.x_f, m5::GZ, g.wo, ws.y, d, t, d, m5::GZ))?;
+                    op!(s, "gdp.wo", lin(&self.f8, s, ws, ws.x_f, m5::GZ, g.wo, ws.y, d, t, d, m5::GZ))?;
                 }
                 Mixer::Dsa(a) => {
                     let (kv, kvs, ikc, iks) = st.kv[bi].unwrap();
                     let ld = m5::A_PROJ;
                     let col = |c: usize| ws.proj + (c * F32) as u64;
-                    op!(s, "dsa.proj", lin(s, ws, ws.a_f, d, a.proj, ws.proj, ld, t, ld, d))?;
+                    op!(s, "dsa.proj", lin(&self.f8, s, ws, ws.a_f, d, a.proj, ws.proj, ld, t, ld, d))?;
                     // Append K and V (FP8, a scale per 128) and the indexer keys (LayerNorm, FP8) to the cache.
                     op!(s, "dsa.kvq", {
                     // Rows from the device position.
@@ -402,7 +415,7 @@ impl Model {
                     // Indexer queries: LayerNorm(a) -> wq_b -> FP8 per head.
                     let iw = m5::IH * m5::ID;
                     m5::layernorm(s, ws.a_f, d, t, d, a.q_norm_w, a.q_norm_b, cfg.ieps, 0, d, ws.qin_f)?;
-                    lin(s, ws, ws.qin_f, d, a.wq_b, ws.iq, iw, t, iw, d)?;
+                    lin(&self.f8, s, ws, ws.qin_f, d, a.wq_b, ws.iq, iw, t, iw, d)?;
                     m5::fp8_group(s, ws.iq, iw, t, iw, ws.iqc, iw, ws.iqs, m5::IH, 0)?;
                     Ok::<(), anyhow::Error>(())
                     })?;
@@ -431,7 +444,7 @@ impl Model {
                     }
                     let aw = m5::AH * m5::AD;
                     op!(s, "dsa.attn", m5::attention(s, ws.proj, ld, kv, kvs, ws.sel, ws.cnt, cfg.topk, t, ws.att, aw, ws.att_part))?;
-                    op!(s, "dsa.wo", lin(s, ws, ws.att, aw, a.wo, ws.y, d, t, d, aw))?;
+                    op!(s, "dsa.wo", lin(&self.f8, s, ws, ws.att, aw, a.wo, ws.y, d, t, d, aw))?;
                 }
             }
             op!(s, "write", m5::write(s, ws.streams, t, &b.att_write.ret, &b.att_write.w, ws.y, 0, d))?;
@@ -441,9 +454,9 @@ impl Model {
                     Ffn::Dense(dn) => {
                         let h = cfg.hidden;
                         op!(s, "dense", {
-                            lin(s, ws, ws.f_f, d, dn.w1, ws.h, h, t, h, d)?;
+                            lin(&self.f8, s, ws, ws.f_f, d, dn.w1, ws.h, h, t, h, d)?;
                             m5::act(s, ws.h, h, t, h, cfg.clamp, 0, h, ws.h)?;
-                            lin(s, ws, ws.h, h, dn.w2, ws.y, d, t, d, h)
+                            lin(&self.f8, s, ws, ws.h, h, dn.w2, ws.y, d, t, d, h)
                         })?;
                         op!(s, "write", m5::write(s, ws.streams, t, &wr.ret, &wr.w, ws.y, 0, d))?;
                     }
@@ -451,7 +464,7 @@ impl Model {
                         let (lat, eh, ke) = (m5::LAT, m5::EH, m5::KE);
                         op!(s, "moe.router", m5::router(s, ws.u_f, d, m.gate, m.bias, cfg.routed_scale, t, ws.ids, ws.wts, ws.router_sk))?;
                         op!(s, "moe.down", {
-                            lin(s, ws, ws.u_f, d, m.down, ws.lat, lat, t, lat, d)?;
+                            lin(&self.f8, s, ws, ws.u_f, d, m.down, ws.lat, lat, t, lat, d)?;
                             m5::mxfp8_rows(s, ws.lat, lat, t, lat, ws.lat, lat)
                         })?;
                         op!(s, "moe.plan", m5::moe_plan(s, ws.ids, t, ws.offsets, ws.pair_tok, ws.pair_of))?;
@@ -473,13 +486,13 @@ impl Model {
                         op!(s, "moe.up", {
                             m5::moe_combine(s, ws.ey, lat, ws.pair_of, ws.wts, t, ws.acc, lat)?;
                             m5::rmsnorm(s, ws.acc, lat, t, lat, m.norm, eps, 0, lat, ws.acc_f)?;
-                            lin(s, ws, ws.acc_f, lat, m.up, ws.y, d, t, d, lat)
+                            lin(&self.f8, s, ws, ws.acc_f, lat, m.up, ws.y, d, t, d, lat)
                         })?;
                         // Shared expert on the FFN read.
                         op!(s, "moe.shared", {
-                            lin(s, ws, ws.f_f, d, m.sh1, ws.h, eh, t, eh, d)?;
+                            lin(&self.f8, s, ws, ws.f_f, d, m.sh1, ws.h, eh, t, eh, d)?;
                             m5::act(s, ws.h, eh, t, eh, cfg.clamp, 0, eh, ws.h)?;
-                            lin(s, ws, ws.h, eh, m.sh2, ws.y2, d, t, d, eh)
+                            lin(&self.f8, s, ws, ws.h, eh, m.sh2, ws.y2, d, t, d, eh)
                         })?;
                         op!(s, "write", m5::write(s, ws.streams, t, &wr.ret, &wr.w, ws.y, ws.y2, d))?;
                     }
