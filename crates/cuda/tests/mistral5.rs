@@ -526,3 +526,38 @@ fn e4m3(c: u8) -> f32 {
     let v = if e == 0 { m as f32 * 2f32.powi(-9) } else { (1.0 + m as f32 / 8.0) * 2f32.powi(e as i32 - 7) };
     if sgn == 1 { -v } else { v }
 }
+
+/// Decode attention timing: one row over 2048 of 65536 cached keys (several caches rotated so L2 is cold).
+#[test]
+#[ignore]
+fn attention_bench() {
+    quench6k_cuda::set_device(0).unwrap();
+    let s = Stream::new().unwrap();
+    let mut rng = Rng(0x5eed_a77e_0000_0001);
+    let (ah, ad, k) = (m5::AH, m5::AD, 2048usize);
+    let nkeys = 65536usize;
+    let ld = m5::A_PROJ;
+    let proj: Vec<f32> = (0..ld).map(|_| rng.next() * 4.0).collect();
+    let kv: Vec<u8> = (0..nkeys * 2 * ad).map(|_| ((rng.next().abs() * 126.0) as u8).min(0x7e)).collect();
+    let kvs: Vec<f32> = (0..nkeys * 4).map(|_| 2f32.powi((rng.next() * 3.0) as i32 - 5)).collect();
+    let mut sel: Vec<i32> = (0..nkeys as i32).step_by(nkeys / k).collect();
+    sel.truncate(k);
+    let cnt = vec![k as i32];
+    let caches: Vec<_> = (0..6).map(|_| upload(&s, &kv)).collect();
+    let (dp, dks, dsel, dcnt) = (upload(&s, &proj), upload(&s, &kvs), upload(&s, &sel), upload(&s, &cnt));
+    let part = zeroed(m5::attention_part_bytes(k));
+    let o = zeroed(ah * ad * 4);
+    let reps = 3000;
+    for round in 0..3 {
+        s.synchronize().unwrap();
+        let t0 = std::time::Instant::now();
+        for i in 0..reps {
+            m5::attention(&s, dp.addr(), ld, caches[i % caches.len()].addr(), dks.addr(), dsel.addr(), dcnt.addr(), k, 1, o.addr(), ah * ad, part.addr())
+                .unwrap();
+        }
+        s.synchronize().unwrap();
+        if round > 0 {
+            println!("decode attention k {k}: {:.1} us", t0.elapsed().as_secs_f64() / reps as f64 * 1e6);
+        }
+    }
+}

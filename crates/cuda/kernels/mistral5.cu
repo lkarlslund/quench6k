@@ -581,110 +581,151 @@ __global__ void __launch_bounds__(512) attention_scores_kernel(const float* __re
     float q[8];
 #pragma unroll
     for (int j = 0; j < 8; ++j) q[j] = qr[lane * 8 + j] * (1.0f / 16.0f);
-    const int* idx = sel + (size_t)r * k;
     const int grp = lane >> 4;
     const int cnt = min(32, n - i0);
-    float mine = 0.0f;
-#pragma unroll 4
-    for (int i = 0; i < cnt; ++i) {
-        const int s = idx[i0 + i];
-        const uint8_t* row = kv + (size_t)s * 2 * AD;
-        const float ksc = kvs[(size_t)s * 4 + grp];
-        const uint2 kb = *reinterpret_cast<const uint2*>(row + lane * 8);
-        const uint8_t* kk = reinterpret_cast<const uint8_t*>(&kb);
-        float d = 0.0f;
+    // Lane i fetches key i's index; then every key's 8 bytes of this lane and its scale are loaded at once.
+    const int myid = lane < cnt ? sel[(size_t)r * k + i0 + lane] : 0;
+    uint2 kb[32];
+    float ksc[32];
 #pragma unroll
-        for (int j = 0; j < 8; ++j) d = fmaf(q[j], e4m3_value(kk[j]) * ksc, d);
-        d = warp_sum_p(d);
-        if (lane == i) mine = d;
+    for (int i = 0; i < 32; ++i) {
+        const int s = __shfl_sync(0xffffffff, myid, i);
+        if (i < cnt) {
+            kb[i] = *reinterpret_cast<const uint2*>(kv + (size_t)s * 2 * AD + lane * 8);
+            ksc[i] = kvs[(size_t)s * 4 + grp];
+        }
+    }
+    float mine = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 32; ++i) {
+        if (i < cnt) {
+            const uint8_t* kk = reinterpret_cast<const uint8_t*>(&kb[i]);
+            float d = 0.0f;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) d = fmaf(q[j], e4m3_value(kk[j]) * ksc[i], d);
+            d = warp_sum_p(d);
+            if (lane == i) mine = d;
+        }
     }
     if (lane < cnt) sc[((size_t)r * AH + h) * k + i0 + lane] = mine;
 }
 
-constexpr int REC_S = 4;
+// Ring depth (tiles of 32 keys), threads (dims) per block, most keys of the decode path.
+constexpr int REC_S = 8, REC_T = 64, REC_KMAX = 2048;
 
 SQ_DEVICE void cp_async4(void* smem, const void* gmem, bool valid) {
     const unsigned a = static_cast<unsigned>(__cvta_generic_to_shared(smem));
     asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;\n" ::"r"(a), "l"(gmem), "r"(valid ? 4 : 0));
 }
 
-// Part 2: block (row, head) of AD threads: prefix max, corrections and probabilities into shared memory, then
-// thread d runs acc[d] = fmaf(p, v[d], acc[d] * corr) over the keys in order; l as in attention_kernel.
-__global__ void __launch_bounds__(AD) attention_rec_kernel(const uint8_t* __restrict__ kv, const float* __restrict__ kvs,
-                                                            const int* __restrict__ sel, const int* __restrict__ count, int k,
-                                                            const float* __restrict__ sc, float* out, int ldo) {
+// Part 2: block (row, head, quarter of the dims) of REC_T threads: prefix max, corrections and probabilities
+// into shared memory, then thread d runs acc[d] = fmaf(p, v[d], acc[d] * corr) over the keys in order; l as in
+// attention_kernel. Every block repeats the per-key part of its head (the same values in any split).
+__global__ void __launch_bounds__(REC_T) attention_rec_kernel(const uint8_t* __restrict__ kv, const float* __restrict__ kvs,
+                                                               const int* __restrict__ sel, const int* __restrict__ count, int k,
+                                                               const float* __restrict__ sc, float* out, int ldo) {
     pdl_launch_dependents();
     extern __shared__ __align__(16) float rec_smem[];  // corr [k], p [k], idx [k], V ring, scale ring
     float* cs = rec_smem;
     float* ps = rec_smem + k;
     int* ids = reinterpret_cast<int*>(rec_smem + 2 * k);
-    __shared__ float seg[AD];
-    const int r = blockIdx.x, h = blockIdx.y, tid = threadIdx.x;
+    __shared__ float seg[REC_T];
+    const int r = blockIdx.x, h = blockIdx.y, dq = blockIdx.z, tid = threadIdx.x;
     const int n = count[r];
     const float* d = sc + ((size_t)r * AH + h) * k;
-    // Prefix max: thread t owns keys [t * per, + per).
-    const int per = (n + AD - 1) / AD;
+    // Prefix max: thread t owns keys [t * per, + per) (per <= REC_PER: k <= REC_KMAX); its scores and indices
+    // are loaded at once.
+    constexpr int REC_PER = REC_KMAX / REC_T;
+    const int per = (n + REC_T - 1) / REC_T;
     const int b0 = min(n, tid * per), b1 = min(n, b0 + per);
+    float dv[REC_PER];
+    int iv[REC_PER];
     float m = -INFINITY;
-    for (int i = b0; i < b1; ++i) m = fmaxf(m, d[i]);
+#pragma unroll
+    for (int j = 0; j < REC_PER; ++j)
+        if (b0 + j < b1) {
+            dv[j] = d[b0 + j];
+            iv[j] = sel[(size_t)r * k + b0 + j];
+        }
+#pragma unroll
+    for (int j = 0; j < REC_PER; ++j)
+        if (b0 + j < b1) m = fmaxf(m, dv[j]);
     seg[tid] = m;
     __syncthreads();
     float before = -INFINITY;  // max over all earlier segments (exact in any order)
     for (int t = 0; t < tid; ++t) before = fmaxf(before, seg[t]);
     m = before;
-    for (int i = b0; i < b1; ++i) {
-        const float di = d[i];
-        const float mn = fmaxf(m, di);
-        cs[i] = expf(m - mn);
-        ps[i] = expf(di - mn);
-        ids[i] = sel[(size_t)r * k + i];
-        m = mn;
-    }
+#pragma unroll
+    for (int j = 0; j < REC_PER; ++j)
+        if (b0 + j < b1) {
+            const int i = b0 + j;
+            const float di = dv[j];
+            const float mn = fmaxf(m, di);
+            cs[i] = expf(m - mn);
+            ps[i] = expf(di - mn);
+            ids[i] = iv[j];
+            m = mn;
+        }
     __syncthreads();
-    // V rows and scales of 32 keys per tile through an REC_S-deep cp.async ring: 32 x 16 pieces of 16 B
-    // (2 per thread) and the 2 scales per key.
-    uint8_t* vring = reinterpret_cast<uint8_t*>(rec_smem + 3 * k);  // [REC_S][32][AD]
-    float* sring = rec_smem + 3 * k + REC_S * 32 * AD / 4;            // [REC_S][32][2]
+    // This block's REC_T bytes of the V rows and their scale, 32 keys per tile, through an REC_S-deep cp.async
+    // ring: 32 x (REC_T / 16) pieces of 16 B and one scale per key.
+    constexpr int PIECES = 32 * REC_T / 16;
+    uint8_t* vring = reinterpret_cast<uint8_t*>(rec_smem + 3 * k);  // [REC_S][32][REC_T]
+    float* sring = rec_smem + 3 * k + REC_S * 32 * REC_T / 4;         // [REC_S][32]
+    const int d0 = dq * REC_T;
     const int tiles = (n + 31) / 32;
     auto issue = [&](int tl) {
         const int slot = tl % REC_S;
         const bool ok = tl < tiles;
 #pragma unroll
-        for (int j = 0; j < 2; ++j) {
-            const int piece = tid + AD * j, key = piece >> 4, part = piece & 15;
+        for (int j = 0; j < PIECES / REC_T; ++j) {
+            const int piece = tid + REC_T * j, key = piece / (REC_T / 16), part = piece % (REC_T / 16);
             const int i = min(tl * 32 + key, n - 1);
             const int sidx = ok ? ids[i] : 0;
-            cp_async16(vring + ((size_t)slot * 32 + key) * AD + part * 16, kv + (size_t)sidx * 2 * AD + AD + part * 16, ok);
+            cp_async16(vring + ((size_t)slot * 32 + key) * REC_T + part * 16, kv + (size_t)sidx * 2 * AD + AD + d0 + part * 16, ok);
         }
-        if (tid < 64) {
-            const int key = tid >> 1, i = min(tl * 32 + key, n - 1);
+        if (tid < 32) {
+            const int i = min(tl * 32 + tid, n - 1);
             const int sidx = ok ? ids[i] : 0;
-            cp_async4(sring + ((size_t)slot * 32 + key) * 2 + (tid & 1), kvs + (size_t)sidx * 4 + 2 + (tid & 1), ok);
+            cp_async4(sring + (size_t)slot * 32 + tid, kvs + (size_t)sidx * 4 + 2 + d0 / 128, ok);
         }
         cp_async_commit();
     };
     for (int tl = 0; tl < REC_S - 1; ++tl) issue(tl);
-    const int grp = tid >> 7;
     float l = 0.0f, acc = 0.0f;
     for (int tl = 0; tl < tiles; ++tl) {
         cp_async_wait<REC_S - 2>();
         __syncthreads();
         issue(tl + REC_S - 1);
         const int slot = tl % REC_S, base = tl * 32, cnt = min(32, n - base);
-        const uint8_t* vt = vring + (size_t)slot * 32 * AD + tid;
-        const float* st = sring + (size_t)slot * 64 + grp;
-#pragma unroll 8
-        for (int j = 0; j < cnt; ++j) {
-            const float corr = cs[base + j], p = ps[base + j];
-            const float vsc = st[2 * j];
-            const float v = e4m3_value(vt[j * AD]);
-            l = l * corr + p;
-            acc = fmaf(p, v * vsc, acc * corr);
+        const uint8_t* vt = vring + (size_t)slot * 32 * REC_T + tid;
+        const float* st = sring + (size_t)slot * 32;
+        // All loads of the tile first (latency once per tile), then the dependent chain.
+        float cr[32], pp[32], vv[32];
+#pragma unroll
+        for (int j = 0; j < 32; ++j) {
+            cr[j] = cs[base + j];
+            pp[j] = ps[base + j];
+            vv[j] = e4m3_value(vt[j * REC_T]) * st[j];
+        }
+        if (cnt == 32) {
+#pragma unroll
+            for (int j = 0; j < 32; ++j) {
+                l = l * cr[j] + pp[j];
+                acc = fmaf(pp[j], vv[j], acc * cr[j]);
+            }
+        } else {
+#pragma unroll
+            for (int j = 0; j < 32; ++j)
+                if (j < cnt) {
+                    l = l * cr[j] + pp[j];
+                    acc = fmaf(pp[j], vv[j], acc * cr[j]);
+                }
         }
     }
     cp_async_wait<0>();
     const float inv = 1.0f / l;
-    out[(size_t)r * ldo + h * AD + tid] = acc * inv;
+    out[(size_t)r * ldo + h * AD + d0 + tid] = acc * inv;
 }
 
 // ---- MoE ----------------------------------------------------------------------------------------------------
@@ -1323,18 +1364,17 @@ cudaError_t quench6k_m5_select(const float* scores, long lds, int pos0, const in
 cudaError_t quench6k_m5_attention(const float* proj, int ld, int qcol, const uint8_t* kv, const float* kvs, const int* sel,
                                   const int* count, int k, int T, float* out, int ldo, float* part, int part_rows, cudaStream_t st) {
     if (T == 0) return cudaSuccess;
-    if (part && T <= part_rows) {
+    if (part && T <= part_rows && k <= REC_KMAX) {
         static bool attr = false;
-        const size_t ring = REC_S * 32 * (AD + 2 * sizeof(float));
+        const size_t ring = REC_S * 32 * (REC_T + sizeof(float));
         const size_t smem = 3 * (size_t)k * sizeof(float) + ring;
         if (!attr) {
-            const cudaError_t e = cudaFuncSetAttribute(attention_rec_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, 3 * 4096 * sizeof(float) + ring);
+            const cudaError_t e = cudaFuncSetAttribute(attention_rec_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, 3 * REC_KMAX * sizeof(float) + ring);
             if (e != cudaSuccess) return e;
             attr = true;
         }
-        if (k > 4096) return cudaErrorInvalidValue;
         attention_scores_kernel<<<dim3(T, (k + 31) / 32), 512, 0, st>>>(proj, ld, qcol, kv, kvs, sel, count, k, part);
-        M5_LAUNCH(attention_rec_kernel<<<dim3(T, AH), AD, smem, st>>>(kv, kvs, sel, count, k, part, out, ldo));
+        M5_LAUNCH(attention_rec_kernel<<<dim3(T, AH, AD / REC_T), REC_T, smem, st>>>(kv, kvs, sel, count, k, part, out, ldo));
     }
     M5_LAUNCH(attention_kernel<<<T, 512, 0, st>>>(proj, ld, qcol, kv, kvs, sel, count, k, out, ldo));
 }
