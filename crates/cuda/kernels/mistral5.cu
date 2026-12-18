@@ -799,30 +799,47 @@ __global__ void __launch_bounds__(32) router_topk_kernel(const float* __restrict
 // Groups the (token, slot) pairs by expert, tokens ascending within an expert: offsets [NE + 1], then the
 // number of active experts and their list ([NE + 1], [NE + 2, + count)), pair_tok [T * KE] (the pair's
 // token), pair_of [T * KE] (pair index of (t, slot)). One block of 512 threads.
-__global__ void __launch_bounds__(512) moe_plan_kernel(const int* __restrict__ ids, int T, int* offsets, int* pair_tok,
-                                                       int* pair_of) {
+__global__ void __launch_bounds__(NE) moe_plan_kernel(const int* __restrict__ ids, int T, int* offsets, int* pair_tok,
+                                                      int* pair_of) {
     pdl_launch_dependents();
-    __shared__ int cnt[NE];
-    const int e = threadIdx.x;
+    // Exclusive scans (integers: exact) of the per-expert counts and of the active flags: 16 warps of 32.
+    __shared__ int wsum[2][NE / 32];
+    const int e = threadIdx.x, lane = e & 31, warp = e >> 5;
     int c = 0;
     for (int i = 0; i < T * KE; ++i) c += ids[i] == e;
-    cnt[e] = c;
-    __syncthreads();
-    if (e == 0) {
-        int acc = 0;
-        for (int i = 0; i < NE; ++i) {
-            offsets[i] = acc;
-            acc += cnt[i];
+    const int act = c > 0;
+    int ic = c, ia = act;
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) {
+        const int uc = __shfl_up_sync(0xffffffff, ic, o), ua = __shfl_up_sync(0xffffffff, ia, o);
+        if (lane >= o) {
+            ic += uc;
+            ia += ua;
         }
-        offsets[NE] = acc;
-        // Active experts in index order: count at [NE + 1], list from [NE + 2].
-        int na = 0;
-        for (int i = 0; i < NE; ++i)
-            if (cnt[i]) offsets[NE + 2 + na++] = i;
-        offsets[NE + 1] = na;
+    }
+    if (lane == 31) {
+        wsum[0][warp] = ic;
+        wsum[1][warp] = ia;
     }
     __syncthreads();
-    int at = offsets[e];
+    int bc = 0, ba = 0;
+    for (int w = 0; w < warp; ++w) {
+        bc += wsum[0][w];
+        ba += wsum[1][w];
+    }
+    const int at0 = bc + ic - c, slot = ba + ia - act;
+    offsets[e] = at0;
+    if (e == NE - 1) {
+        offsets[NE] = at0 + c;
+        offsets[NE + 1] = slot + act;
+    }
+    // Active experts in index order from [NE + 2]; their (first pair, pairs) from [2 NE + 2].
+    if (act) {
+        offsets[NE + 2 + slot] = e;
+        offsets[2 * NE + 2 + 2 * slot] = at0;
+        offsets[2 * NE + 2 + 2 * slot + 1] = c;
+    }
+    int at = at0;
     for (int i = 0; i < T * KE; ++i)
         if (ids[i] == e) {
             pair_tok[at] = i / KE;
@@ -919,8 +936,17 @@ SQ_DEVICE float2 e2m1x2(uint32_t byte) {
 // thread and two pairs at a time; per output the same FP32 chain acc = fmaf(e2m1 * scale, x[k], acc) over k
 // ascending from 0, so the same bits. The pairs' x rows are staged in shared memory; the block streams its
 // 64 weight rows EG_U scale groups (128 B of codes per row) at a time through an EG_S-deep cp.async ring.
-constexpr int EG_U = 8, EG_S = 4, EG_ROWS = 64, EG_ROW = EG_U * 16 + 16;  // row padded: conflict-free LDS.128
+// Ring rows: EG_U x 16 B of codes, then the chunk's EG_U scale bytes (in the padding that keeps LDS.128 free of
+// bank conflicts).
+constexpr int EG_U = 8, EG_S = 4, EG_ROWS = 64, EG_ROW = EG_U * 16 + 16;
 
+SQ_DEVICE void cp_async8(void* smem, const void* gmem, bool valid) {
+    const unsigned a = static_cast<unsigned>(__cvta_generic_to_shared(smem));
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 8, %2;\n" ::"r"(a), "l"(gmem), "r"(valid ? 8 : 0));
+}
+
+// TWO false: one pair (acc1 untouched).
+template <bool TWO>
 SQ_DEVICE void eg_math(const uint4 (&c)[EG_U], const uint32_t (&sc)[EG_U], const float* xa, const float* xb, int k0, float& acc0,
                        float& acc1) {
 #pragma unroll
@@ -932,18 +958,22 @@ SQ_DEVICE void eg_math(const uint4 (&c)[EG_U], const uint32_t (&sc)[EG_U], const
             const int k = k0 + u * 32 + 8 * q;
             const float4 a0 = *reinterpret_cast<const float4*>(xa + k);
             const float4 a1 = *reinterpret_cast<const float4*>(xa + k + 4);
-            const float4 b0 = *reinterpret_cast<const float4*>(xb + k);
-            const float4 b1 = *reinterpret_cast<const float4*>(xb + k + 4);
             const float xa8[8] = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w};
-            const float xb8[8] = {b0.x, b0.y, b0.z, b0.w, b1.x, b1.y, b1.z, b1.w};
+            float xb8[8];
+            if (TWO) {
+                const float4 b0 = *reinterpret_cast<const float4*>(xb + k);
+                const float4 b1 = *reinterpret_cast<const float4*>(xb + k + 4);
+                xb8[0] = b0.x, xb8[1] = b0.y, xb8[2] = b0.z, xb8[3] = b0.w;
+                xb8[4] = b1.x, xb8[5] = b1.y, xb8[6] = b1.z, xb8[7] = b1.w;
+            }
 #pragma unroll
             for (int bi = 0; bi < 4; ++bi) {
                 const float2 w = e2m1x2((wd[q] >> (8 * bi)) & 0xffu);
                 const float w0 = w.x * s, w1 = w.y * s;
                 acc0 = fmaf(w0, xa8[2 * bi], acc0);
-                acc1 = fmaf(w0, xb8[2 * bi], acc1);
+                if (TWO) acc1 = fmaf(w0, xb8[2 * bi], acc1);
                 acc0 = fmaf(w1, xa8[2 * bi + 1], acc0);
-                acc1 = fmaf(w1, xb8[2 * bi + 1], acc1);
+                if (TWO) acc1 = fmaf(w1, xb8[2 * bi + 1], acc1);
             }
         }
     }
@@ -959,22 +989,25 @@ __global__ void __launch_bounds__(EG_ROWS) expert_gemv_kernel(const float* __res
     float* xs = reinterpret_cast<float*>(eg_smem);  // [2][K]
     uint8_t* ring = eg_smem + 2 * K * sizeof(float);  // [EG_S][EG_ROWS][EG_ROW]
     const int j = blockIdx.y;
-    if (j >= plan[NE + 1]) return;
-    const int e = plan[NE + 2 + j];
-    const int p0 = plan[e], np = plan[e + 1] - p0;
+    // Independent loads: the guard, the expert and its pairs.
+    const int na = plan[NE + 1], e = plan[NE + 2 + j];
+    const int p0 = plan[2 * NE + 2 + 2 * j], np = plan[2 * NE + 2 + 2 * j + 1];
+    if (j >= na) return;
     const int tid = threadIdx.x, n0 = blockIdx.x * EG_ROWS, n = n0 + tid;
     const uint8_t* wbase = wc + ((size_t)e * N + n0) * (K / 2);
     const uint8_t* scales = ws + ((size_t)e * N + n) * (K / 32);
     const int chunks = K / (32 * EG_U);
     // Chunk c: rows n0 .. + 64, bytes [c * 128, + 128) of each; 8 x 16 B per thread.
+    // Chunks past the end commit empty groups (the ring has min(EG_S, chunks) slots).
     auto issue = [&](int c) {
-        uint8_t* slot = ring + (c % EG_S) * (EG_ROWS * EG_ROW);
-        const bool ok = c < chunks;
-        const int cc = ok ? c : 0;
+        if (c < chunks) {
+            uint8_t* slot = ring + (c % EG_S) * (EG_ROWS * EG_ROW);
 #pragma unroll
-        for (int i = 0; i < EG_U; ++i) {
-            const int piece = tid + EG_ROWS * i, r = piece / EG_U, b = piece % EG_U;
-            cp_async16(slot + r * EG_ROW + b * 16, wbase + (size_t)r * (K / 2) + cc * (EG_U * 16) + b * 16, ok);
+            for (int i = 0; i < EG_U; ++i) {
+                const int piece = tid + EG_ROWS * i, r = piece / EG_U, b = piece % EG_U;
+                cp_async16(slot + r * EG_ROW + b * 16, wbase + (size_t)r * (K / 2) + c * (EG_U * 16) + b * 16, true);
+            }
+            cp_async8(slot + tid * EG_ROW + EG_U * 16, scales + c * EG_U, true);
         }
         cp_async_commit();
     };
@@ -989,7 +1022,7 @@ __global__ void __launch_bounds__(EG_ROWS) expert_gemv_kernel(const float* __res
             float4* x4 = reinterpret_cast<float4*>(xs);
             for (int i = tid; i < K / 4; i += EG_ROWS) {
                 x4[i] = xa[i];
-                x4[K / 4 + i] = xb[i];
+                if (two) x4[K / 4 + i] = xb[i];
             }
         }
         float acc0 = 0.0f, acc1 = 0.0f;
@@ -1000,12 +1033,16 @@ __global__ void __launch_bounds__(EG_ROWS) expert_gemv_kernel(const float* __res
             const uint8_t* row = ring + (c % EG_S) * (EG_ROWS * EG_ROW) + tid * EG_ROW;
             uint4 cw[EG_U];
             uint32_t sc[EG_U];
+            const uint2 sb = *reinterpret_cast<const uint2*>(row + EG_U * 16);
 #pragma unroll
             for (int u = 0; u < EG_U; ++u) {
                 cw[u] = *reinterpret_cast<const uint4*>(row + u * 16);
-                sc[u] = (uint32_t)scales[c * EG_U + u];
+                sc[u] = ((u < 4 ? sb.x : sb.y) >> (8 * (u & 3))) & 0xffu;
             }
-            eg_math(cw, sc, xs, xs + K, c * EG_U * 32, acc0, acc1);
+            if (two)
+                eg_math<true>(cw, sc, xs, xs + K, c * EG_U * 32, acc0, acc1);
+            else
+                eg_math<false>(cw, sc, xs, xs + K, c * EG_U * 32, acc0, acc1);
         }
         cp_async_wait<0>();
 #pragma unroll
@@ -1026,7 +1063,7 @@ template <int MODE>
 cudaError_t expert_gemv_launch(const float* x, int ldx, const int* pair_tok, const int* plan, int pairs, const uint8_t* wc,
                                const uint8_t* ws, int N, int K, float clamp_c, float* y, int ldy, cudaStream_t st) {
     constexpr int KMAX = 4096;
-    const size_t smem = 2 * (size_t)K * sizeof(float) + EG_S * EG_ROWS * EG_ROW;
+    const size_t smem = 2 * (size_t)K * sizeof(float) + min(EG_S, K / (32 * EG_U)) * EG_ROWS * EG_ROW;
     static bool attr = false;
     if (!attr) {
         const cudaError_t e = cudaFuncSetAttribute(expert_gemv_kernel<MODE>, cudaFuncAttributeMaxDynamicSharedMemorySize,
@@ -1388,7 +1425,7 @@ cudaError_t quench6k_m5_router(const float* u, int ldu, const void* gate, const 
 
 cudaError_t quench6k_m5_moe_plan(const int* ids, int T, int* offsets, int* pair_tok, int* pair_of, cudaStream_t st) {
     if (T == 0) return cudaSuccess;
-    M5_LAUNCH(moe_plan_kernel<<<1, 512, 0, st>>>(ids, T, offsets, pair_tok, pair_of));
+    M5_LAUNCH(moe_plan_kernel<<<1, NE, 0, st>>>(ids, T, offsets, pair_tok, pair_of));
 }
 
 cudaError_t quench6k_m5_expert_gemm(int mode, const float* x, int ldx, const int* pair_tok, const int* offsets,

@@ -276,13 +276,14 @@ pub fn router(s: &Stream, u: u64, ldu: usize, gate: u64, bias: u64, rscale: f32,
     go!("m5_router", ffi::quench6k_m5_router(f(u), n(ldu), p(gate), f(bias), rscale, n(t), im(ids), fm(wts), fm(sk), s.raw()))
 }
 
-/// Expert-grouping plan; `offsets` holds [`PLAN_LEN`] i32: [NE + 1] offsets, the active-expert count and list.
+/// Expert-grouping plan; `offsets` holds [`PLAN_LEN`] i32: [NE + 1] offsets, the active-expert count, the
+/// active experts (NE) and their (first pair, pairs) (2 NE).
 pub fn moe_plan(s: &Stream, ids: u64, t: usize, offsets: u64, pair_tok: u64, pair_of: u64) -> Result<()> {
     go!("m5_moe_plan", ffi::quench6k_m5_moe_plan(i(ids), n(t), im(offsets), im(pair_tok), im(pair_of), s.raw()))
 }
 
 /// Length (i32) of the plan buffer written by [`moe_plan`].
-pub const PLAN_LEN: usize = 2 * NE + 2;
+pub const PLAN_LEN: usize = 4 * NE + 2;
 
 /// Grouped MXFP4 expert GEMM. fc1 (`fc1` true): rows of x by pair_tok, output rounded to BF16 then
 /// relu(c tanh(y / c))^2; fc2: rows of x by pair, plain FP32.

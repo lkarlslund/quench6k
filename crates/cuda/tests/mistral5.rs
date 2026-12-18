@@ -415,32 +415,48 @@ fn expert_gemv_bench() {
     let x = zeroed(16 * eh * 4);
     let h = zeroed(16 * ke * eh * 4);
     let y = zeroed(16 * ke * lat * 4);
-    let plan = zeroed(m5::PLAN_LEN * 4);
-    let pair_tok = zeroed(16 * ke * 4);
-    let pair_of = zeroed(16 * ke * 4);
-    let mut it = 0usize;
-    for t in [1usize, 4] {
-        let iters = 200;
+    for t in [1usize, 4, 16] {
+        // 16 plans over different experts (rotated: the weights do not stay in L2).
+        let plans: Vec<_> = (0..16)
+            .map(|p| {
+                let ids: Vec<i32> = (0..t * ke).map(|j| ((p * 32 + j * 37 + 11) % ne) as i32).collect();
+                let d = upload(&s, &ids);
+                let (pl, pt, po) = (zeroed(m5::PLAN_LEN * 4), zeroed(16 * ke * 4), zeroed(16 * ke * 4));
+                m5::moe_plan(&s, d.addr(), t, pl.addr(), pt.addr(), po.addr()).unwrap();
+                s.synchronize().unwrap();
+                (pl, pt, po)
+            })
+            .collect();
+        let iters = 2000;
         let mut tm = [0f64; 2];
-        for i in 0..iters {
-            let ids: Vec<i32> = (0..t * ke).map(|j| ((it * 131 + j * 37 + i * 7) % ne) as i32).collect();
-            it += 1;
-            let d = upload(&s, &ids);
-            m5::moe_plan(&s, d.addr(), t, plan.addr(), pair_tok.addr(), pair_of.addr()).unwrap();
-            s.synchronize().unwrap();
-            let t0 = std::time::Instant::now();
-            m5::expert_gemv(&s, true, x.addr(), lat, pair_tok.addr(), plan.addr(), t * ke, w1c.addr(), w1s.addr(), eh, lat, 16.0, h.addr(), eh).unwrap();
-            s.synchronize().unwrap();
-            let t1 = std::time::Instant::now();
-            m5::expert_gemv(&s, false, h.addr(), eh, 0, plan.addr(), t * ke, w2c.addr(), w2s.addr(), lat, eh, 16.0, y.addr(), lat).unwrap();
-            s.synchronize().unwrap();
-            if i >= 10 {
-                tm[0] += (t1 - t0).as_secs_f64();
-                tm[1] += t1.elapsed().as_secs_f64();
+        for round in 0..2 {
+            for (f, slot) in tm.iter_mut().enumerate() {
+                s.synchronize().unwrap();
+                let t0 = std::time::Instant::now();
+                for i in 0..iters {
+                    let (pl, pt, _) = &plans[i % plans.len()];
+                    if f == 0 {
+                        m5::expert_gemv(&s, true, x.addr(), lat, pt.addr(), pl.addr(), t * ke, w1c.addr(), w1s.addr(), eh, lat, 16.0, h.addr(), eh).unwrap();
+                    } else {
+                        m5::expert_gemv(&s, false, h.addr(), eh, 0, pl.addr(), t * ke, w2c.addr(), w2s.addr(), lat, eh, 16.0, y.addr(), lat).unwrap();
+                    }
+                }
+                s.synchronize().unwrap();
+                if round == 1 {
+                    *slot = t0.elapsed().as_secs_f64() / iters as f64;
+                }
             }
         }
-        let n = (iters - 10) as f64;
-        println!("T {t}: fc1 {:.1} us, fc2 {:.1} us (incl. sync)", tm[0] * 1e6 / n, tm[1] * 1e6 / n);
+        // Weights bytes per call: KE x t experts (codes + scales), at most NE.
+        let ex = (t * ke).min(ne) as f64;
+        let gb = |n: usize, k: usize| ex * (n * k / 2 + n * k / 32) as f64 / 1e9;
+        println!(
+            "T {t}: fc1 {:.1} us ({:.0} GB/s), fc2 {:.1} us ({:.0} GB/s) back to back",
+            tm[0] * 1e6,
+            gb(eh, lat) / tm[0],
+            tm[1] * 1e6,
+            gb(lat, eh) / tm[1]
+        );
     }
 }
 
