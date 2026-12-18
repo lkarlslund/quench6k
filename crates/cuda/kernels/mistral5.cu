@@ -902,6 +902,49 @@ __global__ void __launch_bounds__(256) router_logits_kernel(const float* __restr
     }
 }
 
+// Many tokens: router_logits_kernel's arithmetic (the same bits) with a block of RT_E experts (one warp each)
+// over RT_T tokens, the gate values loaded once and each token's u row staged in shared memory (cp.async,
+// double-buffered) for all warps.
+constexpr int RT_E = 16, RT_T = 32;
+
+__global__ void __launch_bounds__(RT_E * 32) router_logits_tiled_kernel(const float* __restrict__ u, int ldu,
+                                                                        const __nv_bfloat16* __restrict__ gate,
+                                                                        const float* __restrict__ bias, int T, float* sk) {
+    const int lane = threadIdx.x & 31, e = blockIdx.x * RT_E + (threadIdx.x >> 5);
+    const __nv_bfloat16* g = gate + (size_t)e * D;
+    __nv_bfloat16 gv[D / 32];
+#pragma unroll
+    for (int i = 0; i < D / 32; ++i) gv[i] = g[lane + 32 * i];
+    pdl_wait();
+    pdl_launch_dependents();
+    __shared__ __align__(16) float xs[2][D];
+    const int t0 = blockIdx.y * RT_T, nt = min(RT_T, T - t0);
+    auto issue = [&](int tt) {
+        const float* src = u + (size_t)(t0 + tt) * ldu;
+        for (int i = threadIdx.x; i < D / 4; i += RT_E * 32) cp_async16(&xs[tt & 1][i * 4], src + i * 4, true);
+    };
+    issue(0);
+    cp_async_commit();
+    const float be = bias[e];
+    for (int tt = 0; tt < nt; ++tt) {
+        if (tt + 1 < nt) issue(tt + 1);
+        cp_async_commit();
+        cp_async_wait<1>();
+        __syncthreads();
+        const float* x = xs[tt & 1];
+        float d = 0.0f;
+#pragma unroll
+        for (int i = 0; i < D / 32; ++i) d = fmaf(x[lane + 32 * i], bf2f(gv[i]), d);
+        d = warp_sum_p(d);
+        if (lane == 0) {
+            const float sg = sigmoid_p(d);
+            sk[(size_t)(t0 + tt) * 2 * NE + e] = sg;
+            sk[(size_t)(t0 + tt) * 2 * NE + NE + e] = sg + be;
+        }
+        __syncthreads();
+    }
+}
+
 __global__ void __launch_bounds__(32) router_topk_kernel(const float* __restrict__ sk, float rscale, int* ids, float* wts) {
     pdl_wait();
     pdl_launch_dependents();
@@ -949,57 +992,102 @@ __global__ void __launch_bounds__(32) router_topk_kernel(const float* __restrict
     }
 }
 
-// Groups the (token, slot) pairs by expert, tokens ascending within an expert: offsets [NE + 1], then the
-// number of active experts and their list ([NE + 1], [NE + 2, + count)), pair_tok [T * KE] (the pair's
-// token), pair_of [T * KE] (pair index of (t, slot)). One block of 512 threads.
-__global__ void __launch_bounds__(NE) moe_plan_kernel(const int* __restrict__ ids, int T, int* offsets, int* pair_tok,
-                                                      int* pair_of) {
+// Groups the (token, slot) pairs by expert, tokens ascending within an expert. Plan (i32): offsets [NE + 1],
+// the number of active experts at [NE + 1], their list at [NE + 2, + count), their (first pair, pairs) at
+// [2 NE + 2 + 2 j], their first pair tile (XG_P pairs) at [4 NE + 2 + j] (the total at [4 NE + 2 + count]);
+// from [PLAN_HEAD], the per-chunk counts (scratch). pair_tok [T * KE] (the pair's token), pair_of [T * KE]
+// (pair index of (t, slot)). Three kernels: per chunk of PLAN_CH ids, each id's rank among the chunk's ids of
+// its expert and the chunk's counts; the scans (one block, integers: exact); the placement.
+constexpr int PLAN_CH = 256, PLAN_HEAD = 5 * NE + 3, XG_P = 32;
+
+__global__ void __launch_bounds__(PLAN_CH) moe_plan_count_kernel(const int* __restrict__ ids, int n, int* plan, int* pair_of) {
     pdl_wait();
     pdl_launch_dependents();
-    // Exclusive scans (integers: exact) of the per-expert counts and of the active flags: 16 warps of 32.
-    __shared__ int wsum[2][NE / 32];
+    __shared__ int wc[PLAN_CH / 32][NE];
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, c = blockIdx.x;
+    for (int i = tid; i < PLAN_CH / 32 * NE; i += PLAN_CH) (&wc[0][0])[i] = 0;
+    __syncthreads();
+    const int i = c * PLAN_CH + tid;
+    const int e = i < n ? ids[i] : NE + lane;  // out of range: a key of its own, never counted
+    const unsigned same = __match_any_sync(0xffffffffu, e);
+    const int rank = __popc(same & ((1u << lane) - 1u));
+    if (e < NE && rank == 0) wc[warp][e] = __popc(same);
+    __syncthreads();
+    if (i < n) {
+        int r = rank;
+        for (int w = 0; w < warp; ++w) r += wc[w][e];
+        pair_of[i] = r;
+    }
+    int* cnt = plan + PLAN_HEAD + (size_t)c * NE;
+    for (int ee = tid; ee < NE; ee += PLAN_CH) {
+        int t = 0;
+#pragma unroll
+        for (int w = 0; w < PLAN_CH / 32; ++w) t += wc[w][ee];
+        cnt[ee] = t;
+    }
+}
+
+__global__ void __launch_bounds__(NE) moe_plan_scan_kernel(int chunks, int* plan) {
+    pdl_wait();
+    pdl_launch_dependents();
+    // Exclusive scans of the per-expert counts, the active flags and the pair tiles: 16 warps of 32.
+    __shared__ int wsum[3][NE / 32];
     const int e = threadIdx.x, lane = e & 31, warp = e >> 5;
     int c = 0;
-    for (int i = 0; i < T * KE; ++i) c += ids[i] == e;
-    const int act = c > 0;
-    int ic = c, ia = act;
+    for (int ch = 0; ch < chunks; ++ch) {
+        int* p = plan + PLAN_HEAD + (size_t)ch * NE + e;
+        const int v = *p;
+        *p = c;
+        c += v;
+    }
+    const int act = c > 0, tiles = (c + XG_P - 1) / XG_P;
+    int ic = c, ia = act, it = tiles;
 #pragma unroll
     for (int o = 1; o < 32; o <<= 1) {
-        const int uc = __shfl_up_sync(0xffffffff, ic, o), ua = __shfl_up_sync(0xffffffff, ia, o);
+        const int uc = __shfl_up_sync(0xffffffff, ic, o), ua = __shfl_up_sync(0xffffffff, ia, o), ut = __shfl_up_sync(0xffffffff, it, o);
         if (lane >= o) {
             ic += uc;
             ia += ua;
+            it += ut;
         }
     }
     if (lane == 31) {
         wsum[0][warp] = ic;
         wsum[1][warp] = ia;
+        wsum[2][warp] = it;
     }
     __syncthreads();
-    int bc = 0, ba = 0;
+    int bc = 0, ba = 0, bt = 0;
     for (int w = 0; w < warp; ++w) {
         bc += wsum[0][w];
         ba += wsum[1][w];
+        bt += wsum[2][w];
     }
-    const int at0 = bc + ic - c, slot = ba + ia - act;
-    offsets[e] = at0;
+    const int at0 = bc + ic - c, slot = ba + ia - act, t0 = bt + it - tiles;
+    plan[e] = at0;
     if (e == NE - 1) {
-        offsets[NE] = at0 + c;
-        offsets[NE + 1] = slot + act;
+        plan[NE] = at0 + c;
+        plan[NE + 1] = slot + act;
+        plan[4 * NE + 2 + slot + act] = t0 + tiles;
     }
-    // Active experts in index order from [NE + 2]; their (first pair, pairs) from [2 NE + 2].
     if (act) {
-        offsets[NE + 2 + slot] = e;
-        offsets[2 * NE + 2 + 2 * slot] = at0;
-        offsets[2 * NE + 2 + 2 * slot + 1] = c;
+        plan[NE + 2 + slot] = e;
+        plan[2 * NE + 2 + 2 * slot] = at0;
+        plan[2 * NE + 2 + 2 * slot + 1] = c;
+        plan[4 * NE + 2 + slot] = t0;
     }
-    int at = at0;
-    for (int i = 0; i < T * KE; ++i)
-        if (ids[i] == e) {
-            pair_tok[at] = i / KE;
-            pair_of[i] = at;
-            ++at;
-        }
+}
+
+__global__ void __launch_bounds__(256) moe_plan_place_kernel(const int* __restrict__ ids, int n, const int* __restrict__ plan,
+                                                             int* pair_tok, int* pair_of) {
+    pdl_wait();
+    pdl_launch_dependents();
+    const int i = blockIdx.x * 256 + threadIdx.x;
+    if (i >= n) return;
+    const int e = ids[i];
+    const int at = plan[e] + plan[PLAN_HEAD + (size_t)(i / PLAN_CH) * NE + e] + pair_of[i];
+    pair_tok[at] = i / KE;
+    pair_of[i] = at;
 }
 
 // E2M1: exponent e (2 bits, bias 1), mantissa m (1 bit); e == 0 is the subnormal 0 / 0.5.
@@ -1020,13 +1108,14 @@ SQ_DEVICE float2 e2m1x2(uint32_t byte) {
 // one FP32 chain acc = fmaf(e2m1 * scale, x[k], acc) over k ascending from 0 (the bits of expert_gemv). W codes
 // [NE, N, K / 2] (even element in the low nibble), scales [NE, N, K / 32] E8M0. x rows: indexed by pair_tok
 // when set, else by pair. MODE 0 (fc1): y rounded to BF16, then relu(c tanh(y / c))^2 in FP32; MODE 1 (fc2):
-// plain FP32. Block = 128 rows of N x 32 pairs of one active expert (blockIdx.y indexes the plan's active list;
-// the block loops over the expert's pair tiles); 128 threads, each 8 rows x 4 pairs.
+// plain FP32. Block = 128 rows of N x one tile of up to XG_P pairs of one expert (blockIdx.y: the plan's tile
+// list, so long and short experts spread evenly); 128 threads, each 8 rows x 4 pairs.
 // Per 32-k step the W tile (decoded to FP32) and the X tile go to shared memory transposed ([k][n], [k][p]),
 // double-buffered, the next step's global loads in registers during the current step's FMAs.
-constexpr int XG_N = 128, XG_P = 32, XG_PP = XG_P + 4;
+constexpr int XG_PP = XG_P + 4;
 
-template <int MODE, int XG_K>
+// PPT pairs per thread (4: 128 rows of N per block, 8: 256), 8 rows per thread, 128 threads; k steps of XG_K.
+template <int MODE, int XG_K, int PPT>
 __global__ void __launch_bounds__(128) expert_tiled_kernel(const float* __restrict__ x, int ldx, const int* __restrict__ pair_tok,
                                                            const int* __restrict__ plan, const uint8_t* __restrict__ wc,
                                                            const uint8_t* __restrict__ ws, int N, int K, float clamp_c, float* y,
@@ -1034,109 +1123,122 @@ __global__ void __launch_bounds__(128) expert_tiled_kernel(const float* __restri
     pdl_wait();
     pdl_launch_dependents();
     static_assert(XG_K == 16 || XG_K == 32, "k step");
+    static_assert(PPT == 4 || PPT == 8, "pairs per thread");
+    constexpr int PG = XG_P / PPT, RG = 128 / PG, NT = RG * 8, WR = NT / 128;
     constexpr int XF = XG_K / 4;  // X floats per loader thread
-    __shared__ __align__(16) float Ws[2][XG_K][XG_N];
+    __shared__ __align__(16) float Ws[2][XG_K][NT];
     __shared__ __align__(16) float Xs[2][XG_K][XG_PP];
-    const int j = blockIdx.y;
-    if (j >= plan[NE + 1]) return;
-    const int e = plan[NE + 2 + j];
-    const int p0 = plan[2 * NE + 2 + 2 * j], np = plan[2 * NE + 2 + 2 * j + 1];
-    const int tid = threadIdx.x, n0 = blockIdx.x * XG_N;
-    const int rg = tid & 15, pg = tid >> 4;  // rows rg * 8 .. + 8, pairs pg * 4 .. + 4
-    // Loaders: W row tid (XG_K / 2 bytes of codes and their scale); X pair tid / 4, XF k at (tid % 4) * XF.
+    // blockIdx.y: a pair tile of the plan's list; its active expert j by binary search of the tile starts.
+    const int count = plan[NE + 1], g = blockIdx.y;
+    if (g >= plan[4 * NE + 2 + count]) return;
+    int lo = 0, hi = count - 1;
+    while (lo < hi) {
+        const int mid = (lo + hi + 1) >> 1;
+        if (plan[4 * NE + 2 + mid] <= g) lo = mid;
+        else hi = mid - 1;
+    }
+    const int j = lo, e = plan[NE + 2 + j];
+    const int p0 = plan[2 * NE + 2 + 2 * j] + (g - plan[4 * NE + 2 + j]) * XG_P;
+    const int npt = min(XG_P, plan[2 * NE + 2 + 2 * j + 1] - (g - plan[4 * NE + 2 + j]) * XG_P);
+    const int tid = threadIdx.x, n0 = blockIdx.x * NT;
+    const int rg = tid % RG, pg = tid / RG;  // rows rg * 8 .. + 8, pairs pg * PPT .. + PPT
+    // Loaders: W rows tid + 128 r (XG_K / 2 bytes of codes and their scale); X pair tid / 4, XF k at (tid % 4) * XF.
     const uint8_t* wrow = wc + ((size_t)e * N + n0 + tid) * (K / 2);
     const uint8_t* srow = ws + ((size_t)e * N + n0 + tid) * (K / 32);
     const int xp = tid >> 2, xk = (tid & 3) * XF;
     const int steps = K / XG_K;
-    for (int pt = 0; pt < np; pt += XG_P) {
-        const int npt = min(XG_P, np - pt);
-        const bool xv = xp < npt;
-        const float* xrow = x + (xv ? (size_t)(pair_tok ? pair_tok[p0 + pt + xp] : p0 + pt + xp) * ldx : 0) + xk;
-        uint32_t wd[XG_K / 8];
-        uint32_t wsc;
-        float4 xq[XF / 4];
-        auto load = [&](int st) {
-            if constexpr (XG_K == 32) {
-                const uint4 q = *reinterpret_cast<const uint4*>(wrow + st * 16);
-                wd[0] = q.x, wd[1] = q.y, wd[2] = q.z, wd[3] = q.w;
-            } else {
-                const uint2 q = *reinterpret_cast<const uint2*>(wrow + st * 8);
-                wd[0] = q.x, wd[1] = q.y;
-            }
-            wsc = srow[st * XG_K / 32];
-            const float4 z = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    const bool xv = xp < npt;
+    const float* xrow = x + (xv ? (size_t)(pair_tok ? pair_tok[p0 + xp] : p0 + xp) * ldx : 0) + xk;
+    uint32_t wd[WR][XG_K / 8];
+    uint32_t wsc[WR];
+    float4 xq[XF / 4];
+    auto load = [&](int st) {
 #pragma unroll
-            for (int i = 0; i < XF / 4; ++i) xq[i] = xv ? *reinterpret_cast<const float4*>(xrow + st * XG_K + 4 * i) : z;
-        };
-        auto store = [&](int b) {
-            const float sc = __uint_as_float(wsc << 23);
+        for (int r = 0; r < WR; ++r) {
+            const uint8_t* wr = wrow + (size_t)r * 128 * (K / 2);
+            if constexpr (XG_K == 32) {
+                const uint4 q = *reinterpret_cast<const uint4*>(wr + st * 16);
+                wd[r][0] = q.x, wd[r][1] = q.y, wd[r][2] = q.z, wd[r][3] = q.w;
+            } else {
+                const uint2 q = *reinterpret_cast<const uint2*>(wr + st * 8);
+                wd[r][0] = q.x, wd[r][1] = q.y;
+            }
+            wsc[r] = srow[(size_t)r * 128 * (K / 32) + st * XG_K / 32];
+        }
+        const float4 z = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+#pragma unroll
+        for (int i = 0; i < XF / 4; ++i) xq[i] = xv ? *reinterpret_cast<const float4*>(xrow + st * XG_K + 4 * i) : z;
+    };
+    auto store = [&](int b) {
+#pragma unroll
+        for (int r = 0; r < WR; ++r) {
+            const float sc = __uint_as_float(wsc[r] << 23);
 #pragma unroll
             for (int q = 0; q < XG_K / 8; ++q)
 #pragma unroll
                 for (int bi = 0; bi < 4; ++bi) {
-                    const float2 w = e2m1x2((wd[q] >> (8 * bi)) & 0xffu);
-                    Ws[b][q * 8 + 2 * bi][tid] = w.x * sc;
-                    Ws[b][q * 8 + 2 * bi + 1][tid] = w.y * sc;
+                    const float2 w = e2m1x2((wd[r][q] >> (8 * bi)) & 0xffu);
+                    Ws[b][q * 8 + 2 * bi][tid + 128 * r] = w.x * sc;
+                    Ws[b][q * 8 + 2 * bi + 1][tid + 128 * r] = w.y * sc;
                 }
+        }
 #pragma unroll
-            for (int i = 0; i < XF / 4; ++i) {
-                Xs[b][xk + 4 * i][xp] = xq[i].x;
-                Xs[b][xk + 4 * i + 1][xp] = xq[i].y;
-                Xs[b][xk + 4 * i + 2][xp] = xq[i].z;
-                Xs[b][xk + 4 * i + 3][xp] = xq[i].w;
-            }
-        };
-        float acc[8][4];
+        for (int i = 0; i < XF / 4; ++i) {
+            Xs[b][xk + 4 * i][xp] = xq[i].x;
+            Xs[b][xk + 4 * i + 1][xp] = xq[i].y;
+            Xs[b][xk + 4 * i + 2][xp] = xq[i].z;
+            Xs[b][xk + 4 * i + 3][xp] = xq[i].w;
+        }
+    };
+    float acc[8][PPT];
 #pragma unroll
-        for (int r = 0; r < 8; ++r)
+    for (int r = 0; r < 8; ++r)
 #pragma unroll
-            for (int c = 0; c < 4; ++c) acc[r][c] = 0.0f;
-        if (pt) __syncthreads();
-        load(0);
-        store(0);
-        __syncthreads();
-        for (int st = 0; st < steps; ++st) {
-            const int b = st & 1;
-            if (st + 1 < steps) load(st + 1);
+        for (int c = 0; c < PPT; ++c) acc[r][c] = 0.0f;
+    load(0);
+    store(0);
+    __syncthreads();
+    for (int st = 0; st < steps; ++st) {
+        const int b = st & 1;
+        if (st + 1 < steps) load(st + 1);
 #pragma unroll 4
-            for (int k = 0; k < XG_K; ++k) {
-                const float4 w0 = *reinterpret_cast<const float4*>(&Ws[b][k][rg * 8]);
-                const float4 w1 = *reinterpret_cast<const float4*>(&Ws[b][k][rg * 8 + 4]);
-                const float4 xq = *reinterpret_cast<const float4*>(&Xs[b][k][pg * 4]);
-                const float wv[8] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w};
-                const float xv4[4] = {xq.x, xq.y, xq.z, xq.w};
+        for (int k = 0; k < XG_K; ++k) {
+            const float4 w0 = *reinterpret_cast<const float4*>(&Ws[b][k][rg * 8]);
+            const float4 w1 = *reinterpret_cast<const float4*>(&Ws[b][k][rg * 8 + 4]);
+            float xv8[PPT];
 #pragma unroll
-                for (int r = 0; r < 8; ++r)
+            for (int c = 0; c < PPT; c += 4) *reinterpret_cast<float4*>(xv8 + c) = *reinterpret_cast<const float4*>(&Xs[b][k][pg * PPT + c]);
+            const float wv[8] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w};
 #pragma unroll
-                    for (int c = 0; c < 4; ++c) acc[r][c] = fmaf(wv[r], xv4[c], acc[r][c]);
-            }
-            if (st + 1 < steps) store(b ^ 1);
-            __syncthreads();
+            for (int r = 0; r < 8; ++r)
+#pragma unroll
+                for (int c = 0; c < PPT; ++c) acc[r][c] = fmaf(wv[r], xv8[c], acc[r][c]);
         }
+        if (st + 1 < steps) store(b ^ 1);
+        __syncthreads();
+    }
 #pragma unroll
-        for (int c = 0; c < 4; ++c) {
-            const int pp = pg * 4 + c;
-            if (pp >= npt) continue;
-            float* yr = y + (size_t)(p0 + pt + pp) * ldy + n0 + rg * 8;
-            float o[8];
+    for (int c = 0; c < PPT; ++c) {
+        const int pp = pg * PPT + c;
+        if (pp >= npt) continue;
+        float* yr = y + (size_t)(p0 + pp) * ldy + n0 + rg * 8;
+        float o[8];
 #pragma unroll
-            for (int r = 0; r < 8; ++r) {
-                float v = acc[r][c];
-                if (MODE == 0) {
-                    v = __bfloat162float(__float2bfloat16_rn(v));
-                    const float a = fmaxf(clamp_c * tanhf(v / clamp_c), 0.0f);
-                    v = a * a;
-                }
-                o[r] = v;
+        for (int r = 0; r < 8; ++r) {
+            float v = acc[r][c];
+            if (MODE == 0) {
+                v = __bfloat162float(__float2bfloat16_rn(v));
+                const float a = fmaxf(clamp_c * tanhf(v / clamp_c), 0.0f);
+                v = a * a;
             }
-            *reinterpret_cast<float4*>(yr) = make_float4(o[0], o[1], o[2], o[3]);
-            *reinterpret_cast<float4*>(yr + 4) = make_float4(o[4], o[5], o[6], o[7]);
+            o[r] = v;
         }
+        *reinterpret_cast<float4*>(yr) = make_float4(o[0], o[1], o[2], o[3]);
+        *reinterpret_cast<float4*>(yr + 4) = make_float4(o[4], o[5], o[6], o[7]);
     }
 }
 
-
-// Decode form of expert_gemm_kernel for few pairs: block (64 rows of N, active expert blockIdx.y), one row per
+// Decode form of expert_tiled_kernel for few pairs: block (64 rows of N, active expert blockIdx.y), one row per
 // thread and two pairs at a time; per output the same FP32 chain acc = fmaf(e2m1 * scale, x[k], acc) over k
 // ascending from 0, so the same bits. The pairs' x rows are staged in shared memory; the block streams its
 // 64 weight rows EG_U scale groups (128 B of codes per row) at a time through an EG_S-deep cp.async ring.
@@ -1706,24 +1808,40 @@ cudaError_t quench6k_m5_attention(const float* proj, int ld, int qcol, const uin
 cudaError_t quench6k_m5_router(const float* u, int ldu, const void* gate, const float* bias, float rscale, int T, int* ids,
                                float* wts, float* sk, cudaStream_t st) {
     if (T == 0) return cudaSuccess;
-    if (const cudaError_t e = sq_launch(router_logits_kernel, dim3(NE / 8, T), 256, 0, st, u, ldu, (const __nv_bfloat16*)gate, bias, sk); e != cudaSuccess) return e;
+    if (T >= RT_T && ldu % 4 == 0 && (uintptr_t)u % 16 == 0)
+        SQ_CHECK_LAUNCH(sq_launch(router_logits_tiled_kernel, dim3(NE / RT_E, (T + RT_T - 1) / RT_T), RT_E * 32, 0, st, u, ldu,
+                                  (const __nv_bfloat16*)gate, bias, T, sk));
+    else if (const cudaError_t e = sq_launch(router_logits_kernel, dim3(NE / 8, T), 256, 0, st, u, ldu, (const __nv_bfloat16*)gate, bias, sk); e != cudaSuccess) return e;
     M5_LAUNCH(sq_launch(router_topk_kernel, T, 32, 0, st, sk, rscale, ids, wts));
 }
 
-cudaError_t quench6k_m5_moe_plan(const int* ids, int T, int* offsets, int* pair_tok, int* pair_of, cudaStream_t st) {
+cudaError_t quench6k_m5_moe_plan(const int* ids, int T, int* plan, int* pair_tok, int* pair_of, cudaStream_t st) {
     if (T == 0) return cudaSuccess;
-    M5_LAUNCH(sq_launch(moe_plan_kernel, 1, NE, 0, st, ids, T, offsets, pair_tok, pair_of));
+    const int n = T * KE, chunks = (n + PLAN_CH - 1) / PLAN_CH;
+    SQ_CHECK_LAUNCH(sq_launch(moe_plan_count_kernel, chunks, PLAN_CH, 0, st, ids, n, plan, pair_of));
+    SQ_CHECK_LAUNCH(sq_launch(moe_plan_scan_kernel, 1, NE, 0, st, chunks, plan));
+    M5_LAUNCH(sq_launch(moe_plan_place_kernel, (n + 255) / 256, 256, 0, st, ids, n, (const int*)plan, pair_tok, pair_of));
 }
 
-cudaError_t quench6k_m5_expert_gemm(int mode, const float* x, int ldx, const int* pair_tok, const int* offsets,
+int quench6k_m5_plan_len(int T) { return PLAN_HEAD + (T * KE + PLAN_CH - 1) / PLAN_CH * NE; }
+
+cudaError_t quench6k_m5_expert_gemm(int mode, const float* x, int ldx, const int* pair_tok, const int* offsets, int pairs,
                                     const uint8_t* wc, const uint8_t* ws, int N, int K, float clamp_c, float* y, int ldy,
                                     cudaStream_t st) {
-    if (N % XG_N == 0 && K % 32 == 0 && ldx % 4 == 0 && ldy % 4 == 0 && (uintptr_t)x % 16 == 0 && (uintptr_t)y % 16 == 0) {
-        // k steps of 16 for fc1 (K = 768), 32 for fc2 (K = 4096): the faster of each (the same bits).
-        dim3 grid(N / XG_N, NE);
+    if (pairs == 0) return cudaSuccess;
+    if (N % 128 == 0 && K % 32 == 0 && ldx % 4 == 0 && ldy % 4 == 0 && (uintptr_t)x % 16 == 0 && (uintptr_t)y % 16 == 0) {
+        // The same bits for every tile shape and k step. Grid y: the
+        // most pair tiles `pairs` pairs can make (every active expert has a partial tile at most).
+        const unsigned tiles = pairs / XG_P + min(pairs, NE);
+        // 256-row tiles (8 pairs per thread) when N allows: ~9% faster than 128 rows.
+        if (N % 256 == 0) {
+            if (mode == 0)
+                M5_LAUNCH(sq_launch(expert_tiled_kernel<0, 16, 8>, dim3(N / 256, tiles), 128, 0, st, x, ldx, pair_tok, offsets, wc, ws, N, K, clamp_c, y, ldy));
+            M5_LAUNCH(sq_launch(expert_tiled_kernel<1, 16, 8>, dim3(N / 256, tiles), 128, 0, st, x, ldx, pair_tok, offsets, wc, ws, N, K, clamp_c, y, ldy));
+        }
         if (mode == 0)
-            M5_LAUNCH(sq_launch(expert_tiled_kernel<0, 16>, grid, 128, 0, st, x, ldx, pair_tok, offsets, wc, ws, N, K, clamp_c, y, ldy));
-        M5_LAUNCH(sq_launch(expert_tiled_kernel<1, 32>, grid, 128, 0, st, x, ldx, pair_tok, offsets, wc, ws, N, K, clamp_c, y, ldy));
+            M5_LAUNCH(sq_launch(expert_tiled_kernel<0, 16, 4>, dim3(N / 128, tiles), 128, 0, st, x, ldx, pair_tok, offsets, wc, ws, N, K, clamp_c, y, ldy));
+        M5_LAUNCH(sq_launch(expert_tiled_kernel<1, 32, 4>, dim3(N / 128, tiles), 128, 0, st, x, ldx, pair_tok, offsets, wc, ws, N, K, clamp_c, y, ldy));
     }
     return cudaErrorInvalidValue;
 }

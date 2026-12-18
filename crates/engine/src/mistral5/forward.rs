@@ -270,7 +270,7 @@ impl Workspace {
             att: alloc(c * m5::AH * m5::AD * F32)?,
             ids: alloc(c * m5::KE * 4)?,
             wts: alloc(c * m5::KE * F32)?,
-            offsets: alloc(m5::PLAN_LEN * 4)?,
+            offsets: alloc(m5::plan_len(c) * 4)?,
             pair_tok: alloc(c * m5::KE * 4)?,
             pair_of: alloc(c * m5::KE * 4)?,
             lat: alloc(c * m5::LAT * F32)?,
@@ -483,14 +483,14 @@ impl Model {
                         op!(s, "moe.fc1", if gemv {
                             m5::expert_gemv(s, true, ws.lat, lat, ws.pair_tok, ws.offsets, t * ke, m.w1c, m.w1s, eh, lat, cfg.clamp, ws.eh, eh)
                         } else {
-                            m5::expert_gemm(s, true, ws.lat, lat, ws.pair_tok, ws.offsets, m.w1c, m.w1s, eh, lat, cfg.clamp, ws.eh, eh)
+                            m5::expert_gemm(s, true, ws.lat, lat, ws.pair_tok, ws.offsets, t * ke, m.w1c, m.w1s, eh, lat, cfg.clamp, ws.eh, eh)
                         })?;
                         op!(s, "moe.fc2", {
                             m5::mxfp8_rows(s, ws.eh, eh, t * ke, eh, ws.eh, eh)?;
                             if gemv {
                                 m5::expert_gemv(s, false, ws.eh, eh, 0, ws.offsets, t * ke, m.w2c, m.w2s, lat, eh, cfg.clamp, ws.ey, lat)
                             } else {
-                                m5::expert_gemm(s, false, ws.eh, eh, 0, ws.offsets, m.w2c, m.w2s, lat, eh, cfg.clamp, ws.ey, lat)
+                                m5::expert_gemm(s, false, ws.eh, eh, 0, ws.offsets, t * ke, m.w2c, m.w2s, lat, eh, cfg.clamp, ws.ey, lat)
                             }
                         })?;
                         op!(s, "moe.up", {

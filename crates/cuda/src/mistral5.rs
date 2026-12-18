@@ -74,7 +74,8 @@ pub mod ffi {
         pub fn quench6k_m5_attention(proj: *const f32, ld: c_int, qcol: c_int, kv: *const u8, kvs: *const f32, sel: *const i32, count: *const i32, k: c_int, t: c_int, out: *mut f32, ldo: c_int, part: *mut f32, part_rows: c_int, st: Stream) -> Error;
         pub fn quench6k_m5_router(u: *const f32, ldu: c_int, gate: *const c_void, bias: *const f32, rscale: f32, t: c_int, ids: *mut i32, wts: *mut f32, sk: *mut f32, st: Stream) -> Error;
         pub fn quench6k_m5_moe_plan(ids: *const i32, t: c_int, offsets: *mut i32, pair_tok: *mut i32, pair_of: *mut i32, st: Stream) -> Error;
-        pub fn quench6k_m5_expert_gemm(mode: c_int, x: *const f32, ldx: c_int, pair_tok: *const i32, offsets: *const i32, wc: *const u8, ws: *const u8, n: c_int, k: c_int, clamp_c: f32, y: *mut f32, ldy: c_int, st: Stream) -> Error;
+        pub fn quench6k_m5_plan_len(t: c_int) -> c_int;
+        pub fn quench6k_m5_expert_gemm(mode: c_int, x: *const f32, ldx: c_int, pair_tok: *const i32, offsets: *const i32, pairs: c_int, wc: *const u8, ws: *const u8, n: c_int, k: c_int, clamp_c: f32, y: *mut f32, ldy: c_int, st: Stream) -> Error;
         pub fn quench6k_m5_expert_gemv(mode: c_int, x: *const f32, ldx: c_int, pair_tok: *const i32, plan: *const i32, pairs: c_int, wc: *const u8, ws: *const u8, n: c_int, k: c_int, clamp_c: f32, y: *mut f32, ldy: c_int, st: Stream) -> Error;
         pub fn quench6k_m5_moe_combine(y: *const f32, ldy: c_int, pair_of: *const i32, wts: *const f32, t: c_int, acc: *mut f32, lda: c_int, st: Stream) -> Error;
         pub fn quench6k_m5_split(x: *const f32, ldx: c_int, rows: c_int, n: c_int, hi: *mut c_void, lo: *mut c_void, ldo: c_int, st: Stream) -> Error;
@@ -276,17 +277,19 @@ pub fn router(s: &Stream, u: u64, ldu: usize, gate: u64, bias: u64, rscale: f32,
     go!("m5_router", ffi::quench6k_m5_router(f(u), n(ldu), p(gate), f(bias), rscale, n(t), im(ids), fm(wts), fm(sk), s.raw()))
 }
 
-/// Expert-grouping plan; `offsets` holds [`PLAN_LEN`] i32: [NE + 1] offsets, the active-expert count, the
-/// active experts (NE) and their (first pair, pairs) (2 NE).
+/// Expert-grouping plan; `offsets` holds [`plan_len`]`(t)` i32: [NE + 1] offsets, the active-expert count, the
+/// active experts (NE), their (first pair, pairs) (2 NE), their first pair tiles (NE + 1), then scratch.
 pub fn moe_plan(s: &Stream, ids: u64, t: usize, offsets: u64, pair_tok: u64, pair_of: u64) -> Result<()> {
     go!("m5_moe_plan", ffi::quench6k_m5_moe_plan(i(ids), n(t), im(offsets), im(pair_tok), im(pair_of), s.raw()))
 }
 
-/// Length (i32) of the plan buffer written by [`moe_plan`].
-pub const PLAN_LEN: usize = 4 * NE + 2;
+/// Length (i32) of the plan buffer [`moe_plan`] writes for up to `t` tokens.
+pub fn plan_len(t: usize) -> usize {
+    unsafe { ffi::quench6k_m5_plan_len(n(t)) as usize }
+}
 
 /// Grouped MXFP4 expert GEMM. fc1 (`fc1` true): rows of x by pair_tok, output rounded to BF16 then
-/// relu(c tanh(y / c))^2; fc2: rows of x by pair, plain FP32.
+/// relu(c tanh(y / c))^2; fc2: rows of x by pair, plain FP32. `pairs`: t * KE of the plan.
 #[allow(clippy::too_many_arguments)]
 pub fn expert_gemm(
     s: &Stream,
@@ -295,6 +298,7 @@ pub fn expert_gemm(
     ldx: usize,
     pair_tok: u64,
     offsets: u64,
+    pairs: usize,
     wc: u64,
     ws: u64,
     rows: usize,
@@ -311,6 +315,7 @@ pub fn expert_gemm(
             n(ldx),
             i(pair_tok),
             i(offsets),
+            n(pairs),
             b(wc),
             b(ws),
             n(rows),

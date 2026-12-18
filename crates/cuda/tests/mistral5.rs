@@ -258,16 +258,17 @@ fn experts_match_cpu() {
     }
     let (dids, dwts, dx) = (upload(&s, &ids), upload(&s, &wts), upload(&s, &x));
     let (d1c, d1s, d2c, d2s) = (upload(&s, &w1c), upload(&s, &w1s), upload(&s, &w2c), upload(&s, &w2s));
-    let offsets = zeroed(m5::PLAN_LEN * 4);
+    let offsets = zeroed(m5::plan_len(t) * 4);
     let pair_tok = zeroed(t * ke * 4);
     let pair_of = zeroed(t * ke * 4);
     let h = zeroed(t * ke * eh * 4);
     let y = zeroed(t * ke * lat * 4);
     let acc = zeroed(t * lat * 4);
     m5::moe_plan(&s, dids.addr(), t, offsets.addr(), pair_tok.addr(), pair_of.addr()).unwrap();
-    m5::expert_gemm(&s, true, dx.addr(), lat, pair_tok.addr(), offsets.addr(), d1c.addr(), d1s.addr(), eh, lat, clamp, h.addr(), eh).unwrap();
+    let pairs = t * ke;
+    m5::expert_gemm(&s, true, dx.addr(), lat, pair_tok.addr(), offsets.addr(), pairs, d1c.addr(), d1s.addr(), eh, lat, clamp, h.addr(), eh).unwrap();
     m5::mxfp8_rows(&s, h.addr(), eh, t * ke, eh, h.addr(), eh).unwrap();
-    m5::expert_gemm(&s, false, h.addr(), eh, 0, offsets.addr(), d2c.addr(), d2s.addr(), lat, eh, clamp, y.addr(), lat).unwrap();
+    m5::expert_gemm(&s, false, h.addr(), eh, 0, offsets.addr(), pairs, d2c.addr(), d2s.addr(), lat, eh, clamp, y.addr(), lat).unwrap();
     // The decode kernels give the same bits.
     {
         let h2 = zeroed(t * ke * eh * 4);
@@ -472,7 +473,7 @@ fn expert_gemv_bench() {
             .map(|p| {
                 let ids: Vec<i32> = (0..t * ke).map(|j| ((p * 32 + j * 37 + 11) % ne) as i32).collect();
                 let d = upload(&s, &ids);
-                let (pl, pt, po) = (zeroed(m5::PLAN_LEN * 4), zeroed(16 * ke * 4), zeroed(16 * ke * 4));
+                let (pl, pt, po) = (zeroed(m5::plan_len(t) * 4), zeroed(16 * ke * 4), zeroed(16 * ke * 4));
                 m5::moe_plan(&s, d.addr(), t, pl.addr(), pt.addr(), po.addr()).unwrap();
                 s.synchronize().unwrap();
                 (pl, pt, po)
@@ -667,19 +668,19 @@ fn expert_gemm_matches_gemv_bitwise() {
     let x: Vec<f32> = rng.vec(t * lat).iter().map(|v| v * 3.0).collect();
     let (dids, dx) = (upload(&s, &ids), upload(&s, &x));
     let (d1c, d1s, d2c, d2s) = (upload(&s, &w1c), upload(&s, &w1s), upload(&s, &w2c), upload(&s, &w2s));
-    let plan = zeroed(m5::PLAN_LEN * 4);
+    let plan = zeroed(m5::plan_len(t) * 4);
     let (pt, po) = (zeroed(t * ke * 4), zeroed(t * ke * 4));
     m5::moe_plan(&s, dids.addr(), t, plan.addr(), pt.addr(), po.addr()).unwrap();
     let pairs = t * ke;
     let (ha, hb) = (zeroed(pairs * eh * 4), zeroed(pairs * eh * 4));
     let (ya, yb) = (zeroed(pairs * lat * 4), zeroed(pairs * lat * 4));
     m5::expert_gemv(&s, true, dx.addr(), lat, pt.addr(), plan.addr(), pairs, d1c.addr(), d1s.addr(), eh, lat, 16.0, ha.addr(), eh).unwrap();
-    m5::expert_gemm(&s, true, dx.addr(), lat, pt.addr(), plan.addr(), d1c.addr(), d1s.addr(), eh, lat, 16.0, hb.addr(), eh).unwrap();
+    m5::expert_gemm(&s, true, dx.addr(), lat, pt.addr(), plan.addr(), pairs, d1c.addr(), d1s.addr(), eh, lat, 16.0, hb.addr(), eh).unwrap();
     let a = s.download::<u32>(ha.addr(), pairs * eh).unwrap();
     let b = s.download::<u32>(hb.addr(), pairs * eh).unwrap();
     assert_eq!((0..a.len()).filter(|&i| a[i] != b[i]).count(), 0, "fc1 bits");
     m5::expert_gemv(&s, false, ha.addr(), eh, 0, plan.addr(), pairs, d2c.addr(), d2s.addr(), lat, eh, 16.0, ya.addr(), lat).unwrap();
-    m5::expert_gemm(&s, false, ha.addr(), eh, 0, plan.addr(), d2c.addr(), d2s.addr(), lat, eh, 16.0, yb.addr(), lat).unwrap();
+    m5::expert_gemm(&s, false, ha.addr(), eh, 0, plan.addr(), pairs, d2c.addr(), d2s.addr(), lat, eh, 16.0, yb.addr(), lat).unwrap();
     let a = s.download::<u32>(ya.addr(), pairs * lat).unwrap();
     let b = s.download::<u32>(yb.addr(), pairs * lat).unwrap();
     assert_eq!((0..a.len()).filter(|&i| a[i] != b[i]).count(), 0, "fc2 bits");
@@ -714,7 +715,7 @@ fn expert_gemm_bench() {
     let x = zeroed(t * lat * 4);
     let pairs = t * ke;
     let (h, y) = (zeroed(pairs * eh * 4), zeroed(pairs * lat * 4));
-    let plan = zeroed(m5::PLAN_LEN * 4);
+    let plan = zeroed(m5::plan_len(t) * 4);
     let (pt, po) = (zeroed(pairs * 4), zeroed(pairs * 4));
     m5::moe_plan(&s, dids.addr(), t, plan.addr(), pt.addr(), po.addr()).unwrap();
     for round in 0..2 {
@@ -722,10 +723,10 @@ fn expert_gemm_bench() {
         for _ in 0..5 {
             s.synchronize().unwrap();
             let t0 = std::time::Instant::now();
-            m5::expert_gemm(&s, true, x.addr(), lat, pt.addr(), plan.addr(), w1c.addr(), w1s.addr(), eh, lat, 16.0, h.addr(), eh).unwrap();
+            m5::expert_gemm(&s, true, x.addr(), lat, pt.addr(), plan.addr(), pairs, w1c.addr(), w1s.addr(), eh, lat, 16.0, h.addr(), eh).unwrap();
             s.synchronize().unwrap();
             let t1 = std::time::Instant::now();
-            m5::expert_gemm(&s, false, h.addr(), eh, 0, plan.addr(), w2c.addr(), w2s.addr(), lat, eh, 16.0, y.addr(), lat).unwrap();
+            m5::expert_gemm(&s, false, h.addr(), eh, 0, plan.addr(), pairs, w2c.addr(), w2s.addr(), lat, eh, 16.0, y.addr(), lat).unwrap();
             s.synchronize().unwrap();
             tm[0] += (t1 - t0).as_secs_f64() / 5.0;
             tm[1] += t1.elapsed().as_secs_f64() / 5.0;
@@ -759,4 +760,92 @@ fn gemm_mxfp8_matches_bf16_bitwise() {
         let bad = (0..m * n).filter(|&i| a[i] != b[i]).count();
         assert_eq!(bad, 0, "m {m} n {n} k {kk}: {bad} of {} differ", m * n);
     }
+}
+
+/// The MoE plan against a CPU grouping (stable: tokens ascending within an expert), with its pair tiles.
+#[test]
+fn moe_plan_matches_cpu() {
+    quench6k_cuda::set_device(0).unwrap();
+    let s = Stream::new().unwrap();
+    let (ne, ke) = (m5::NE, m5::KE);
+    let mut st = 0x2468_ace1u32;
+    for &t in &[1usize, 3, 25, 300, 2048] {
+        let mut ids = vec![0i32; t * ke];
+        for tt in 0..t {
+            let mut picked: Vec<i32> = Vec::new();
+            while picked.len() < ke {
+                st ^= st << 13;
+                st ^= st >> 17;
+                st ^= st << 5;
+                // Skewed: half the picks from 12 experts.
+                let e = if st & 1 == 0 { (st >> 1) % 12 } else { (st >> 1) % ne as u32 } as i32;
+                if !picked.contains(&e) {
+                    picked.push(e);
+                }
+            }
+            ids[tt * ke..(tt + 1) * ke].copy_from_slice(&picked);
+        }
+        let d = upload(&s, &ids);
+        let (pl, pt, po) = (zeroed(m5::plan_len(t) * 4), zeroed(t * ke * 4), zeroed(t * ke * 4));
+        m5::moe_plan(&s, d.addr(), t, pl.addr(), pt.addr(), po.addr()).unwrap();
+        let plan = s.download::<i32>(pl.addr(), 5 * ne + 3).unwrap();
+        let pair_tok = s.download::<i32>(pt.addr(), t * ke).unwrap();
+        let pair_of = s.download::<i32>(po.addr(), t * ke).unwrap();
+        let mut want_tok = Vec::new();
+        let mut want_of = vec![0i32; t * ke];
+        let (mut active, mut tiles) = (Vec::new(), 0usize);
+        for e in 0..ne {
+            assert_eq!(plan[e] as usize, want_tok.len(), "t {t} offset {e}");
+            let p0 = want_tok.len();
+            for (i, &x) in ids.iter().enumerate() {
+                if x as usize == e {
+                    want_of[i] = want_tok.len() as i32;
+                    want_tok.push((i / ke) as i32);
+                }
+            }
+            let np = want_tok.len() - p0;
+            if np > 0 {
+                let j = active.len();
+                assert_eq!(plan[ne + 2 + j] as usize, e, "t {t} active {j}");
+                assert_eq!((plan[2 * ne + 2 + 2 * j] as usize, plan[2 * ne + 3 + 2 * j] as usize), (p0, np), "t {t} range {j}");
+                assert_eq!(plan[4 * ne + 2 + j] as usize, tiles, "t {t} tile start {j}");
+                tiles += np.div_ceil(32);
+                active.push(e);
+            }
+        }
+        assert_eq!(plan[ne] as usize, t * ke);
+        assert_eq!(plan[ne + 1] as usize, active.len());
+        assert_eq!(plan[4 * ne + 2 + active.len()] as usize, tiles, "t {t} tiles");
+        assert_eq!(pair_tok, want_tok, "t {t} pair_tok");
+        assert_eq!(pair_of, want_of, "t {t} pair_of");
+    }
+}
+
+/// The token-tiled router (many tokens) gives the bits of the per-token one (few tokens).
+#[test]
+fn router_tiled_matches_per_token() {
+    quench6k_cuda::set_device(0).unwrap();
+    let s = Stream::new().unwrap();
+    let mut rng = Rng(0x7777_1111_2222_3333);
+    let (ne, ke, d) = (m5::NE, m5::KE, 3072usize);
+    let t = 100usize;
+    let ldu = d + 64;
+    let u: Vec<f32> = rng.vec(t * ldu);
+    let gate: Vec<u16> = (0..ne * d).map(|_| half_bits(rng.next() * 0.05)).collect();
+    let bias: Vec<f32> = rng.vec(ne).iter().map(|x| x * 0.01).collect();
+    let (du, dg, db) = (upload(&s, &u), upload(&s, &gate), upload(&s, &bias));
+    let run = |pieces: &[usize]| {
+        let (ids, wts, sk) = (zeroed(t * ke * 4), zeroed(t * ke * 4), zeroed(m5::router_scratch_bytes(t)));
+        let mut at = 0;
+        for &n in pieces {
+            let o = (at * ke * 4) as u64;
+            m5::router(&s, du.addr() + (at * ldu * 4) as u64, ldu, dg.addr(), db.addr(), 2.5, n, ids.addr() + o, wts.addr() + o, sk.addr()).unwrap();
+            at += n;
+        }
+        (s.download::<i32>(ids.addr(), t * ke).unwrap(), s.download::<u32>(wts.addr(), t * ke).unwrap())
+    };
+    let whole = run(&[t]);
+    let pieces = run(&[1, 30, 2, 31, 36]);
+    assert_eq!(whole.0, pieces.0, "ids");
+    assert_eq!(whole.1, pieces.1, "weights");
 }
