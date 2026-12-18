@@ -74,6 +74,25 @@ impl Embeddings {
     pub fn addr(&self) -> u64 {
         self.buf.addr()
     }
+    /// Device bytes held.
+    pub fn bytes(&self) -> usize {
+        self.rows * D * F32
+    }
+
+    /// The images of `parts` in order, in one buffer (device copies: the same bits).
+    pub fn concat(s: &Stream, parts: &[&Embeddings]) -> Result<Self> {
+        let rows: usize = parts.iter().map(|p| p.rows).sum();
+        let buf = DeviceBuffer::new((rows * D * F32).max(16))?;
+        let mut r0 = 0;
+        for p in parts {
+            if p.rows > 0 {
+                s.copy_d2d(buf.addr() + (r0 * D * F32) as u64, p.addr(), p.rows * D * F32)?;
+            }
+            r0 += p.rows;
+        }
+        Ok(Self { rows, per_image: parts.iter().flat_map(|p| p.per_image.iter().copied()).collect(), buf })
+    }
+
     /// From host rows FP32 [rows, D] (e.g. another implementation's embeddings, for comparisons).
     pub fn from_host(s: &Stream, data: &[f32], per_image: Vec<usize>) -> Result<Self> {
         ensure!(data.len().is_multiple_of(D), "{} values: not whole rows of {D}", data.len());
@@ -360,6 +379,11 @@ impl ImageRows {
         }
         s.upload_to(self.rows.addr(), &rows)?;
         Ok(true)
+    }
+
+    /// Whether positions pos..pos + t hold any `[IMG]` token of the sequence.
+    pub fn covers(&self, pos: usize, t: usize) -> bool {
+        self.positions.partition_point(|&p| p < pos) != self.positions.partition_point(|&p| p < pos + t)
     }
 
     /// The row index the last [`ImageRows::prepare`] uploaded (device i32 [t]: the image embedding row, or -1).

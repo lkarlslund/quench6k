@@ -121,6 +121,34 @@ pub enum Mistral5Cmd {
         #[arg(long, default_value_t = 0)]
         mtp: usize,
     },
+    /// Batched decoding check: each prompt decoded alone, then all of them together in batched steps (from the
+    /// same prefills, up to 8 prompts); every sequence's tokens and state checksums must be the same.
+    BatchCheck {
+        #[arg(long)]
+        model: PathBuf,
+        /// Fixtures (their sequence.json prompt, images included).
+        #[arg(long, num_args = 0..)]
+        fixture: Vec<PathBuf>,
+        /// Prompt id files (commas or white space).
+        #[arg(long, num_args = 0..)]
+        ids_file: Vec<PathBuf>,
+        #[arg(long, default_value_t = 64)]
+        n: usize,
+        #[arg(long, default_value_t = 2048)]
+        chunk: usize,
+        #[arg(long, value_delimiter = ',', default_values_t = [2])]
+        stop: Vec<i32>,
+        /// MTP drafts per step (0: plain batched steps).
+        #[arg(long, default_value_t = 2)]
+        mtp: usize,
+        /// Draft another token only while the product of the drafts' stated probabilities is at least this.
+        #[arg(long, default_value_t = 0.7)]
+        stop_conf: f32,
+        /// Also run the batch with only the first k prompts for each k listed (the first prompt with 0 .. k - 1
+        /// others).
+        #[arg(long, value_delimiter = ',')]
+        sizes: Vec<usize>,
+    },
     /// Speculative decoding check: per prompt, plain greedy decode and MTP decode at each width from one prefill;
     /// the tokens must be identical. Prints acceptance and decode speed.
     MtpCheck {
@@ -180,20 +208,26 @@ pub fn run(cmd: Mistral5Cmd) -> Result<()> {
             }
             Ok(())
         }
+        Mistral5Cmd::BatchCheck { model, fixture, ids_file, n, chunk, stop, mtp, stop_conf, sizes } => {
+            let prompts = prompt_list(&fixture, &ids_file)?;
+            ensure!((1..=8).contains(&prompts.len()), "1 to 8 prompts");
+            ensure!(mtp <= MAX_DRAFTS, "--mtp {mtp}: at most {MAX_DRAFTS} drafts");
+            let (m, s) = load(&model)?;
+            let mut all = true;
+            let mut sizes = sizes;
+            if sizes.is_empty() {
+                sizes.push(prompts.len());
+            }
+            for k in sizes {
+                ensure!((1..=prompts.len()).contains(&k), "batch size {k} of {} prompts", prompts.len());
+                all &= batch_check(&m, &s, &model, &prompts[..k], n, chunk, &stop, mtp, stop_conf)?;
+            }
+            println!("{}", if all { "batch-check: all identical" } else { "batch-check: DIFFERENCES" });
+            ensure!(all, "batched steps changed the output");
+            Ok(())
+        }
         Mistral5Cmd::MtpCheck { model, fixture, ids_file, n, chunk, stop, widths, reps, temperature, seed, stop_conf } => {
-            let mut prompts = Vec::new();
-            for f in &fixture {
-                let (tokens, pl) = sequence(f)?;
-                prompts.push((f.file_name().unwrap_or_default().to_string_lossy().to_string(), tokens[..pl].to_vec(), Some(f.clone())));
-            }
-            for p in &ids_file {
-                let ids = std::fs::read_to_string(p)?
-                    .split(|c: char| c == ',' || c.is_whitespace())
-                    .filter(|w| !w.is_empty())
-                    .map(|w| w.parse::<i32>())
-                    .collect::<Result<Vec<_>, _>>()?;
-                prompts.push((p.file_stem().unwrap_or_default().to_string_lossy().to_string(), ids, None));
-            }
+            let prompts = prompt_list(&fixture, &ids_file)?;
             ensure!(widths.iter().all(|&w| (1..=MAX_DRAFTS).contains(&w)), "widths 1 to {MAX_DRAFTS}");
             let (m, s) = load(&model)?;
             let sample = (temperature > 0.0).then_some((temperature, seed));
@@ -231,7 +265,7 @@ pub fn run(cmd: Mistral5Cmd) -> Result<()> {
     }
 }
 
-fn load(dir: &Path) -> Result<(Model, quench6k_cuda::Stream)> {
+pub(crate) fn load(dir: &Path) -> Result<(Model, quench6k_cuda::Stream)> {
     quench6k_cuda::set_device(0)?;
     let s = quench6k_cuda::Stream::new()?;
     let m = Model::load(dir, &s)?;
@@ -718,10 +752,202 @@ fn decode_with(model: &Model, st: &mut State, ws: &Workspace, s: &quench6k_cuda:
     }
 }
 
+/// A named prompt and the fixture it came from (for its images).
+type Prompt = (String, Vec<i32>, Option<PathBuf>);
+
+/// Prompts of fixtures (their sequence.json prompt; the fixture for its images) and of id files.
+fn prompt_list(fixture: &[PathBuf], ids_file: &[PathBuf]) -> Result<Vec<Prompt>> {
+    let mut prompts = Vec::new();
+    for f in fixture {
+        let (tokens, pl) = sequence(f)?;
+        prompts.push((f.file_name().unwrap_or_default().to_string_lossy().to_string(), tokens[..pl].to_vec(), Some(f.clone())));
+    }
+    for p in ids_file {
+        let ids = std::fs::read_to_string(p)?
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .filter(|w| !w.is_empty())
+            .map(|w| w.parse::<i32>())
+            .collect::<Result<Vec<_>, _>>()?;
+        prompts.push((p.file_stem().unwrap_or_default().to_string_lossy().to_string(), ids, None));
+    }
+    Ok(prompts)
+}
+
+/// See `mistral5 batch-check`: growable states as the server uses them; greedy; `w` drafts per step.
+#[allow(clippy::too_many_arguments)]
+fn batch_check(model: &Model, s: &quench6k_cuda::Stream, dir: &Path, prompts: &[Prompt], n: usize, chunk: usize, stop: &[i32], w: usize, stop_conf: f32) -> Result<bool> {
+    let k = prompts.len();
+    let rows = 1 + w;
+    let cap = prompts.iter().map(|p| p.1.len()).max().unwrap_or(0) + n + 8;
+    let ws = Workspace::with_seqs(model, chunk, k * rows, cap, k, rows.max(2))?;
+    let mut vision: Option<Vision> = None;
+    let mut states = Vec::with_capacity(k);
+    let mut saved = Vec::with_capacity(k);
+    let mut firsts = Vec::with_capacity(k);
+    for (name, prompt, fixture) in prompts {
+        let mut st = State::growable(model, cap, true, s)?;
+        st.reserve(cap)?;
+        if let Some(f) = fixture {
+            let images = m5v::fixture_images(f)?;
+            if !images.is_empty() {
+                if vision.is_none() {
+                    vision = Some(Vision::load(dir, s)?);
+                }
+                let e = vision.as_ref().unwrap().encode(s, &images, None)?;
+                st.images = Some(ImageRows::new(e, prompt, chunk)?);
+            }
+        }
+        let mut at = 0;
+        let mut last = 0;
+        while at < prompt.len() {
+            let m = chunk.min(prompt.len() - at);
+            model.forward(&mut st, &ws, s, &prompt[at..at + m])?;
+            at += m;
+            last = m - 1;
+        }
+        model.logits(&ws, s, last, 1)?;
+        firsts.push(model.argmax(&ws, s, 1)?[0]);
+        saved.push(st.save(s)?);
+        states.push(st);
+        println!("{name}: prompt {} tokens", prompt.len());
+    }
+    // Alone.
+    let mut alone = Vec::with_capacity(k);
+    let t0 = Instant::now();
+    let mut total = 0;
+    for (i, st) in states.iter_mut().enumerate() {
+        st.restore(&saved[i], s)?;
+        st.pause_mtp(w == 0);
+        let mut out = vec![firsts[i]];
+        let stats = decode_with(model, st, &ws, s, &mut out, n, stop, w, None, stop_conf)?;
+        st.pause_mtp(false);
+        s.synchronize()?;
+        total += out.len() - 1;
+        alone.push((out, st.checksums(s)?, (stats.steps, stats.fed)));
+    }
+    let alone_tps = total as f64 / t0.elapsed().as_secs_f64();
+    // Together.
+    for (i, st) in states.iter_mut().enumerate() {
+        st.restore(&saved[i], s)?;
+        st.pause_mtp(w == 0);
+    }
+    let mut outs: Vec<Vec<i32>> = firsts.iter().map(|&f| vec![f]).collect();
+    let mut drafts: Vec<Vec<i32>> = vec![Vec::new(); k];
+    let mut active: Vec<usize> = (0..k).filter(|&i| outs[i].len() < n && !stop.contains(&firsts[i])).collect();
+    let mut more = |c: &[f32]| c.iter().product::<f32>() >= stop_conf;
+    s.synchronize()?;
+    quench6k_engine::mistral5::forward::prof::reset();
+    let t1 = Instant::now();
+    if w > 0 {
+        for &i in &active {
+            drafts[i] = model.commit_with(&mut states[i], &ws, s, 0, Some(firsts[i]), w, &mut more)?.tokens;
+        }
+    }
+    let (mut steps, mut seqsum) = (0, 0);
+    // Per sequence: steps and drafts verified (the same drafts alone and together give the same counts).
+    let mut counts = vec![(0usize, 0usize); k];
+    while !active.is_empty() {
+        let feeds: Vec<Vec<i32>> = active.iter().map(|&i| std::iter::once(*outs[i].last().unwrap()).chain(drafts[i].iter().copied()).collect()).collect();
+        let refs: Vec<&[i32]> = feeds.iter().map(|f| f.as_slice()).collect();
+        let total_rows: usize = feeds.iter().map(|f| f.len()).sum();
+        {
+            let mut sts: Vec<&mut State> = Vec::new();
+            for (i, st) in states.iter_mut().enumerate() {
+                if active.contains(&i) {
+                    sts.push(st);
+                }
+            }
+            model.verify_batch(&mut sts, &ws, s, &refs)?;
+        }
+        model.logits_rows(&ws, s, total_rows)?;
+        let picks = model.argmax(&ws, s, total_rows)?;
+        steps += 1;
+        seqsum += active.len();
+        let (mut keep, mut next, mut want) = (Vec::new(), Vec::new(), Vec::new());
+        let mut row = 0;
+        let mut still = Vec::new();
+        for (a, &i) in active.iter().enumerate() {
+            let feed = &feeds[a];
+            counts[i].0 += 1;
+            counts[i].1 += feed.len() - 1;
+            let mut j = 0;
+            let mut done = false;
+            loop {
+                let tok = picks[row + j];
+                outs[i].push(tok);
+                if outs[i].len() >= n || stop.contains(&tok) {
+                    done = true;
+                    break;
+                }
+                if j + 1 < feed.len() && tok == feed[j + 1] {
+                    j += 1;
+                    continue;
+                }
+                break;
+            }
+            row += feed.len();
+            keep.push(j + 1);
+            if done {
+                next.push(None);
+                want.push(0);
+            } else {
+                next.push(Some(*outs[i].last().unwrap()));
+                want.push(w);
+                still.push(i);
+            }
+        }
+        let got = {
+            let mut sts: Vec<&mut State> = Vec::new();
+            for (i, st) in states.iter_mut().enumerate() {
+                if active.contains(&i) {
+                    sts.push(st);
+                }
+            }
+            model.commit_batch(&mut sts, &ws, s, &keep, &next, &want, &mut |_, c| c.iter().product::<f32>() >= stop_conf)?
+        };
+        for (a, &i) in active.iter().enumerate() {
+            drafts[i] = got[a].tokens.clone();
+        }
+        active = still;
+    }
+    s.synchronize()?;
+    let secs = t1.elapsed().as_secs_f64();
+    if quench6k_engine::mistral5::forward::prof::on() {
+        eprint!("together {}", quench6k_engine::mistral5::forward::prof::report());
+    }
+    let total: usize = outs.iter().map(|o| o.len() - 1).sum();
+    let mut same = true;
+    for (i, st) in states.iter_mut().enumerate() {
+        st.pause_mtp(false);
+        let sums = st.checksums(s)?;
+        let tok_same = outs[i] == alone[i].0;
+        let state_same = sums == alone[i].1;
+        // (Plain decoding alone keeps no counts.)
+        let drafts_same = w == 0 || counts[i] == alone[i].2;
+        same &= tok_same && state_same && drafts_same;
+        let verdict = match (tok_same, state_same) {
+            (true, true) if drafts_same => format!("identical ({} steps, {} drafts)", counts[i].0, counts[i].1),
+            (true, true) => format!("tokens and states identical, DRAFTS DIFFER ({:?} alone, {:?} together)", alone[i].2, counts[i]),
+            (true, false) => "tokens identical, STATES DIFFER".to_string(),
+            _ => {
+                let at = outs[i].iter().zip(&alone[i].0).take_while(|(a, b)| a == b).count();
+                format!("DIFFER at {at} ({} vs {} tokens)", outs[i].len(), alone[i].0.len())
+            }
+        };
+        println!("  batch {k}, mtp {w}: {}: {} tokens; {verdict}", prompts[i].0, outs[i].len());
+    }
+    println!(
+        "  batch {k}, mtp {w}: alone {alone_tps:.1} tok/s; together {:.1} tok/s ({steps} steps, {:.2} sequences per step)",
+        total as f64 / secs.max(1e-9),
+        seqsum as f64 / steps.max(1) as f64
+    );
+    Ok(same)
+}
+
 /// Plain greedy decode and speculative decode at each width from one prefill per prompt: the tokens must be the
 /// same; prints acceptance and decode speed (each decode `reps` times, the last timed).
 #[allow(clippy::too_many_arguments)]
-fn mtp_check(model: &Model, s: &quench6k_cuda::Stream, dir: &Path, prompts: &[(String, Vec<i32>, Option<PathBuf>)], n: usize, chunk: usize, stop: &[i32], widths: &[usize], reps: usize, sample: Option<(f32, u64)>, stop_conf: f32) -> Result<bool> {
+fn mtp_check(model: &Model, s: &quench6k_cuda::Stream, dir: &Path, prompts: &[Prompt], n: usize, chunk: usize, stop: &[i32], widths: &[usize], reps: usize, sample: Option<(f32, u64)>, stop_conf: f32) -> Result<bool> {
     let mut all_same = true;
     let mut vision: Option<Vision> = None;
     for (name, prompt, fixture) in prompts {

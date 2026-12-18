@@ -6,7 +6,8 @@ mod hy4;
 mod inkling;
 mod inkling_batch;
 mod mistral5;
-// Mistral 5 tokenizer and chat format; the server uses them from the serving stage on.
+// Mistral 5 tokenizer and chat format. The server renders prompts with them and parses output through
+// chat::M5Chat; the id-level output parser and streaming decoder serve the tests.
 #[allow(dead_code)]
 mod mistral5_chat;
 mod nemotron;

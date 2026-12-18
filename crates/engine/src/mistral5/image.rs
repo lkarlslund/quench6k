@@ -68,6 +68,18 @@ pub fn preprocess(bytes: &[u8]) -> Result<Pixels> {
     Ok(preprocess_rgb8(w, h, &to_rgb(&img)))
 }
 
+/// [`preprocess`] for untrusted input: the image's size is read from its header first and anything above
+/// `max_pixels` (width x height before any resize) is refused before decoding. Returns the size as loaded
+/// (width, height) and the pixels.
+pub fn preprocess_checked(bytes: &[u8], max_pixels: usize) -> Result<(usize, usize, Pixels)> {
+    let reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().context("reading the image")?;
+    let (w, h) = reader.into_dimensions().context("reading the image size")?;
+    ensure!(w > 0 && h > 0, "empty image");
+    ensure!((w as usize) * (h as usize) <= max_pixels, "image of {w} x {h} pixels exceeds the limit of {max_pixels} pixels");
+    let px = preprocess(bytes)?;
+    Ok((w as usize, h as usize, px))
+}
+
 /// Interleaved RGB8 [h, w, 3] as PIL's `_convert_to_rgb` gives it: RGB as is, anything with alpha blended
 /// over white with PIL's rounding (c * a + 255 * (255 - a)) / 255.
 fn to_rgb(img: &image::DynamicImage) -> Vec<u8> {

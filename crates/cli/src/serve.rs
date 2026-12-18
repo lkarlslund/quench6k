@@ -29,6 +29,7 @@ mod flint;
 mod hy4;
 mod inkling;
 mod memory;
+mod mistral5;
 mod nemotron;
 mod slots;
 
@@ -459,7 +460,9 @@ impl App {
 pub fn run(opts: ServeOptions) -> Result<()> {
     let chat = Chat::load(&opts.model, opts.chat_template.as_deref())?;
     // The token a tool-call block starts with (rewinding to it drops the whole block).
-    let tool_call_token = if chat.inkling {
+    let tool_call_token = if let Some(m) = &chat.m5 {
+        Some(m.calls as i32)
+    } else if chat.inkling {
         // A call's message header precedes its JSON token: no rewinding to the block's start.
         None
     } else if chat.hy4 {
@@ -493,9 +496,12 @@ pub fn run(opts: ServeOptions) -> Result<()> {
     let hy4 = quench6k_engine::hy4::Hy4Model::is_hy4(&opts.model);
     let inkling = quench6k_engine::inkling::InklingModel::is_inkling(&opts.model);
     let nemotron = quench6k_engine::nemotron::NemotronModel::is_nemotron(&opts.model);
-    // Flint, Hy4-flash, Inkling 2 and Nemotron-H run in the slot scheduler (serve/slots.rs) over their own
-    // engines, without the session's features (steering, adapters, vision, edits, stored contexts).
-    let flint = quench6k_engine::flint::FlintModel::is_flint(&opts.model) || hy4 || inkling || nemotron;
+    let mistral5 = chat.m5.is_some();
+    let m5_eos = chat.stop_tokens.clone();
+    // Flint, Hy4-flash, Inkling 2, Nemotron-H and Mistral 5 run in the slot scheduler (serve/slots.rs) over
+    // their own engines, without the session's features (steering, adapters, edits, stored contexts; vision
+    // only for Mistral 5).
+    let flint = quench6k_engine::flint::FlintModel::is_flint(&opts.model) || hy4 || inkling || nemotron || mistral5;
     anyhow::ensure!(
         !(flint && steering),
         "steering packs are not supported for this model"
@@ -504,7 +510,7 @@ pub fn run(opts: ServeOptions) -> Result<()> {
         !(flint && steer.adapter.is_some()),
         "adapters are not supported for this model"
     );
-    let vision = opts.vision && !flint;
+    let vision = opts.vision && (!flint || mistral5);
     let metrics = Arc::new(Metrics::new(slots));
     let settings_dir = memory::settings_dir(opts.stats_dir.as_ref());
     metrics.memory.limits.init(
@@ -555,7 +561,21 @@ pub fn run(opts: ServeOptions) -> Result<()> {
                 }
             };
             let first = ready.is_some();
-            let run = if nemotron {
+            let run = if mistral5 {
+                weights(|| -> Result<_> {
+                    let (model, stream) = crate::mistral5::load(&model_dir)?;
+                    let tower = if vision { Some(quench6k_engine::mistral5::vision::Vision::load(&model_dir, &stream)?) } else { None };
+                    Ok((model, stream, tower))
+                })
+                .and_then(|(model, stream, tower)| {
+                    let engine = mistral5::Engine::new(&model, &stream, tower.as_ref(), cfg.context, cfg.slots, m5_eos.clone());
+                    let exit = serve_slots(engine, &mut cfg, first, |c| started(&mut ready, c), &jobs_rx, &metrics, &mut waiting);
+                    drop(tower);
+                    drop(model);
+                    drop(stream);
+                    exit
+                })
+            } else if nemotron {
                 weights(|| crate::nemotron::load(&model_dir)).and_then(|(model, stream)| {
                     let engine = nemotron::Engine::new(&model, &stream);
                     let exit = serve_slots(engine, &mut cfg, first, |c| started(&mut ready, c), &jobs_rx, &metrics, &mut waiting);
@@ -1535,11 +1555,17 @@ struct Prepared {
 }
 
 fn prepare(app: &App, req: &Value) -> Result<Prepared, ApiError> {
+    prepare_with(app, req, None)
+}
+
+/// [`prepare`] with the request as sent (`raw`: key order kept), for chat formats that render JSON in it
+/// (Mistral 5's tools and tool-call arguments).
+fn prepare_with(app: &App, req: &Value, raw: Option<&crate::mistral5_chat::Json>) -> Result<Prepared, ApiError> {
     let tools = req
         .get("tools")
         .filter(|t| t.as_array().is_some_and(|a| !a.is_empty()))
         .cloned();
-    let (mut ids, images, mut thinking) = render_chat(app, req, tools.as_ref())?;
+    let (mut ids, images, mut thinking) = render_chat(app, req, tools.as_ref(), raw)?;
     // Debugging: "prompt_ids" replays a traced prompt (text-only) in place of the rendered messages.
     if let Some(raw) = req.get("prompt_ids").and_then(Value::as_array) {
         ids = raw
@@ -1580,6 +1606,7 @@ fn render_chat(
     app: &App,
     req: &Value,
     tools: Option<&Value>,
+    raw: Option<&crate::mistral5_chat::Json>,
 ) -> Result<(Vec<i32>, Media, bool), ApiError> {
     let messages = req
         .get("messages")
@@ -1598,6 +1625,14 @@ fn render_chat(
         kwargs.get("enable_thinking").and_then(Value::as_bool),
         effort,
     );
+    if let Some(m5) = &app.chat.m5 {
+        // Mistral 5: mistral_common's format over the request as sent; the output opens its own reasoning.
+        let effort = mistral5::effort(effort, choice).map_err(|e| error(StatusCode::BAD_REQUEST, e))?;
+        let body = raw.cloned().unwrap_or_else(|| mistral5::py(req));
+        let (ids, images) = tokio::task::block_in_place(|| mistral5::render(m5, &body, effort, app.vision, &fetch_image))
+            .map_err(|e| error(StatusCode::BAD_REQUEST, e))?;
+        return Ok((ids, images, false));
+    }
     // Qwen4's template has its own effort levels (Chat maps the others to them).
     let (enable_thinking, effort) = if app.chat.qwen4 {
         (choice, effort)
@@ -1957,6 +1992,36 @@ fn extract_images(
     Ok((out, images, videos))
 }
 
+/// Most bytes of an image fetched from an http(s) URL.
+const FETCH_MAX_BYTES: u64 = 20 << 20;
+/// Longest wait for an image fetch, all of it.
+const FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// The bytes of an image URL: a data URL (`data:<type>;base64,...`) or an http(s) URL fetched (at most
+/// [`FETCH_MAX_BYTES`] in [`FETCH_TIMEOUT`], a few redirects).
+fn fetch_image(url: &str) -> Result<Vec<u8>, String> {
+    use base64::Engine;
+    if let Some(rest) = url.strip_prefix("data:") {
+        let data = rest.split_once(";base64,").map(|(_, d)| d).ok_or("images must be base64 data URLs (data:<type>;base64,...) or http(s) URLs")?;
+        return base64::engine::general_purpose::STANDARD.decode(data.trim()).map_err(|e| format!("image base64: {e}"));
+    }
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return Err("images must be base64 data URLs (data:<type>;base64,...) or http(s) URLs".into());
+    }
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(FETCH_TIMEOUT))
+        .max_redirects(4)
+        .user_agent("quench6k")
+        .build()
+        .into();
+    let mut resp = agent.get(url).call().map_err(|e| format!("fetching the image: {e}"))?;
+    resp.body_mut()
+        .with_config()
+        .limit(FETCH_MAX_BYTES)
+        .read_to_vec()
+        .map_err(|e| format!("fetching the image: {e}"))
+}
+
 fn parse_output(
     text: &str,
     thinking: bool,
@@ -2002,6 +2067,16 @@ fn parse_output(
 /// `<function=NAME>` then `<parameter=ARG>\nvalue\n</parameter>` blocks (or a JSON object). Values are kept as strings
 /// when the tool schema says so, otherwise parsed as JSON when they are valid JSON.
 fn parse_tool_call(body: &str, tools: Option<&Value>) -> Option<Value> {
+    // Mistral 5 (crate::chat::M5Chat::text): NAME[ARGS]{json}; the arguments as Python's json writes them,
+    // key order kept (the form the next turn's prompt renders).
+    if let Some((name, args)) = body.split_once("[ARGS]") {
+        let name = name.trim();
+        let args = crate::mistral5_chat::pyjson::parse(args.trim()).ok()?;
+        if name.is_empty() || !matches!(args, crate::mistral5_chat::Json::Object(_)) {
+            return None;
+        }
+        return Some(json!({"name": name, "arguments": args.dumps()}));
+    }
     // JSON style (hermes): {"name": ..., "arguments": {...}}.
     if body.trim_start().starts_with('{') {
         let v: Value = serde_json::from_str(body.trim()).ok()?;
@@ -2102,9 +2177,27 @@ fn finish_reason(finish: Finish, tool_calls: bool) -> &'static str {
     }
 }
 
-async fn chat_completions(State(app): State<Arc<App>>, Json(req): Json<Value>) -> Response {
+/// A request body: its JSON, and for chat formats that render JSON from it (Mistral 5) the same with its
+/// key order kept.
+fn parse_body(app: &App, body: &[u8]) -> Result<(Value, Option<crate::mistral5_chat::Json>), ApiError> {
+    let req: Value = serde_json::from_slice(body).map_err(|e| error(StatusCode::BAD_REQUEST, format!("invalid JSON: {e}")))?;
+    let raw = match &app.chat.m5 {
+        Some(_) => {
+            let text = std::str::from_utf8(body).map_err(|e| error(StatusCode::BAD_REQUEST, format!("invalid JSON: {e}")))?;
+            Some(crate::mistral5_chat::pyjson::parse(text).map_err(|e| error(StatusCode::BAD_REQUEST, format!("invalid JSON: {e:#}")))?)
+        }
+        None => None,
+    };
+    Ok((req, raw))
+}
+
+async fn chat_completions(State(app): State<Arc<App>>, body: axum::body::Bytes) -> Response {
     app.metrics.requests.fetch_add(1, Ordering::Relaxed);
-    let p = match prepare(&app, &req).and_then(|p| check_context(&app, &p).map(|()| p)) {
+    let (req, raw) = match parse_body(&app, &body) {
+        Ok(r) => r,
+        Err(e) => return e.into_response(),
+    };
+    let p = match prepare_with(&app, &req, raw.as_ref()).and_then(|p| check_context(&app, &p).map(|()| p)) {
         Ok(p) => p,
         Err(e) => return e.into_response(),
     };
@@ -2767,10 +2860,15 @@ fn tool_use_blocks(calls: &[Value]) -> Vec<Value> {
     }).collect()
 }
 
-async fn messages(State(app): State<Arc<App>>, Json(req): Json<Value>) -> Response {
+async fn messages(State(app): State<Arc<App>>, body: axum::body::Bytes) -> Response {
     app.metrics.requests.fetch_add(1, Ordering::Relaxed);
+    let (req, raw) = match parse_body(&app, &body) {
+        Ok(r) => r,
+        Err(e) => return e.anthropic(),
+    };
     let converted = from_anthropic(&req);
-    let p = match prepare(&app, &converted).and_then(|p| check_context(&app, &p).map(|()| p)) {
+    let raw = raw.map(|r| mistral5::anthropic(&converted, &r));
+    let p = match prepare_with(&app, &converted, raw.as_ref()).and_then(|p| check_context(&app, &p).map(|()| p)) {
         Ok(p) => p,
         Err(e) => return e.anthropic(),
     };
@@ -2901,7 +2999,7 @@ async fn tokenize(State(app): State<Arc<App>>, Json(req): Json<Value>) -> Respon
         let tools = req
             .get("tools")
             .filter(|t| t.as_array().is_some_and(|a| !a.is_empty()));
-        render_chat(&app, &req, tools).map(|(ids, _, _)| ids)
+        render_chat(&app, &req, tools, None).map(|(ids, _, _)| ids)
     } else {
         raw_ids(&app, req.get("prompt").or_else(|| req.get("content")))
     };
