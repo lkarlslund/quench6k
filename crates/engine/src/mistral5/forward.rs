@@ -310,7 +310,7 @@ fn graphs_on(ws: &Workspace) -> bool {
 /// significant bits of the activation) or rounded to BF16 (`ws.split` false).
 #[allow(clippy::too_many_arguments)]
 fn lin(s: &Stream, ws: &Workspace, x: u64, ldx: usize, w: u64, y: u64, ldy: usize, m: usize, n: usize, kk: usize) -> Result<()> {
-    if m <= SKINNY_ROWS {
+    if m <= SKINNY_ROWS && kk.is_multiple_of(64) {
         // The same bits as the two GEMMs below, reading W once.
         return m5::skinny(s, x, ldx, w, n, kk, y, ldy, m, ws.split);
     }

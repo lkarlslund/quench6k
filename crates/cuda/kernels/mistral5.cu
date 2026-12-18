@@ -246,12 +246,16 @@ __global__ void gdp_conv_kernel(const float* __restrict__ proj, int ld, int T, c
 // FP32 per head: thread (v = tid / 4, quarter = tid % 4) holds S[v][quarter * 32 .. + 32].
 // Per token: S *= exp(g); for j < 3: S += beta_j (v_j - S k_j) k_j^T (k_j l2-normalized); o = S q / sqrt(GK).
 // conv: [T, GCONV] (q at 0, k at GQ, v at GQ + GKW); gates: decay at proj[:, dcol], beta logits at proj[:, bcol].
-__global__ void __launch_bounds__(256) gdp_scan_kernel(const float* __restrict__ conv, const float* __restrict__ proj, int ld,
-                                                       int dcol, int bcol, const float* __restrict__ a_log,
-                                                       const float* __restrict__ dt_bias, float* state, int T, float* out,
-                                                       int ldo) {
-    const int h = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
-    const int v = tid >> 2, qr = tid & 3;
+// ROWS value rows per block (grid (GH, GV / ROWS)): rows are independent, and each block repeats the per-token
+// q / k normalization and gates with the same code, so the bits do not depend on ROWS.
+template <int ROWS>
+__global__ void __launch_bounds__(ROWS * 4) gdp_scan_kernel(const float* __restrict__ conv, const float* __restrict__ proj, int ld,
+                                                            int dcol, int bcol, const float* __restrict__ a_log,
+                                                            const float* __restrict__ dt_bias, float* state, int T, float* out,
+                                                            int ldo) {
+    constexpr int NW = ROWS * 4 / 32;
+    const int h = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp0 = tid >> 5;
+    const int v = blockIdx.y * ROWS + (tid >> 2), qr = tid & 3;
     __shared__ float sq[GK];
     __shared__ float sk[GNH][GK];
     __shared__ float sv[GNH][GV];
@@ -266,7 +270,9 @@ __global__ void __launch_bounds__(256) gdp_scan_kernel(const float* __restrict__
     const float scale = 1.0f / sqrtf((float)GK);
     for (int t = 0; t < T; ++t) {
         const float* row = conv + (size_t)t * GCONV;
-        // Warps 0..3 load and l2-normalize q and k_0..k_2 (128 values each, 4 per lane).
+        // Roles 0..3 load and l2-normalize q and k_0..k_2 (128 values each, 4 per lane); 4..6 load v_j; 7 gates.
+#pragma unroll 1
+        for (int warp = warp0; warp < 8; warp += NW) {
         if (warp < 4) {
             const float* src = warp == 0 ? row + h * GK : row + GQ + (h * GNH + (warp - 1)) * GK;
             float x[4];
@@ -293,6 +299,7 @@ __global__ void __launch_bounds__(256) gdp_scan_kernel(const float* __restrict__
             seg = expf(A * sp);
 #pragma unroll
             for (int j = 0; j < GNH; ++j) sb[j] = sigmoid_p(pr[bcol + h * GNH + j]);
+        }
         }
         __syncthreads();
         const float eg = seg;
@@ -1013,11 +1020,11 @@ SQ_DEVICE void split_pair(float2 x, uint32_t& hi, uint32_t& lo) {
 // Y [M, N] FP32 = X [M, K] (FP32, as BF16 hi + lo) . W [N, K]^T (BF16), M <= 16: per output element the MMA
 // sequence of quench6k_gemm_bf16_f32 (m16n8k16 steps over k in order from 0, accumulator from 0), for the hi
 // and the lo part, summed as the two-GEMM path does (Y = acc_hi, then Y += acc_lo): the same bits, with W read
-// once. One warp per 8 output columns streams its 8 W rows 32 k at a time through its own cp.async ring (rows
-// padded to 80 B: conflict-free ldmatrix.x4, which gives the standard B fragments). X: XFULL, all M rows
+// once. One warp per 8 output columns streams its 8 W rows SK_KS k at a time through its own cp.async ring
+// (rows padded by 16 B: conflict-free ldmatrix.x4, which gives the standard B fragments). X: XFULL, all M rows
 // loaded into shared memory once per block (rows padded by 8 floats); otherwise staged with W in the ring
-// (rows padded to 160 B). Per-step X copies in every warp's ring cost ~40% on narrow N, hence XFULL.
-constexpr int SK_WROW = 80, SK_W = 8 * SK_WROW, SK_XROW = 160, SK_XFULL_BYTES = 52 * 1024;
+// (rows padded by 32 B). Per-step X copies in every warp's ring cost ~40% on narrow N, hence XFULL.
+constexpr int SK_KS = 64, SK_WROW = 2 * SK_KS + 16, SK_W = 8 * SK_WROW, SK_XROW = 4 * SK_KS + 32, SK_XFULL_BYTES = 52 * 1024;
 
 __host__ __device__ constexpr int skinny_stage(bool xfull, int m) { return xfull ? SK_W : SK_W + m * SK_XROW; }
 
@@ -1040,13 +1047,13 @@ __global__ void __launch_bounds__(SK_WARPS * 32) skinny_kernel(const float* __re
     const int gw = blockIdx.x * SK_WARPS + warp, tw = gridDim.x * SK_WARPS;
     const int groups = (N + 7) / 8;
     if (gw >= groups) return;
-    const int steps = K / 32;
+    const int steps = K / SK_KS;
     const int jobs = (groups - gw + tw - 1) / tw * steps;
     const int stage = skinny_stage(XFULL, M);
     uint8_t* ring = sk_smem + xbytes + (size_t)warp * STAGES * stage;
     const int g = lane >> 2, t4 = lane & 3;
     const int wdst = g * SK_WROW + t4 * 16;
-    const int xpieces = XFULL ? 0 : M * 8;
+    const int xpieces = XFULL ? 0 : M * (SK_KS / 4);
     // ldmatrix row address: matrix c = lane / 8 (k offset 8 c), row lane % 8.
     const int lds = (lane & 7) * SK_WROW + (lane >> 3) * 16;
     const bool va = g < M, vb = g + 8 < M;
@@ -1061,11 +1068,13 @@ __global__ void __launch_bounds__(SK_WARPS * 32) skinny_kernel(const float* __re
         uint8_t* slot = ring + (pj % STAGES) * stage;
         const bool ok = pj < jobs;
         const int sc = ok ? ps : 0, gc = ok ? pg : gw;
-        const __nv_bfloat16* wsrc = W + (size_t)min(gc * 8 + g, N - 1) * K + t4 * 8 + sc * 32;
+        const __nv_bfloat16* wsrc = W + (size_t)min(gc * 8 + g, N - 1) * K + t4 * 8 + sc * SK_KS;
         cp_async16(slot + wdst, wsrc, ok);
+        cp_async16(slot + wdst + 64, wsrc + 32, ok);
         if (!XFULL)
             for (int p = lane; p < xpieces; p += 32)
-                cp_async16(slot + SK_W + (p >> 3) * SK_XROW + (p & 7) * 16, X + (size_t)(p >> 3) * ldx + sc * 32 + (p & 7) * 4, ok);
+                cp_async16(slot + SK_W + (p / (SK_KS / 4)) * SK_XROW + (p % (SK_KS / 4)) * 16,
+                           X + (size_t)(p / (SK_KS / 4)) * ldx + sc * SK_KS + (p % (SK_KS / 4)) * 4, ok);
         cp_async_commit();
         ++pj;
         if (++ps == steps) {
@@ -1080,13 +1089,14 @@ __global__ void __launch_bounds__(SK_WARPS * 32) skinny_kernel(const float* __re
         cp_async_wait<STAGES - 2>();
         __syncwarp();
         const uint8_t* slot = ring + (j % STAGES) * stage;
-        uint32_t b[4];
+        uint32_t b[8];
         ldmatrix_x4(b, slot + lds);
-        uint32_t ah[2][4], al[2][4];
+        ldmatrix_x4(b + 4, slot + lds + 64);
+        uint32_t ah[4][4], al[4][4];
         const float2 z = make_float2(0.0f, 0.0f);
-        const int k = cs * 32;
+        const int k = cs * SK_KS;
 #pragma unroll
-        for (int sub = 0; sub < 2; ++sub) {
+        for (int sub = 0; sub < 4; ++sub) {
             float2 x0, x1, x2, x3;
             if (XFULL) {
                 const int kk = k + 16 * sub;
@@ -1108,7 +1118,7 @@ __global__ void __launch_bounds__(SK_WARPS * 32) skinny_kernel(const float* __re
         __syncwarp();
         issue();
 #pragma unroll
-        for (int sub = 0; sub < 2; ++sub) {
+        for (int sub = 0; sub < 4; ++sub) {
             const uint32_t bb[2] = {b[2 * sub], b[2 * sub + 1]};
             mma_bf16(ch, ah[sub], bb);
             if (SPLIT) mma_bf16(cl, al[sub], bb);
@@ -1136,7 +1146,7 @@ cudaError_t skinny_launch(const float* x, int ldx, const void* w, int N, int K, 
     static bool attr = false;
     if (!attr) {
         const size_t most = XFULL ? SK_XFULL_BYTES + (size_t)SK_WARPS * STAGES * SK_W
-                                  : (size_t)SK_WARPS * STAGES * skinny_stage(false, STAGES >= 16 ? 4 : 16);
+                                  : (size_t)SK_WARPS * STAGES * skinny_stage(false, STAGES >= 8 ? 4 : 16);
         const cudaError_t e = cudaFuncSetAttribute(skinny_kernel<SPLIT, XFULL, STAGES, SK_WARPS>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)most);
         if (e != cudaSuccess) return e;
         attr = true;
@@ -1157,9 +1167,11 @@ cudaError_t skinny_launch(const float* x, int ldx, const void* w, int N, int K, 
 
 template <bool SPLIT>
 cudaError_t skinny_pick(const float* x, int ldx, const void* w, int N, int K, float* y, int ldy, int M, cudaStream_t st) {
-    if ((size_t)M * (K + 8) * 4 <= SK_XFULL_BYTES) return skinny_launch<SPLIT, true, 16, 4>(x, ldx, w, N, K, y, ldy, M, st);
-    if (M > 4) return skinny_launch<SPLIT, false, 6, 4>(x, ldx, w, N, K, y, ldy, M, st);
-    return skinny_launch<SPLIT, false, 16, 4>(x, ldx, w, N, K, y, ldy, M, st);
+    // 8 stages of 64 k: 7 KB of W in flight per warp. More rows than 4 without XFULL: 3 (shared memory).
+    const size_t xb = (size_t)M * (K + 8) * 4;
+    if (xb <= SK_XFULL_BYTES) return skinny_launch<SPLIT, true, 8, 4>(x, ldx, w, N, K, y, ldy, M, st);
+    if (M > 4) return skinny_launch<SPLIT, false, 3, 4>(x, ldx, w, N, K, y, ldy, M, st);
+    return skinny_launch<SPLIT, false, 8, 4>(x, ldx, w, N, K, y, ldy, M, st);
 }
 
 // Decodes MXFP4 rows of one matrix [N, K] to FP32 (checks).
@@ -1239,10 +1251,14 @@ cudaError_t quench6k_m5_gdp_conv(const float* proj, int ld, int T, const float* 
     M5_LAUNCH(gdp_conv_kernel<<<(GCONV + 255) / 256, 256, 0, st>>>(proj, ld, T, w, state, out));
 }
 
+constexpr int GDP_SPLIT_T = 64;
+
 cudaError_t quench6k_m5_gdp_scan(const float* conv, const float* proj, int ld, int dcol, int bcol, const float* a_log,
                                  const float* dt_bias, float* state, int T, float* out, int ldo, cudaStream_t st) {
     if (T == 0) return cudaSuccess;
-    M5_LAUNCH(gdp_scan_kernel<<<GH, 256, 0, st>>>(conv, proj, ld, dcol, bcol, a_log, dt_bias, state, T, out, ldo));
+    // Few tokens: 16 rows per block (96 blocks); long chunks: 64 (the per-token prologue once per head).
+    if (T <= GDP_SPLIT_T) M5_LAUNCH(gdp_scan_kernel<16><<<dim3(GH, GV / 16), 64, 0, st>>>(conv, proj, ld, dcol, bcol, a_log, dt_bias, state, T, out, ldo));
+    M5_LAUNCH(gdp_scan_kernel<64><<<dim3(GH, 1), 256, 0, st>>>(conv, proj, ld, dcol, bcol, a_log, dt_bias, state, T, out, ldo));
 }
 
 cudaError_t quench6k_m5_gdp_gated_norm(const float* o, int ldo, const float* z, int ldz, const float* w, float eps, int T,
@@ -1332,7 +1348,7 @@ cudaError_t quench6k_m5_split(const float* x, int ldx, int rows, int n, void* hi
 
 cudaError_t quench6k_m5_skinny(const float* x, int ldx, const void* w, int N, int K, float* y, int ldy, int M, int split, cudaStream_t st) {
     if (M == 0 || N == 0) return cudaSuccess;
-    if (M > 16 || K % 32 != 0 || ldx % 4 != 0 || (uintptr_t)x % 16 != 0 || (uintptr_t)w % 16 != 0) return cudaErrorInvalidValue;
+    if (M > 16 || K % SK_KS != 0 || ldx % 4 != 0 || (uintptr_t)x % 16 != 0 || (uintptr_t)w % 16 != 0) return cudaErrorInvalidValue;
     return split ? skinny_pick<true>(x, ldx, w, N, K, y, ldy, M, st) : skinny_pick<false>(x, ldx, w, N, K, y, ldy, M, st);
 }
 

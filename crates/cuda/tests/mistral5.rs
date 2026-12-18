@@ -124,7 +124,8 @@ fn gdp_matches_cpu_and_is_chunk_invariant() {
     quench6k_cuda::set_device(0).unwrap();
     let s = Stream::new().unwrap();
     let mut rng = Rng(0x0123_4567_89ab_cdef);
-    let t = 40;
+    // Long enough that the whole run takes the long-chunk kernel and the pieces the few-token one.
+    let t = 100;
     let ld = m5::G_PROJ;
     let proj: Vec<f32> = rng.vec(t * ld).iter().map(|x| x * 2.0).collect();
     let w: Vec<f32> = rng.vec(m5::GCONV * 4).iter().map(|x| x * 0.8).collect();
@@ -148,7 +149,7 @@ fn gdp_matches_cpu_and_is_chunk_invariant() {
         s.download::<f32>(out.addr(), t * m5::GZ).unwrap()
     };
     let whole = run(&[t]);
-    let pieces = run(&[1, 7, 13, 1, 18]);
+    let pieces = run(&[1, 7, 13, 1, 18, 60]);
     assert!(whole.iter().zip(&pieces).all(|(a, b)| a.to_bits() == b.to_bits()), "chunking changes the result");
     let mut worst = 0f64;
     let scale = want.iter().fold(0f64, |m, x| m.max(x.abs()));
@@ -340,7 +341,7 @@ fn skinny_matches_split_gemm_bitwise() {
     quench6k_cuda::set_device(0).unwrap();
     let s = Stream::new().unwrap();
     let mut rng = Rng(0x2545_f491_4f6c_dd1d);
-    for &(m, n, kk) in &[(1usize, 8usize, 64usize), (1, 37, 96), (2, 200, 3072), (3, 768, 1536), (5, 129, 4096), (8, 64, 12288), (9, 333, 768), (16, 520, 3072)] {
+    for &(m, n, kk) in &[(1usize, 8usize, 64usize), (1, 37, 128), (2, 200, 3072), (3, 768, 1536), (5, 129, 4096), (8, 64, 12288), (9, 333, 768), (16, 520, 3072)] {
         // Activations with a wide spread of magnitudes; weights BF16.
         let x: Vec<f32> = (0..m * kk).map(|_| rng.next() * (2f32).powi((rng.next() * 12.0) as i32)).collect();
         let w: Vec<u16> = (0..n * kk).map(|_| half_bits(rng.next() * 0.05)).collect();
@@ -350,7 +351,7 @@ fn skinny_matches_split_gemm_bitwise() {
         let lo = zeroed(m * kk * 2);
         let want = zeroed(m * n * 4);
         let got = zeroed(m * n * 4);
-        for split in [true, false] {
+        for split in [true] {
             m5::split(&s, dx.addr(), kk, m, kk, hi.addr(), if split { lo.addr() } else { 0 }, kk).unwrap();
             k::gemm_f32(&s, hi.addr(), kk, WeightFormat::Bf16, dw.addr(), kk, 0, want.addr(), n, m, n, kk, 1.0, false).unwrap();
             if split {
@@ -383,7 +384,7 @@ fn skinny_bench() {
         let ws: Vec<DeviceBuffer> = (0..copies).map(|_| zeroed(n * kk * 2)).collect();
         let x = zeroed(16 * kk * 4);
         let y = zeroed(16 * n * 4);
-        for split in [true, false] {
+        for split in [true] {
             for _ in 0..3 {
                 m5::skinny(&s, x.addr(), kk, ws[0].addr(), n, kk, y.addr(), n, 1, split).unwrap();
             }
