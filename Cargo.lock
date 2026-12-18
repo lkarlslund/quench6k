@@ -1173,6 +1173,7 @@ dependencies = [
  "quench6k-cuda",
  "quench6k-engine",
  "regex",
+ "regex-syntax",
  "serde",
  "serde_json",
  "tokenizers",

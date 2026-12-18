@@ -24,6 +24,9 @@ pub struct Chat {
     /// Qwen4 (`qwen4_moe`): the template takes enable_thinking and reasoning_effort xhigh, high, low or
     /// off (see [`qwen4_vars`]).
     pub qwen4: bool,
+    /// Mistral 5 (tekken.json, no tokenizer.json): prompts render through [`crate::mistral5_chat`], and decoded
+    /// output is rewritten to the plain tags the server parses (see [`M5Chat::text`]).
+    pub m5: Option<Box<M5Chat>>,
     /// Encodings of `<|im_start|>`-delimited prompt segments (see [`Chat::encode`]) and their total
     /// text bytes.
     segments: std::sync::Mutex<(std::collections::HashMap<String, Vec<i32>>, usize)>,
@@ -35,6 +38,23 @@ const SEGMENT_CACHE_BYTES: usize = 64 << 20;
 impl Chat {
     /// `template`: a chat template file overriding the model's `chat_template.jinja`.
     pub fn load(model_dir: &Path, template: Option<&Path>) -> Result<Self> {
+        let tekken = crate::tekken::tokenizer_path(model_dir);
+        if !model_dir.join("tokenizer.json").exists() && tekken.exists() {
+            anyhow::ensure!(template.is_none(), "this model's chat format is built in (no chat template file)");
+            let m5 = M5Chat::load(&tekken)?;
+            return Ok(Self {
+                hy4: false,
+                inkling: false,
+                nemotron: false,
+                qwen4: false,
+                tokenizer: tokenizers::Tokenizer::new(tokenizers::models::bpe::BPE::default()),
+                env: minijinja::Environment::new(),
+                stop_tokens: vec![m5.eos as i32],
+                im_start: None,
+                m5: Some(Box::new(m5)),
+                segments: Default::default(),
+            });
+        }
         let model_type = std::fs::read(model_dir.join("config.json"))
             .ok()
             .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
@@ -162,6 +182,7 @@ impl Chat {
             env,
             stop_tokens,
             im_start,
+            m5: None,
             segments: Default::default(),
         })
     }
@@ -317,6 +338,9 @@ impl Chat {
     }
 
     pub fn token_id(&self, text: &str) -> Option<i32> {
+        if let Some(m) = &self.m5 {
+            return m.tok.special(text).ok().map(|i| i as i32);
+        }
         self.tokenizer.token_to_id(text).map(|i| i as i32)
     }
 
@@ -325,6 +349,10 @@ impl Chat {
     /// and a conversation re-sent with a new turn (as agents do) only tokenizes its new messages.
     pub fn encode(&self, text: &str) -> Result<Vec<i32>> {
         const MARK: &str = "<|im_start|>";
+        if let Some(m) = &self.m5 {
+            // Raw prompts: special tokens written as text are those tokens.
+            return Ok(m.tok.encode_with_specials(text).into_iter().map(|i| i as i32).collect());
+        }
         if self.im_start.is_none() || text.len() < 4096 {
             return self.encode_plain(text);
         }
@@ -367,6 +395,9 @@ impl Chat {
     }
 
     pub fn decode(&self, ids: &[i32], skip_special: bool) -> Result<String> {
+        if let Some(m) = &self.m5 {
+            return if skip_special { m.text(ids, &mut false) } else { m.tok.decode(&ids.iter().map(|&i| i as u32).collect::<Vec<_>>(), true) };
+        }
         let ids: Vec<u32> = ids.iter().map(|&i| i as u32).collect();
         if self.inkling {
             let ids: Vec<i32> = ids.iter().map(|&i| i as i32).collect();
@@ -535,6 +566,72 @@ fn py_json(v: &Value) -> String {
     }
 }
 
+/// Mistral 5's tokenizer (tekken) and the ids of the output's control tokens.
+pub struct M5Chat {
+    pub tok: crate::tekken::Tekken,
+    pub eos: u32,
+    pub calls: u32,
+    think: u32,
+    end_think: u32,
+    args: u32,
+}
+
+impl M5Chat {
+    fn load(path: &Path) -> Result<Self> {
+        let tok = crate::tekken::Tekken::load(path)?;
+        Ok(Self {
+            eos: tok.eos(),
+            calls: tok.special("[TOOL_CALLS]")?,
+            think: tok.special("[THINK]")?,
+            end_think: tok.special("[/THINK]")?,
+            args: tok.special("[ARGS]")?,
+            tok,
+        })
+    }
+
+    /// Output ids as text with the plain tags the server parses: `[THINK]` / `[/THINK]` as `<think>` /
+    /// `</think>`, each call `[TOOL_CALLS]name[ARGS]{json}` as `<tool_call>\nname[ARGS]{json}\n</tool_call>`
+    /// (closed by the next call or the end of the turn); other control tokens dropped. `in_call`: whether the
+    /// text starts inside a call; it advances to the end of `ids`.
+    pub fn text(&self, ids: &[i32], in_call: &mut bool) -> Result<String> {
+        let mut out = String::new();
+        let mut run: Vec<u32> = Vec::new();
+        let flush = |run: &mut Vec<u32>, out: &mut String| -> Result<()> {
+            if !run.is_empty() {
+                out.push_str(&self.tok.decode(run, false)?);
+                run.clear();
+            }
+            Ok(())
+        };
+        for &id in ids {
+            let id = id as u32;
+            if !self.tok.is_special(id) {
+                run.push(id);
+                continue;
+            }
+            flush(&mut run, &mut out)?;
+            if id == self.think {
+                out.push_str("<think>");
+            } else if id == self.end_think {
+                out.push_str("</think>");
+            } else if id == self.calls {
+                if *in_call {
+                    out.push_str("\n</tool_call>");
+                }
+                out.push_str("<tool_call>\n");
+                *in_call = true;
+            } else if id == self.args {
+                out.push_str("[ARGS]");
+            } else if id == self.eos && *in_call {
+                out.push_str("\n</tool_call>");
+                *in_call = false;
+            }
+        }
+        flush(&mut run, &mut out)?;
+        Ok(out)
+    }
+}
+
 /// Incremental detokenization: the text of all ids so far, emitted as new suffixes. A trailing
 /// replacement character (an incomplete UTF-8 sequence) is held back until it completes.
 #[derive(Default)]
@@ -547,6 +644,8 @@ pub struct TextStream {
     read: usize,
     /// Inkling: the output's state at `prefix`.
     ink: InkState,
+    /// Mistral 5: whether `prefix` is inside a tool call.
+    m5_call: bool,
 }
 
 impl TextStream {
@@ -557,11 +656,16 @@ impl TextStream {
         if chat.inkling {
             chat.inkling_text(&ids[..prefix], &mut ink)?;
         }
+        let mut m5_call = false;
+        if let Some(m) = &chat.m5 {
+            m.text(&ids[..prefix], &mut m5_call)?;
+        }
         Ok(Self {
             ids: ids.to_vec(),
             prefix,
             read: ids.len(),
             ink,
+            m5_call,
         })
     }
 
@@ -573,7 +677,11 @@ impl TextStream {
     pub fn push(&mut self, chat: &Chat, id: i32) -> Result<String> {
         self.ids.push(id);
         let mut at_read = self.ink;
-        let (shown, text) = if chat.inkling {
+        let mut call_at_read = self.m5_call;
+        let (shown, text) = if let Some(m) = &chat.m5 {
+            let shown = m.text(&self.ids[self.prefix..self.read], &mut call_at_read)?;
+            (shown, m.text(&self.ids[self.prefix..], &mut self.m5_call.clone())?)
+        } else if chat.inkling {
             let shown = chat.inkling_text(&self.ids[self.prefix..self.read], &mut at_read)?;
             (shown, chat.inkling_text(&self.ids[self.prefix..], &mut self.ink.clone())?)
         } else {
@@ -592,6 +700,7 @@ impl TextStream {
         self.prefix = self.read;
         self.read = self.ids.len();
         self.ink = at_read;
+        self.m5_call = call_at_read;
         Ok(text[shown.len()..].to_string())
     }
 }

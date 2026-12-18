@@ -5,6 +5,11 @@ mod flint;
 mod hy4;
 mod inkling;
 mod inkling_batch;
+mod mistral5;
+// Mistral 5 tokenizer and chat format. The server renders prompts with them and parses output through
+// chat::M5Chat; the id-level output parser and streaming decoder serve the tests.
+#[allow(dead_code)]
+mod mistral5_chat;
 mod nemotron;
 mod gpumon;
 mod kbench;
@@ -14,6 +19,8 @@ mod multi;
 mod overlay;
 mod sass;
 mod serve;
+#[allow(dead_code)]
+mod tekken;
 mod traffic;
 
 use std::path::PathBuf;
@@ -564,6 +571,9 @@ enum Command {
     /// Inkling 2 (inkling2_loop) commands.
     #[command(subcommand)]
     Inkling(inkling::InklingCmd),
+    /// Mistral 5 Nano (consolidated NemoChonk checkpoint) commands.
+    #[command(subcommand)]
+    Mistral5(mistral5::Mistral5Cmd),
     /// Nemotron-H (nemotron_h: Nemotron 3 Super, Munin 2.0) commands.
     #[command(subcommand)]
     Nemotron(nemotron::NemotronCmd),
@@ -994,6 +1004,7 @@ fn main() -> Result<()> {
         Command::Flint(cmd) => flint::run(cmd)?,
         Command::Hy4(cmd) => hy4::run(cmd)?,
         Command::Inkling(cmd) => inkling::run(cmd)?,
+        Command::Mistral5(cmd) => mistral5::run(cmd)?,
         Command::Nemotron(cmd) => nemotron::run(cmd)?,
         Command::LongctxCheck { model, context, seqs, steps, positions } => longctx::run(&model, context, &seqs, steps, &positions)?,
         Command::Gate {

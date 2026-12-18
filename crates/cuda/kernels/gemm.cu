@@ -35,7 +35,9 @@ SQ_DEVICE void store_out<__nv_bfloat16>(__nv_bfloat16* p, float v, bool accumula
 // WF (weight format): 0 BF16; 1 FP8 E4M3 or 2 INT8 [N, K] (ldw in elements = bytes) with an FP32 scale
 // per row, converted exactly to BF16 while staging the tile, the row scale applied in the epilogue;
 // 3 INT8 with an FP32 scale per 64 weights of a row ([N, K / 64]), applied while staging; 5 FP8 E4M3 with an
-// FP32 scale per 128 x 128 block ([ceil(N / 128), K / 128]), applied while staging.
+// FP32 scale per 128 x 128 block ([ceil(N / 128), K / 128]), applied while staging; 4 MXFP8: FP8 E4M3 with a
+// UE8M0 byte scale per 32 weights of a row (bytes [N, K / 32], passed as row_scale), applied while staging
+// (exact for MXFP8 values that are BF16 numbers: the BF16 matrix's bits).
 // HyperConnection up-projection with the mix fused into the epilogue (MIX): the CTA's 128 columns are
 // 32 features d0 .. d0 + 31 of each of the 4 streams (warp_n = stream), so
 //   m[t, d] = mean_s sigmoid(u[t, s, d]) * n[t, s, d] * (1 + g[s, d])
@@ -75,7 +77,7 @@ __global__ void __launch_bounds__(THREADS, BMT * BNT <= 128 * 128 ? 2 : 1) gemm_
     const uint8_t* W8 = static_cast<const uint8_t*>(Wv);
     extern __shared__ __align__(16) unsigned char gemm_smem[];
     auto sA = reinterpret_cast<__nv_bfloat16 (*)[BMT * BK]>(gemm_smem);
-    static_assert((!MIX || (size_t)4 * 64 * 33 * 4 <= (size_t)STAGES * (BMT + BNT) * BK * 2) && ((BNT == 128 && BMT == 128) || (!MIX && (WF == 0 || WF == 3 || WF == 5) && (BNT * BMT == 128 * 256 || (BMT == 64 && BNT == 128)))), "unsupported tile");
+    static_assert((!MIX || (size_t)4 * 64 * 33 * 4 <= (size_t)STAGES * (BMT + BNT) * BK * 2) && ((BNT == 128 && BMT == 128) || (!MIX && (WF == 0 || WF == 3 || WF == 4 || WF == 5) && (BNT * BMT == 128 * 256 || (BMT == 64 && BNT == 128)))), "unsupported tile");
     constexpr int WM = BMT / 64, WN = 8 / WM, WTN = BNT / WN;  // warp grid; warp tile 64 x WTN
     auto sB = reinterpret_cast<__nv_bfloat16 (*)[BNT * BK]>(gemm_smem + (size_t)STAGES * BMT * BK * 2);
 
@@ -134,6 +136,8 @@ __global__ void __launch_bounds__(THREADS, BMT * BNT <= 128 * 128 ? 2 : 1) gemm_
             for (int u = 0; u < NU; ++u) braw[u] = __ldg(reinterpret_cast<const uint4*>(W8 + (size_t)bgn * ldw + k + bc + 16 * u));
             if constexpr (WF == 3) bgs = row_scale[(size_t)bgn * (K / 64) + (k + bc) / 64];
             if constexpr (WF == 5) bgs = row_scale[(size_t)(bgn >> 7) * (K >> 7) + ((k + bc) >> 7)];
+            if constexpr (WF == 4)
+                bgs = __uint_as_float((uint32_t)reinterpret_cast<const uint8_t*>(row_scale)[(size_t)bgn * (K / 32) + (k + bc) / 32] << 23);
         }
     };
     auto store_b = [&](int stage) {
@@ -143,7 +147,7 @@ __global__ void __launch_bounds__(THREADS, BMT * BNT <= 128 * 128 ? 2 : 1) gemm_
             __nv_bfloat16* dst1 = &sB[stage][sw(br, bc + 16 * u + 8)];
             if (bgn < N) {
                 uint32_t packed[8];
-                if constexpr (WF == 5) {
+                if constexpr (WF == 5 || WF == 4) {
                     const __nv_fp8x2_storage_t* p = reinterpret_cast<const __nv_fp8x2_storage_t*>(&braw[u]);
 #pragma unroll
                     for (int i = 0; i < 8; ++i) {
@@ -168,7 +172,7 @@ __global__ void __launch_bounds__(THREADS, BMT * BNT <= 128 * 128 ? 2 : 1) gemm_
             }
         }
     };
-    constexpr bool PIPE_B = WF == 2 || WF == 3 || WF == 5;
+    constexpr bool PIPE_B = WF == 2 || WF == 3 || WF == 4 || WF == 5;
 
 #pragma unroll
     for (int s = 0; s < STAGES - 1; ++s) {
@@ -298,7 +302,8 @@ cudaError_t launch(int fmt, const void* X, int ldx, const void* W, int ldw, cons
     static bool configured = false;
     static int sms = 0;
     if (!configured) {
-        for (const void* kern : {(const void*)gemm_kernel<OutT, 0>, (const void*)gemm_kernel<OutT, 3>, (const void*)gemm_kernel<OutT, 5>}) {
+        for (const void* kern : {(const void*)gemm_kernel<OutT, 0>, (const void*)gemm_kernel<OutT, 3>, (const void*)gemm_kernel<OutT, 4>,
+                                 (const void*)gemm_kernel<OutT, 5>}) {
             const cudaError_t e = cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)GEMM_SMEM);
             if (e != cudaSuccess) return e;
         }
@@ -307,7 +312,7 @@ cudaError_t launch(int fmt, const void* X, int ldx, const void* W, int ldw, cons
             if (e != cudaSuccess) return e;
         }
         for (const void* kern : {(const void*)gemm_kernel<OutT, 0, false, 3, 128, 256>, (const void*)gemm_kernel<OutT, 3, false, 3, 128, 256>,
-                                 (const void*)gemm_kernel<OutT, 5, false, 3, 128, 256>}) {
+                                 (const void*)gemm_kernel<OutT, 4, false, 3, 128, 256>, (const void*)gemm_kernel<OutT, 5, false, 3, 128, 256>}) {
             const cudaError_t e = cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)gemm_smem_bytes(3, 256, 128));
             if (e != cudaSuccess) return e;
         }
@@ -322,7 +327,7 @@ cudaError_t launch(int fmt, const void* X, int ldx, const void* W, int ldw, cons
     const dim3 grid_w((N + BN - 1) / BN, (M + 255) / 256);
     const bool wide = ctas > 2 * sms && (int)(grid_w.x * grid_w.y) >= 4 * sms;
     const bool two = !wide;
-    const float* sc = fmt == 3 || fmt == 5 ? scale : nullptr;
+    const float* sc = fmt == 3 || fmt == 4 || fmt == 5 ? scale : nullptr;
     auto go = [&](auto kern, size_t smem, dim3 g) {
         return sq_launch(kern, g, THREADS, smem, stream, x, ldx, W, ldw, sc, y, ldy, M, N, K, alpha, accumulate != 0, MixArgs{}, (float*)nullptr, BatchArgs{});
     };
@@ -335,6 +340,8 @@ cudaError_t launch(int fmt, const void* X, int ldx, const void* W, int ldw, cons
                         : two ? go(gemm_kernel<OutT, 0>, GEMM_SMEM, grid) : go(gemm_kernel<OutT, 0>, GEMM_SMEM, grid));
     else if (fmt == 5)
         SQ_CHECK_LAUNCH(wide ? go(gemm_kernel<OutT, 5, false, 3, 128, 256>, wide_smem, grid_w) : go(gemm_kernel<OutT, 5>, GEMM_SMEM, grid));
+    else if (fmt == 4)
+        SQ_CHECK_LAUNCH(wide ? go(gemm_kernel<OutT, 4, false, 3, 128, 256>, wide_smem, grid_w) : go(gemm_kernel<OutT, 4>, GEMM_SMEM, grid));
     else
         return cudaErrorInvalidValue;
     SQ_RETURN_LAUNCH();

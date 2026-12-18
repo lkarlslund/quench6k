@@ -77,7 +77,7 @@ stacked per layer and attention projections BF16 or FP8 with a scale per 128 x 1
 | [Avifenesh/Hy4-flash-NVFP4](https://huggingface.co/Avifenesh/Hy4-flash-NVFP4) | NVFP4 experts with a scale per expert, FP8 attention, FP8 Engram tables with a scale per row (161 GB) |
 
 `quench6k serve --model DIR` detects the model and serves up to `--slots` requests at once (see
-[Slots for Inkling 2, Hy4-flash and Flint](#slots-for-inkling-2-hy4-flash-and-flint); prefix reuse,
+[Slots for Inkling 2, Hy4-flash, Flint, Nemotron-H and Mistral 5](#slots-for-inkling-2-hy4-flash-flint-nemotron-h-and-mistral-5); prefix reuse,
 drafted decoding, tool calls, reasoning efforts `none`/`high`/`max`); steering, adapters, vision,
 edits and stored contexts are not available for it. About 87 GiB of weights load onto the GPU; the
 shared experts, the latent projections around the routed experts and the LM head are quantized to FP8 at
@@ -162,7 +162,7 @@ residuals" that mix earlier block sums into each sublayer's input) runs from its
 | [thinkingmachines/Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) | NVFP4 experts (MXFP8 in the last four layers), BF16 elsewhere, DSpark drafter in `mtp.safetensors` (20 GB) |
 
 `quench6k serve --model DIR` detects the model and serves up to `--slots` requests at once (see
-[Slots for Inkling 2, Hy4-flash and Flint](#slots-for-inkling-2-hy4-flash-and-flint); prefix reuse while
+[Slots for Inkling 2, Hy4-flash, Flint, Nemotron-H and Mistral 5](#slots-for-inkling-2-hy4-flash-flint-nemotron-h-and-mistral-5); prefix reuse while
 the rings still hold it, drafted decoding, tool calls, reasoning efforts `none` .. `max`); steering,
 adapters, vision, edits and stored contexts are not available for it, and the vision tower is not
 supported yet. The model's message tokens (`<|message_model|>`, `<|content_thinking|>`,
@@ -276,6 +276,53 @@ rows per token, and most of it is never in the page cache; on a compressed file 
 prefill 4.2K instead of 10.7K tokens/s). Check with `filefrag -v FILE | grep -c encoded` (must be 0);
 to rewrite a file uncompressed on btrfs, create the copy with `chattr +m` set before writing to it
 (`cp --reflink=never`), then replace the original.
+
+### Mistral 5 Nano (preview)
+
+Mistral 5 Nano (the consolidated `NemoChonk-Nano-95B-A7B-Preview` checkpoint: `params.json`,
+`consolidated-*.safetensors`, `tekken.json`) has 72 sublayers in 40 blocks of one mixer and at most one FFN:
+32 gated DeltaProduct mixers (24 heads, three Householder steps per token), 8 sparse multi-query attention
+layers (16 query heads of 256, one key/value head, no positional encoding) whose lightning indexer picks
+2048 keys per query, 28 latent MoE FFNs (512 MXFP4 experts in a 768-wide latent space, 10 per token, plus a
+shared expert) and 4 dense FFNs. Three residual streams are read and written through learned sigmoid weights.
+
+`quench6k serve --model DIR` serves it in the slot scheduler ([Slots](#slots-for-inkling-2-hy4-flash-flint-nemotron-h-and-mistral-5))
+with MTP drafts, tool calls, reasoning and images. `quench6k mistral5 plan --model DIR` checks the tensor
+coverage and prints the device memory by part (about 54 GiB of weights, plus 5280 bytes per token of
+context); `score` writes teacher-forced distributions (oracle.distributions/1), `generate` decodes greedily
+from token ids (`--ids` or a fixture's prompt, `--mtp N` with drafts; decode the output with the tokenizer
+outside), `mtp-check` and `batch-check` compare drafted and batched decoding with plain greedy decoding
+token for token, and `check-weights` writes the load-time weight conversions for comparison with
+`tools/ref/mistral5_ref.py`.
+
+Chat: prompts render as `mistral_common` renders them for this tokenizer (tekken v15), from the request
+body as sent (object key order kept, so tool schemas and past tool-call arguments render as Python's
+`json` writes them), with each image's `[IMG]` grid. Reasoning efforts map to the model's three: `none`,
+`minimal` and `low` to low, `medium` and `high` to high, `xhigh` and `max` to max; thinking turned off
+(`enable_thinking: false`, `--no-thinking`) is low, as the model always opens a reasoning block; no
+effort is high. The output's `[THINK]` block is the reasoning content and each `[TOOL_CALLS]name[ARGS]{..}`
+a tool call (OpenAI `tool_calls` with ids, Anthropic `tool_use`), validated against the tools' schemas.
+Images come as `image_url` parts (Anthropic `image` blocks): base64 data URLs (the server fetches
+no URLs); they are scaled down to at most 1540 px a side and split into 28 px
+cells as `mistral_common` does (PNG decodes to the same pixels; other formats may differ slightly in
+decoding), and the vision tower (FP32) encodes each image alone, so an image's embeddings do not depend
+on the request's other images; recent images' embeddings are kept for the next turn.
+
+The MTP layer drafts up to `QUENCH6K_M5_DRAFTS` tokens per pass (default 2), stopping once the drafts'
+stated probabilities multiply to less than `QUENCH6K_M5_STOP_CONF` (default 0.7); `QUENCH6K_M5_MTP=0`
+does not load the layer. Verification steps keep each row's GDP states as records and commit the
+accepted rows, so drafted output is token-identical to plain greedy output.
+
+Formats and precision: the routed experts stay MXFP4 as stored and run W4A8 (MXFP8 activations with the
+scale rounded up, the fc1 output rounded to BF16 before the clamp, as served); the FP8 projections are
+quantized at load from their BF16 masters with the checkpoint's scales (exact in BF16) and kept as BF16;
+everything else is BF16 as stored. The residual streams, the gated DeltaProduct recurrence (the exact
+sequential one) and the router are FP32; the key/value cache and the indexer are FP8 with a power-of-two
+scale per 128 values, as trained; projection inputs go to the GEMMs as two BF16 parts, hi + lo
+(`QUENCH6K_M5_ACT=bf16` rounds them to BF16 instead; `QUENCH6K_M5_HEAD=bf16` likewise for the head).
+Results do not depend on how a sequence is split into chunks. `tools/ref/mistral5_gate.py` checks an
+engine's distributions against the reference's precise mode and the vLLM fork the model was published
+with, using the fork's run-to-run spread as the noise floor.
 
 ### Nemotron 3 Super / Munin 2.0
 
@@ -402,7 +449,7 @@ requests, counting what idle slots hold as free. Otherwise it waits for a runnin
 so a newer request never cuts a running one short. A request alone always starts. A completion longer
 than its plan grows into free memory; only if none is left does it fail.
 
-### Slots for Inkling 2, Hy4-flash, Flint and Nemotron-H
+### Slots for Inkling 2, Hy4-flash, Flint, Nemotron-H and Mistral 5
 
 These models run in a scheduler of their own over their engines (`crates/cli/src/serve/slots.rs`), with
 the same policies:
@@ -454,6 +501,12 @@ the same policies:
   - Nemotron-H: 9 KiB per position (BF16 caches; 4.6 KiB with `--kv fp8`) plus 190 MiB of Mamba states
     per sequence and up to two snapshots of them. Prompts prefill canonically as for Inkling 2; while no
     other request decodes, a prefill call takes up to four whole chunks (8192 tokens).
+  - Mistral 5: 6436 bytes per position (FP8 caches and indexer keys, the MTP layer's BF16 cache)
+    plus 30 MiB of recurrent state per sequence and up to two snapshots of it at prompt ends. Every
+    row is independent of how a sequence is split into steps, so a cached prefix is reused at any
+    position (the live sequence, or a prompt-end snapshot below the new prompt's first difference or
+    first changed image) with the bits of a cold prefill. Steps of several sequences run eagerly (one
+    sequence: CUDA graphs); the MTP layer catches up and drafts for all of them in one pass.
 
 ## HTTP API
 
@@ -862,4 +915,11 @@ the inspector's edits.
 | `QUENCH6K_NEM_DUMP=DIR`, `QUENCH6K_NEM_LOG_PREFILL=1`, `QUENCH6K_NEM_PROFILE=1\|decode` | Nemotron-H debugging: hidden states after each layer; the server logs each prefill call's tokens and position; `bench` puts its prefills (or decode steps 9 on) in a profiler capture range |
 | `QUENCH6K_NEM_VC_DUMP=DIR`, `QUENCH6K_NEM_VC_BISECT=1` | Nemotron-H `batch-check --verify`: the first step's per-layer states alone and batched; the first batched step again with a device wait before each kind of launch in turn |
 | `QUENCH6K_NEM_TIME_ROWS=N` | Nemotron-H kernel tests (`time_experts`, `time_dense`): the prefill rows timed |
+| `QUENCH6K_M5_DRAFTS=N` | Mistral 5 server: most MTP drafts per pass (default 2, at most 3) |
+| `QUENCH6K_M5_STOP_CONF=P` | Mistral 5: no further draft once the drafts' stated probabilities multiply below P (default 0.7) |
+| `QUENCH6K_M5_MTP=0` | Mistral 5: do not load the MTP layer (no drafts) |
+| `QUENCH6K_M5_ACT=bf16`, `QUENCH6K_M5_HEAD=bf16` | Mistral 5: projection inputs (the head's) rounded to BF16 instead of split into hi + lo |
+| `QUENCH6K_M5_GRAPHS=0` | Mistral 5: run single-sequence steps and MTP passes eagerly instead of as CUDA graphs |
+| `QUENCH6K_M5_FUSE=0`, `QUENCH6K_M5_OVERLAP=0`, `QUENCH6K_M5_GDP_SEQ=0`, `QUENCH6K_M5_IS_ROWS=0`, `QUENCH6K_M5_SEL_CLUSTER=0` | Mistral 5 A/B timing: separate kernels instead of the fused ones, the shared expert in line, other kernel shapes (the same bits) |
+| `QUENCH6K_M5_PROFILE=1`, `QUENCH6K_M5_KNOCKOUT=OPS`, `QUENCH6K_M5_LOG_PREFILL=1` | Mistral 5 debugging: per-op host timing (synchronizes every op), op groups skipped (timing only: wrong output), the server logs each prefill call |
 | `QUENCH6K_PDL=0` | Launch kernels without programmatic dependent launch (checks whether a result depends on PDL ordering) |

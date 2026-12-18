@@ -1,0 +1,1335 @@
+//! Mistral 5 kernel tests against CPU implementations: the exact top-k selection (ties to the lower index),
+//! the GDP recurrence (FP64 CPU), chunk invariance of the recurrence, and the W4A8 expert path.
+
+use quench6k_cuda::mistral5 as m5;
+use quench6k_cuda::{DeviceBuffer, Stream};
+
+struct Rng(u64);
+impl Rng {
+    fn next(&mut self) -> f32 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        ((self.0 >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
+    }
+    fn vec(&mut self, n: usize) -> Vec<f32> {
+        (0..n).map(|_| self.next()).collect()
+    }
+}
+
+fn upload<T: Copy>(s: &Stream, v: &[T]) -> DeviceBuffer {
+    let b = DeviceBuffer::new(std::mem::size_of_val(v).max(16)).unwrap();
+    s.upload(&b, v).unwrap();
+    b
+}
+
+fn zeroed(bytes: usize) -> DeviceBuffer {
+    DeviceBuffer::zeroed(bytes.max(16)).unwrap()
+}
+
+/// One select call (t rows from pos0, row stride ld) checked against a CPU stable sort.
+fn check_select(s: &Stream, scores: &[f32], ld: usize, pos0: usize, t: usize, k: usize, what: &str) {
+    let ds = upload(s, scores);
+    let sel = zeroed(t * k * 4);
+    let cnt = zeroed(t * 4);
+    m5::select(s, ds.addr(), ld, pos0, 0, t, k, sel.addr(), cnt.addr()).unwrap();
+    let got = s.download::<i32>(sel.addr(), t * k).unwrap();
+    let count = s.download::<i32>(cnt.addr(), t).unwrap();
+    for r in 0..t {
+        let n = pos0 + r + 1;
+        if n <= k {
+            assert_eq!(count[r] as usize, n, "{what} row {r}");
+            assert!((0..n).all(|i| got[r * k + i] == i as i32), "{what} row {r}");
+            continue;
+        }
+        let mut idx: Vec<usize> = (0..n).collect();
+        // Higher score first, then the lower index (a stable sort of the negated scores).
+        idx.sort_by(|&a, &b| scores[r * ld + b].partial_cmp(&scores[r * ld + a]).unwrap().then(a.cmp(&b)));
+        let mut want: Vec<i32> = idx[..k].iter().map(|&i| i as i32).collect();
+        want.sort();
+        assert_eq!(count[r] as usize, k, "{what} row {r}");
+        assert_eq!(&got[r * k..(r + 1) * k], &want[..], "{what} row {r}");
+    }
+}
+
+/// Exact top-k with ties at the k-th value, on both select paths (a cluster per row for few rows, a block per
+/// row for many), short and long rows (n just above k, n not a multiple of the cluster, 256K keys).
+#[test]
+fn select_is_exact_with_ties() {
+    quench6k_cuda::set_device(0).unwrap();
+    let s = Stream::new().unwrap();
+    let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+    let k = 2048;
+    for &(pos0, t, ld, coarse) in &[
+        (3000usize, 5usize, 9000usize, 8.0f32),
+        (3000, 40, 9000, 8.0),
+        (2040, 20, 2070, 8.0),
+        (262_140, 3, 262_150, 8.0),
+        (262_140, 3, 262_150, 4096.0),
+        (100_003, 2, 100_010, 1.0),
+    ] {
+        // Coarse values: many exact ties, including at the k-th value; one row shifted negative.
+        let mut scores = vec![f32::NAN; t * ld];
+        for r in 0..t {
+            let n = pos0 + r + 1;
+            for c in 0..n {
+                scores[r * ld + c] = (rng.next() * 5.0 * coarse).round() / coarse - if r == 2 { 100.0 } else { 0.0 };
+            }
+        }
+        check_select(&s, &scores, ld, pos0, t, k, &format!("pos0 {pos0} t {t} coarse {coarse}"));
+    }
+    // Rows with at most k keys select all of them.
+    let scores = vec![1.0f32; 2 * 200];
+    check_select(&s, &scores, 200, 100, 2, k, "short rows");
+    // A row where every key ties.
+    let scores = vec![0.5f32; 70_000];
+    check_select(&s, &scores, 70_000, 69_999, 1, k, "all equal");
+}
+
+/// CPU GDP (conv + recurrence) in FP64 from the fused projection rows; returns o [t, GH * GV].
+fn gdp_cpu(proj: &[f32], t: usize, w: &[f32], a_log: &[f32], dt_bias: &[f32]) -> Vec<f64> {
+    let ld = m5::G_PROJ;
+    let c = m5::GCONV;
+    let mut conv = vec![0f64; t * c];
+    for ch in 0..c {
+        for tt in 0..t {
+            let mut y = 0f64;
+            for j in 0..4 {
+                let src = tt as isize + j as isize - 3;
+                if src >= 0 {
+                    y += w[ch * 4 + j] as f64 * proj[src as usize * ld + ch] as f64;
+                }
+            }
+            conv[tt * c + ch] = y / (1.0 + (-y).exp());
+        }
+    }
+    let (h, kk, v, nh) = (m5::GH, m5::GK, m5::GV, m5::GNH);
+    let mut out = vec![0f64; t * h * v];
+    for hh in 0..h {
+        let mut st = vec![0f64; v * kk];
+        for tt in 0..t {
+            let row = &conv[tt * c..(tt + 1) * c];
+            let norm = |x: &[f64]| {
+                let ss: f64 = x.iter().map(|a| a * a).sum();
+                x.iter().map(|a| a / (ss + 1e-6).sqrt()).collect::<Vec<f64>>()
+            };
+            let q = norm(&row[hh * kk..(hh + 1) * kk]);
+            let x = proj[tt * ld + m5::G_DECAY_COL + hh] as f64 + dt_bias[hh] as f64;
+            let sp = if x > 20.0 { x } else { x.exp().ln_1p() };
+            let eg = (-(a_log[hh] as f64).exp() * sp).exp();
+            st.iter_mut().for_each(|a| *a *= eg);
+            for j in 0..nh {
+                let kj = norm(&row[m5::GQ + (hh * nh + j) * kk..m5::GQ + (hh * nh + j + 1) * kk]);
+                let vj = &row[m5::GQ + m5::GKW + (hh * nh + j) * v..m5::GQ + m5::GKW + (hh * nh + j + 1) * v];
+                let b = 1.0 / (1.0 + (-(proj[tt * ld + m5::G_BETA_COL + hh * nh + j] as f64)).exp());
+                for vi in 0..v {
+                    let d: f64 = (0..kk).map(|i| st[vi * kk + i] * kj[i]).sum();
+                    let delta = b * (vj[vi] - d);
+                    for i in 0..kk {
+                        st[vi * kk + i] += delta * kj[i];
+                    }
+                }
+            }
+            for vi in 0..v {
+                let o: f64 = (0..kk).map(|i| st[vi * kk + i] * q[i]).sum();
+                out[tt * h * v + hh * v + vi] = o / (kk as f64).sqrt();
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn gdp_matches_cpu_and_is_chunk_invariant() {
+    quench6k_cuda::set_device(0).unwrap();
+    let s = Stream::new().unwrap();
+    let mut rng = Rng(0x0123_4567_89ab_cdef);
+    // Long enough that the whole run takes the long-chunk kernels and the pieces the few-token one (and both).
+    let t = 200;
+    let ld = m5::G_PROJ;
+    let proj: Vec<f32> = rng.vec(t * ld).iter().map(|x| x * 2.0).collect();
+    let w: Vec<f32> = rng.vec(m5::GCONV * 4).iter().map(|x| x * 0.8).collect();
+    let a_log: Vec<f32> = rng.vec(m5::GH).iter().map(|x| x * 0.5).collect();
+    let dt_bias: Vec<f32> = rng.vec(m5::GH);
+    let want = gdp_cpu(&proj, t, &w, &a_log, &dt_bias);
+    let (dw, da, db) = (upload(&s, &w), upload(&s, &a_log), upload(&s, &dt_bias));
+    let run = |splits: &[usize]| -> Vec<f32> {
+        // Long chunks rewrite their gate columns in place: a fresh copy per run.
+        let dp = upload(&s, &proj);
+        let state = zeroed(m5::GH * m5::GV * m5::GK * 4);
+        let conv_state = zeroed(3 * m5::GCONV * 4);
+        let conv = zeroed(t * m5::GCONV * 4);
+        let out = zeroed(t * m5::GZ * 4);
+        let mut at = 0;
+        for &n in splits {
+            let p = dp.addr() + (at * ld * 4) as u64;
+            m5::gdp_conv(&s, p, ld, n, dw.addr(), conv_state.addr(), conv.addr()).unwrap();
+            m5::gdp_scan(&s, conv.addr(), p, ld, da.addr(), db.addr(), state.addr(), n, out.addr() + (at * m5::GZ * 4) as u64, m5::GZ)
+                .unwrap();
+            at += n;
+        }
+        s.download::<f32>(out.addr(), t * m5::GZ).unwrap()
+    };
+    let whole = run(&[t]);
+    for splits in [&[1usize, 7, 13, 1, 18, 60, 64, 36][..], &[65, 1, 134]] {
+        let pieces = run(splits);
+        assert!(whole.iter().zip(&pieces).all(|(a, b)| a.to_bits() == b.to_bits()), "chunking {splits:?} changes the result");
+    }
+    let mut worst = 0f64;
+    let scale = want.iter().fold(0f64, |m, x| m.max(x.abs()));
+    for (g, w) in whole.iter().zip(&want) {
+        worst = worst.max((*g as f64 - w).abs() / scale);
+    }
+    assert!(worst < 1e-5, "GDP vs FP64: max error {worst:e} of the largest output");
+}
+
+fn e2m1(c: u8) -> f32 {
+    let a = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0][(c & 7) as usize];
+    if c & 8 != 0 { -a } else { a }
+}
+
+fn e4m3_round(x: f32) -> f32 {
+    // Round to E4M3 (RTNE, saturating) through exhaustive search over the codes.
+    let vals: Vec<f32> = (0u8..=0x7e).map(quench6k_cuda::nemotron::reference::e4m3_value).collect();
+    let code = quench6k_cuda::nemotron::reference::e4m3_encode(x);
+    let v = vals[(code & 0x7f) as usize];
+    if code & 0x80 != 0 { -v } else { v }
+}
+
+fn mxfp8_cpu(x: &[f32]) -> Vec<f32> {
+    x.chunks(32)
+        .flat_map(|g| {
+            let amax = g.iter().fold(0f32, |m, v| m.max(v.abs()));
+            let r = amax / 448.0;
+            let s = if r > 0.0 { f32::from_bits((r.to_bits() + 0x7FFFFF) & 0x7F800000) } else { 0.0 };
+            g.iter().map(move |&v| if s > 0.0 { e4m3_round(v * (1.0 / s)) * s } else { 0.0 }).collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+#[test]
+fn experts_match_cpu() {
+    quench6k_cuda::set_device(0).unwrap();
+    let s = Stream::new().unwrap();
+    let mut rng = Rng(0x5555_aaaa_1234_4321);
+    let t = 6;
+    let (lat, eh, ne, ke) = (m5::LAT, m5::EH, m5::NE, m5::KE);
+    // Router: token t picks experts from a small set so that experts are shared between tokens.
+    let mut ids = vec![0i32; t * ke];
+    for tt in 0..t {
+        for j in 0..ke {
+            ids[tt * ke + j] = ((tt * 3 + j * 7) % 23 + if j % 2 == 0 { 0 } else { 480 }) as i32;
+        }
+    }
+    let wts: Vec<f32> = rng.vec(t * ke).iter().map(|x| x.abs() + 0.1).collect();
+    let x: Vec<f32> = mxfp8_cpu(&rng.vec(t * lat).iter().map(|v| v * 3.0).collect::<Vec<_>>());
+    // Only the experts used get random weights (the rest stay zero).
+    let used: std::collections::BTreeSet<usize> = ids.iter().map(|&e| e as usize).collect();
+    let mut w1c = vec![0u8; ne * eh * lat / 2];
+    let mut w1s = vec![127u8; ne * eh * lat / 32];
+    let mut w2c = vec![0u8; ne * lat * eh / 2];
+    let mut w2s = vec![127u8; ne * lat * eh / 32];
+    let mut bits = 0x1234_5678u32;
+    let mut rb = || {
+        bits ^= bits << 13;
+        bits ^= bits >> 17;
+        bits ^= bits << 5;
+        bits
+    };
+    for &e in &used {
+        for b in &mut w1c[e * eh * lat / 2..(e + 1) * eh * lat / 2] {
+            *b = rb() as u8;
+        }
+        for b in &mut w1s[e * eh * lat / 32..(e + 1) * eh * lat / 32] {
+            *b = 118 + (rb() % 6) as u8;
+        }
+        for b in &mut w2c[e * lat * eh / 2..(e + 1) * lat * eh / 2] {
+            *b = rb() as u8;
+        }
+        for b in &mut w2s[e * lat * eh / 32..(e + 1) * lat * eh / 32] {
+            *b = 116 + (rb() % 6) as u8;
+        }
+    }
+    let wv = |c: &[u8], sc: &[u8], e: usize, n: usize, k: usize, r: usize, i: usize| -> f32 {
+        let base = e * n * k;
+        let byte = c[(base + r * k + i) / 2];
+        let code = if i % 2 == 0 { byte & 15 } else { byte >> 4 };
+        e2m1(code) * f32::from_bits((sc[(base + r * k + i) / 32] as u32) << 23)
+    };
+    // CPU: per (token, slot): fc1 in f64, rounded to BF16, clamp-square, MXFP8, fc2; weighted sum in slot order.
+    let clamp = 16f32;
+    let mut want = vec![0f64; t * lat];
+    for tt in 0..t {
+        for j in 0..ke {
+            let e = ids[tt * ke + j] as usize;
+            let mut h = vec![0f32; eh];
+            for (r, hv) in h.iter_mut().enumerate() {
+                let acc: f64 = (0..lat).map(|i| wv(&w1c, &w1s, e, eh, lat, r, i) as f64 * x[tt * lat + i] as f64).sum();
+                let y = quench6k_cuda::bf16::to_f32(quench6k_cuda::bf16::from_f32(acc as f32));
+                let a = (clamp * (y / clamp).tanh()).max(0.0);
+                *hv = a * a;
+            }
+            let hq = mxfp8_cpu(&h);
+            for r in 0..lat {
+                let acc: f64 = (0..eh).map(|i| wv(&w2c, &w2s, e, lat, eh, r, i) as f64 * hq[i] as f64).sum();
+                want[tt * lat + r] += wts[tt * ke + j] as f64 * acc;
+            }
+        }
+    }
+    let (dids, dwts, dx) = (upload(&s, &ids), upload(&s, &wts), upload(&s, &x));
+    let (d1c, d1s, d2c, d2s) = (upload(&s, &w1c), upload(&s, &w1s), upload(&s, &w2c), upload(&s, &w2s));
+    let offsets = zeroed(m5::plan_len(t) * 4);
+    let pair_tok = zeroed(t * ke * 4);
+    let pair_of = zeroed(t * ke * 4);
+    let h = zeroed(t * ke * eh * 4);
+    let y = zeroed(t * ke * lat * 4);
+    let acc = zeroed(t * lat * 4);
+    m5::moe_plan(&s, dids.addr(), t, offsets.addr(), pair_tok.addr(), pair_of.addr()).unwrap();
+    let pairs = t * ke;
+    m5::expert_gemm(&s, true, dx.addr(), lat, pair_tok.addr(), offsets.addr(), pairs, d1c.addr(), d1s.addr(), eh, lat, clamp, h.addr(), eh).unwrap();
+    m5::mxfp8_rows(&s, h.addr(), eh, t * ke, eh, h.addr(), eh).unwrap();
+    m5::expert_gemm(&s, false, h.addr(), eh, 0, offsets.addr(), pairs, d2c.addr(), d2s.addr(), lat, eh, clamp, y.addr(), lat).unwrap();
+    // The decode kernels give the same bits.
+    {
+        let h2 = zeroed(t * ke * eh * 4);
+        let y2 = zeroed(t * ke * lat * 4);
+        m5::expert_gemv(&s, true, dx.addr(), lat, pair_tok.addr(), offsets.addr(), t * ke, d1c.addr(), d1s.addr(), eh, lat, clamp, h2.addr(), eh).unwrap();
+        m5::mxfp8_rows(&s, h2.addr(), eh, t * ke, eh, h2.addr(), eh).unwrap();
+        m5::expert_gemv(&s, false, h.addr(), eh, 0, offsets.addr(), t * ke, d2c.addr(), d2s.addr(), lat, eh, clamp, y2.addr(), lat).unwrap();
+        assert_eq!(s.download::<u32>(h.addr(), t * ke * eh).unwrap(), s.download::<u32>(h2.addr(), t * ke * eh).unwrap(), "fc1");
+        assert_eq!(s.download::<u32>(y.addr(), t * ke * lat).unwrap(), s.download::<u32>(y2.addr(), t * ke * lat).unwrap(), "fc2");
+    }
+    m5::moe_combine(&s, y.addr(), lat, pair_of.addr(), dwts.addr(), t, acc.addr(), lat).unwrap();
+    let got = s.download::<f32>(acc.addr(), t * lat).unwrap();
+    let scale = want.iter().fold(0f64, |m, v| m.max(v.abs()));
+    let mut worst = 0f64;
+    for (g, w) in got.iter().zip(&want) {
+        worst = worst.max((*g as f64 - w).abs() / scale);
+    }
+    // fc1 sums differ from f64 only by FP32 rounding, which can flip a BF16 rounding or an MXFP8 code.
+    assert!(worst < 2e-3, "experts vs CPU: max error {worst:e} of the largest output");
+    let mean: f64 = got.iter().zip(&want).map(|(g, w)| (*g as f64 - w).abs()).sum::<f64>() / want.len() as f64 / scale;
+    assert!(mean < 1e-4, "experts vs CPU: mean error {mean:e}");
+}
+
+#[test]
+fn index_scores_stay_in_their_rows() {
+    quench6k_cuda::set_device(0).unwrap();
+    let s = Stream::new().unwrap();
+    let mut rng = Rng(0x7777_1234_abcd_0001);
+    let (iw, ih, id) = (m5::IH * m5::ID, m5::IH, m5::ID);
+    let (pos0, t, topk) = (2100usize, 6usize, 2048usize);
+    let nmax = pos0 + t;
+    // Row stride exactly the longest row: the last key tile reaches past it.
+    let lds = nmax;
+    let qc: Vec<u8> = (0..t * iw).map(|_| (rng.next() * 100.0) as i8 as u8 & 0x77).collect();
+    let qs: Vec<f32> = (0..t * ih).map(|_| 2f32.powi((rng.next() * 4.0) as i32 - 6)).collect();
+    let ld = m5::A_PROJ;
+    let mut proj = vec![0f32; t * ld];
+    for r in 0..t {
+        for h in 0..ih {
+            proj[r * ld + m5::A_IW_COL + h] = rng.next();
+        }
+    }
+    let kc: Vec<u8> = (0..nmax * id).map(|_| (rng.next() * 100.0) as i8 as u8 & 0x77).collect();
+    let ks: Vec<f32> = (0..nmax).map(|_| 2f32.powi((rng.next() * 4.0) as i32 - 6)).collect();
+    let sentinel = 12345.0f32;
+    let scores = vec![sentinel; t * lds + 64];
+    let (dqc, dqs, dp, dkc, dks, dsc) = (upload(&s, &qc), upload(&s, &qs), upload(&s, &proj), upload(&s, &kc), upload(&s, &ks), upload(&s, &scores));
+    m5::index_scores(&s, dqc.addr(), dqs.addr(), dp.addr(), ld, dkc.addr(), dks.addr(), pos0, 0, pos0 + t, t, topk, dsc.addr(), lds).unwrap();
+    let got = s.download::<f32>(dsc.addr(), t * lds + 64).unwrap();
+    let v = |c: u8| quench6k_cuda::nemotron::reference::e4m3_value(c);
+    for r in 0..t {
+        let n = pos0 + r + 1;
+        for c in 0..lds {
+            let g = got[r * lds + c];
+            if c >= n {
+                assert_eq!(g, sentinel, "row {r} wrote column {c} beyond its {n} keys");
+                continue;
+            }
+            let mut want = 0f64;
+            for h in 0..ih {
+                let d: f64 = (0..id).map(|i| v(qc[r * iw + h * id + i]) as f64 * v(kc[c * id + i]) as f64).sum();
+                let w = proj[r * ld + m5::A_IW_COL + h] as f64 * qs[r * ih + h] as f64 / (id as f64).sqrt() * 0.5;
+                want += w * (d * ks[c] as f64).max(0.0);
+            }
+            assert!((g as f64 - want).abs() <= 1e-4 * want.abs().max(1e-3), "row {r} key {c}: {g} vs {want}");
+        }
+    }
+    assert!(got[t * lds..].iter().all(|&x| x == sentinel), "wrote past the buffer");
+}
+
+/// The skinny decode GEMM gives the bits of the prefill path: two BF16 GEMMs (hi, then lo accumulated).
+#[test]
+fn skinny_matches_split_gemm_bitwise() {
+    use quench6k_cuda::kernels::{self as k, WeightFormat};
+    quench6k_cuda::set_device(0).unwrap();
+    let s = Stream::new().unwrap();
+    let mut rng = Rng(0x2545_f491_4f6c_dd1d);
+    for &(m, n, kk) in &[(1usize, 8usize, 64usize), (1, 37, 128), (2, 200, 3072), (3, 768, 1536), (5, 129, 4096), (8, 64, 12288), (9, 333, 768), (16, 520, 3072)] {
+        // Activations with a wide spread of magnitudes; weights BF16.
+        let x: Vec<f32> = (0..m * kk).map(|_| rng.next() * (2f32).powi((rng.next() * 12.0) as i32)).collect();
+        let w: Vec<u16> = (0..n * kk).map(|_| half_bits(rng.next() * 0.05)).collect();
+        let dx = upload(&s, &x);
+        let dw = upload(&s, &w);
+        let hi = zeroed(m * kk * 2);
+        let lo = zeroed(m * kk * 2);
+        let want = zeroed(m * n * 4);
+        let got = zeroed(m * n * 4);
+        for split in [true] {
+            m5::split(&s, dx.addr(), kk, m, kk, hi.addr(), if split { lo.addr() } else { 0 }, kk).unwrap();
+            k::gemm_f32(&s, hi.addr(), kk, WeightFormat::Bf16, dw.addr(), kk, 0, want.addr(), n, m, n, kk, 1.0, false).unwrap();
+            if split {
+                k::gemm_f32(&s, lo.addr(), kk, WeightFormat::Bf16, dw.addr(), kk, 0, want.addr(), n, m, n, kk, 1.0, true).unwrap();
+            }
+            m5::skinny(&s, dx.addr(), kk, dw.addr(), n, kk, got.addr(), n, m, split).unwrap();
+            let a = s.download::<u32>(want.addr(), m * n).unwrap();
+            let b = s.download::<u32>(got.addr(), m * n).unwrap();
+            let bad = (0..m * n).filter(|&i| a[i] != b[i]).count();
+            assert_eq!(bad, 0, "m {m} n {n} k {kk} split {split}: {bad} of {} differ", m * n);
+        }
+    }
+}
+
+/// The MXFP8 skinny GEMM gives the bits of the BF16 skinny GEMM on the BF16 matrix its codes stand for.
+#[test]
+fn skinny8_matches_bf16_bitwise() {
+    quench6k_cuda::set_device(0).unwrap();
+    let s = Stream::new().unwrap();
+    let mut rng = Rng(0x7a3d_19c4_55e2_0b81);
+    // The last six: X over 52 KB (all of it in shared memory up to 70 KB, else staged with W per step: 6, 3 and
+    // 2 stages for up to 4, 8 and 16 rows).
+    let cases = [
+        (1usize, 8usize, 128usize),
+        (1, 64, 3072),
+        (2, 200, 3072),
+        (3, 136, 4096),
+        (9, 336, 768),
+        (4, 512, 3072),
+        (4, 136, 4096),
+        (4, 64, 12288),
+        (3, 8, 12288),
+        (6, 72, 6144),
+        (12, 40, 6144),
+        (16, 8, 3072),
+    ];
+    for &(m, n, kk) in &cases {
+        let x: Vec<f32> = (0..m * kk).map(|_| rng.next() * (2f32).powi((rng.next() * 12.0) as i32)).collect();
+        // E4M3 codes without NaN (0x7f / 0xff); exponents 2^-14 .. 2^-4.
+        let codes: Vec<u8> = (0..n * kk).map(|_| ((rng.next().abs() * 127.0) as u8).min(0x7e) | if rng.next() < 0.0 { 0x80 } else { 0 }).collect();
+        let exps: Vec<u8> = (0..n * kk / 32).map(|_| (113.0 + rng.next().abs() * 10.0) as u8).collect();
+        let w: Vec<u16> = (0..n * kk)
+            .map(|i| {
+                let v = e4m3(codes[i]) * f32::from_bits((exps[i / 32] as u32) << 23);
+                assert_eq!(v.to_bits() & 0xffff, 0);
+                (v.to_bits() >> 16) as u16
+            })
+            .collect();
+        let (dx, dw, dpw, dpe) = (upload(&s, &x), upload(&s, &w), upload(&s, &codes), upload(&s, &exps));
+        let want = zeroed(m * n * 4);
+        let got = zeroed(m * n * 4);
+        for split in [true, false] {
+            m5::skinny(&s, dx.addr(), kk, dw.addr(), n, kk, want.addr(), n, m, split).unwrap();
+            m5::skinny8(&s, dx.addr(), kk, dpw.addr(), dpe.addr(), n, kk, got.addr(), n, m, split).unwrap();
+            let a = s.download::<u32>(want.addr(), m * n).unwrap();
+            let b = s.download::<u32>(got.addr(), m * n).unwrap();
+            let bad = (0..m * n).filter(|&i| a[i] != b[i]).count();
+            assert_eq!(bad, 0, "m {m} n {n} k {kk} split {split}: {bad} of {} differ", m * n);
+        }
+    }
+}
+
+/// BF16 bits of an f32 (round to nearest even).
+fn half_bits(v: f32) -> u16 {
+    let b = v.to_bits();
+    ((b + 0x7fff + ((b >> 16) & 1)) >> 16) as u16
+}
+
+/// Timing of the skinny GEMM on the model's shapes (M = 1), weights rotated through 4 copies (past L2).
+#[test]
+#[ignore]
+fn skinny_bench() {
+    quench6k_cuda::set_device(0).unwrap();
+    let s = Stream::new().unwrap();
+    let shapes = [(18528usize, 3072usize), (3072, 1536), (768, 3072), (3072, 768), (3072, 4096), (4096, 3072), (3072, 12288), (12288, 3072)];
+    for &(n, kk) in &shapes {
+        // At least 600 MB of rotated copies (4 x L2) unless one copy is that big.
+        let copies = (600usize << 20).div_ceil(n * kk * 2).max(1);
+        let ws: Vec<DeviceBuffer> = (0..copies).map(|_| zeroed(n * kk * 2)).collect();
+        let x = zeroed(16 * kk * 4);
+        let y = zeroed(16 * n * 4);
+        for split in [true] {
+            for _ in 0..3 {
+                m5::skinny(&s, x.addr(), kk, ws[0].addr(), n, kk, y.addr(), n, 1, split).unwrap();
+            }
+            s.synchronize().unwrap();
+            let iters = if n > 100000 { 200 } else { 400 };
+            let t0 = std::time::Instant::now();
+            for i in 0..iters {
+                m5::skinny(&s, x.addr(), kk, ws[i % copies].addr(), n, kk, y.addr(), n, 1, split).unwrap();
+            }
+            s.synchronize().unwrap();
+            let us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+            println!("n {n:6} k {kk:5} split {split}: {us:8.1} us  {:6.0} GB/s", (n * kk * 2) as f64 / us / 1e3);
+        }
+        if n % 8 == 0 && n * kk < 100 << 20 {
+            // MXFP8 form: codes + exponents (zero exponents are fine for timing).
+            let w8: Vec<DeviceBuffer> = (0..copies).map(|_| zeroed(n * kk)).collect();
+            let e8: Vec<DeviceBuffer> = (0..copies).map(|_| zeroed(n * kk / 32)).collect();
+            let iters = 400;
+            s.synchronize().unwrap();
+            let t0 = std::time::Instant::now();
+            for i in 0..iters {
+                m5::skinny8(&s, x.addr(), kk, w8[i % copies].addr(), e8[i % copies].addr(), n, kk, y.addr(), n, 1, true).unwrap();
+            }
+            s.synchronize().unwrap();
+            let us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+            println!("n {n:6} k {kk:5} mxfp8     : {us:8.1} us  {:6.0} GB/s", (n * kk + n * kk / 32) as f64 / us / 1e3);
+        }
+    }
+}
+
+/// Timing of the decode expert kernels for one token (10 experts), weights of all 512 experts.
+#[test]
+#[ignore]
+fn expert_gemv_bench() {
+    quench6k_cuda::set_device(0).unwrap();
+    let s = Stream::new().unwrap();
+    let (lat, eh, ne, ke) = (m5::LAT, m5::EH, m5::NE, m5::KE);
+    let w1c = zeroed(ne * eh * lat / 2);
+    let w1s = zeroed(ne * eh * lat / 32);
+    let w2c = zeroed(ne * lat * eh / 2);
+    let w2s = zeroed(ne * lat * eh / 32);
+    let x = zeroed(16 * eh * 4);
+    let h = zeroed(16 * ke * eh * 4);
+    let y = zeroed(16 * ke * lat * 4);
+    for t in [1usize, 4, 16] {
+        // 16 plans over different experts (rotated: the weights do not stay in L2).
+        let plans: Vec<_> = (0..16)
+            .map(|p| {
+                let ids: Vec<i32> = (0..t * ke).map(|j| ((p * 32 + j * 37 + 11) % ne) as i32).collect();
+                let d = upload(&s, &ids);
+                let (pl, pt, po) = (zeroed(m5::plan_len(t) * 4), zeroed(16 * ke * 4), zeroed(16 * ke * 4));
+                m5::moe_plan(&s, d.addr(), t, pl.addr(), pt.addr(), po.addr()).unwrap();
+                s.synchronize().unwrap();
+                (pl, pt, po)
+            })
+            .collect();
+        let iters = 2000;
+        let mut tm = [0f64; 2];
+        for round in 0..2 {
+            for (f, slot) in tm.iter_mut().enumerate() {
+                s.synchronize().unwrap();
+                let t0 = std::time::Instant::now();
+                for i in 0..iters {
+                    let (pl, pt, _) = &plans[i % plans.len()];
+                    if f == 0 {
+                        m5::expert_gemv(&s, true, x.addr(), lat, pt.addr(), pl.addr(), t * ke, w1c.addr(), w1s.addr(), eh, lat, 16.0, h.addr(), eh).unwrap();
+                    } else {
+                        m5::expert_gemv(&s, false, h.addr(), eh, 0, pl.addr(), t * ke, w2c.addr(), w2s.addr(), lat, eh, 16.0, y.addr(), lat).unwrap();
+                    }
+                }
+                s.synchronize().unwrap();
+                if round == 1 {
+                    *slot = t0.elapsed().as_secs_f64() / iters as f64;
+                }
+            }
+        }
+        // Weights bytes per call: KE x t experts (codes + scales), at most NE.
+        let ex = (t * ke).min(ne) as f64;
+        let gb = |n: usize, k: usize| ex * (n * k / 2 + n * k / 32) as f64 / 1e9;
+        println!(
+            "T {t}: fc1 {:.1} us ({:.0} GB/s), fc2 {:.1} us ({:.0} GB/s) back to back",
+            tm[0] * 1e6,
+            gb(eh, lat) / tm[0],
+            tm[1] * 1e6,
+            gb(lat, eh) / tm[1]
+        );
+    }
+}
+
+/// The attention's decode path (chunks in parallel, then folded) gives the bits of the per-row path, and both
+/// match an f64 CPU attention.
+#[test]
+fn attention_split_matches_rows() {
+    quench6k_cuda::set_device(0).unwrap();
+    let s = Stream::new().unwrap();
+    let mut rng = Rng(0x0dd5_eed5_1234_9876);
+    let (ah, ad, k) = (m5::AH, m5::AD, 2048usize);
+    let nkeys = 5000usize;
+    let ld = m5::A_PROJ;
+    let counts = [1usize, 31, 33, 700, 2048];
+    let t = counts.len();
+    let mut proj = vec![0f32; t * ld];
+    for v in proj.iter_mut() {
+        *v = rng.next() * 4.0;
+    }
+    // E4M3 codes without the NaN pattern (0x7f / 0xff).
+    let kv: Vec<u8> = (0..nkeys * 2 * ad).map(|_| ((rng.next().abs() * 126.0) as u8).min(0x7e) | if rng.next() < 0.0 { 0x80 } else { 0 }).collect();
+    let kvs: Vec<f32> = (0..nkeys * 4).map(|_| 2f32.powi((rng.next() * 3.0) as i32 - 5)).collect();
+    let mut sel = vec![0i32; t * k];
+    for (r, &c) in counts.iter().enumerate() {
+        let mut picked: Vec<i32> = (0..nkeys as i32).filter(|_| rng.next() > 0.0).take(c).collect();
+        while picked.len() < c {
+            picked.push(picked.len() as i32);
+        }
+        picked.sort();
+        picked.dedup();
+        assert_eq!(picked.len(), c);
+        sel[r * k..r * k + c].copy_from_slice(&picked);
+    }
+    let cnt: Vec<i32> = counts.iter().map(|&c| c as i32).collect();
+    let (dp, dkv, dks, dsel, dcnt) = (upload(&s, &proj), upload(&s, &kv), upload(&s, &kvs), upload(&s, &sel), upload(&s, &cnt));
+    let part = zeroed(m5::attention_part_bytes(k));
+    let a = zeroed(t * ah * ad * 4);
+    let b = zeroed(t * ah * ad * 4);
+    m5::attention(&s, dp.addr(), ld, dkv.addr(), dks.addr(), dsel.addr(), dcnt.addr(), k, t, a.addr(), ah * ad, 0).unwrap();
+    m5::attention(&s, dp.addr(), ld, dkv.addr(), dks.addr(), dsel.addr(), dcnt.addr(), k, t, b.addr(), ah * ad, part.addr()).unwrap();
+    let ga = s.download::<u32>(a.addr(), t * ah * ad).unwrap();
+    let gb = s.download::<u32>(b.addr(), t * ah * ad).unwrap();
+    assert_eq!(ga, gb, "split vs per-row bits");
+    // CPU f64.
+    let e4 = |c: u8| -> f64 { e4m3(c) as f64 };
+    let mut worst = 0f64;
+    for r in 0..t {
+        for h in 0..ah {
+            let q: Vec<f64> = (0..ad).map(|d| proj[r * ld + h * ad + d] as f64 / 16.0).collect();
+            let keys = &sel[r * k..r * k + counts[r]];
+            let sc: Vec<f64> = keys
+                .iter()
+                .map(|&s| {
+                    let s = s as usize;
+                    (0..ad).map(|d| q[d] * e4(kv[s * 2 * ad + d]) * kvs[s * 4 + d / 128] as f64).sum()
+                })
+                .collect();
+            let m = sc.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+            let p: Vec<f64> = sc.iter().map(|x| (x - m).exp()).collect();
+            let l: f64 = p.iter().sum();
+            let o: Vec<f64> = (0..ad)
+                .map(|d| {
+                    keys.iter()
+                        .zip(&p)
+                        .map(|(&s, &pp)| pp * e4(kv[s as usize * 2 * ad + ad + d]) * kvs[s as usize * 4 + 2 + d / 128] as f64)
+                        .sum::<f64>()
+                        / l
+                })
+                .collect();
+            let big = o.iter().fold(0f64, |a, v| a.max(v.abs()));
+            for d in 0..ad {
+                let g = f32::from_bits(ga[r * ah * ad + h * ad + d]) as f64;
+                worst = worst.max((g - o[d]).abs() / big);
+            }
+        }
+    }
+    assert!(worst < 1e-4, "attention vs CPU: worst error {worst:e} of the largest output");
+}
+
+/// E4M3 code to its value (no NaN codes expected).
+fn e4m3(c: u8) -> f32 {
+    let (sgn, e, m) = (c >> 7, (c >> 3) & 15, c & 7);
+    let v = if e == 0 { m as f32 * 2f32.powi(-9) } else { (1.0 + m as f32 / 8.0) * 2f32.powi(e as i32 - 7) };
+    if sgn == 1 { -v } else { v }
+}
+
+/// Decode attention timing: one row over 2048 of 65536 cached keys (several caches rotated so L2 is cold).
+#[test]
+#[ignore]
+fn attention_bench() {
+    quench6k_cuda::set_device(0).unwrap();
+    let s = Stream::new().unwrap();
+    let mut rng = Rng(0x5eed_a77e_0000_0001);
+    let (ah, ad, k) = (m5::AH, m5::AD, 2048usize);
+    let nkeys = 65536usize;
+    let ld = m5::A_PROJ;
+    let proj: Vec<f32> = (0..ld).map(|_| rng.next() * 4.0).collect();
+    let kv: Vec<u8> = (0..nkeys * 2 * ad).map(|_| ((rng.next().abs() * 126.0) as u8).min(0x7e)).collect();
+    let kvs: Vec<f32> = (0..nkeys * 4).map(|_| 2f32.powi((rng.next() * 3.0) as i32 - 5)).collect();
+    let mut sel: Vec<i32> = (0..nkeys as i32).step_by(nkeys / k).collect();
+    sel.truncate(k);
+    let cnt = vec![k as i32];
+    let caches: Vec<_> = (0..6).map(|_| upload(&s, &kv)).collect();
+    let (dp, dks, dsel, dcnt) = (upload(&s, &proj), upload(&s, &kvs), upload(&s, &sel), upload(&s, &cnt));
+    let part = zeroed(m5::attention_part_bytes(k));
+    let o = zeroed(ah * ad * 4);
+    let reps = 3000;
+    for round in 0..3 {
+        s.synchronize().unwrap();
+        let t0 = std::time::Instant::now();
+        for i in 0..reps {
+            m5::attention(&s, dp.addr(), ld, caches[i % caches.len()].addr(), dks.addr(), dsel.addr(), dcnt.addr(), k, 1, o.addr(), ah * ad, part.addr())
+                .unwrap();
+        }
+        s.synchronize().unwrap();
+        if round > 0 {
+            println!("decode attention k {k}: {:.1} us", t0.elapsed().as_secs_f64() / reps as f64 * 1e6);
+        }
+    }
+}
+
+/// The tiled prefill expert GEMM gives the bits of the decode GEMV (both: one sequential FP32 chain per
+/// output) on many tokens with uneven expert loads.
+#[test]
+fn expert_gemm_matches_gemv_bitwise() {
+    quench6k_cuda::set_device(0).unwrap();
+    let s = Stream::new().unwrap();
+    let mut rng = Rng(0x0e0e_7a11_0d00_5eed);
+    let t = 300usize;
+    let (lat, eh, ne, ke) = (m5::LAT, m5::EH, m5::NE, m5::KE);
+    // Tokens pick from 60 experts with a skew (some experts get many pairs, some one).
+    let mut ids = vec![0i32; t * ke];
+    for tt in 0..t {
+        let mut picked = Vec::new();
+        while picked.len() < ke {
+            let r = rng.next().abs();
+            let e = ((r * r * 60.0) as usize).min(59) * 8 + 3;
+            if !picked.contains(&e) {
+                picked.push(e);
+            }
+        }
+        for (j, &e) in picked.iter().enumerate() {
+            ids[tt * ke + j] = e as i32;
+        }
+    }
+    let mut bits = 0x9e37_79b9u32;
+    let mut rb = || {
+        bits ^= bits << 13;
+        bits ^= bits >> 17;
+        bits ^= bits << 5;
+        bits
+    };
+    let w1c: Vec<u8> = (0..ne * eh * lat / 2).map(|_| rb() as u8).collect();
+    let w1s: Vec<u8> = (0..ne * eh * lat / 32).map(|_| 118 + (rb() % 6) as u8).collect();
+    let w2c: Vec<u8> = (0..ne * lat * eh / 2).map(|_| rb() as u8).collect();
+    let w2s: Vec<u8> = (0..ne * lat * eh / 32).map(|_| 116 + (rb() % 6) as u8).collect();
+    let x: Vec<f32> = rng.vec(t * lat).iter().map(|v| v * 3.0).collect();
+    let (dids, dx) = (upload(&s, &ids), upload(&s, &x));
+    let (d1c, d1s, d2c, d2s) = (upload(&s, &w1c), upload(&s, &w1s), upload(&s, &w2c), upload(&s, &w2s));
+    let plan = zeroed(m5::plan_len(t) * 4);
+    let (pt, po) = (zeroed(t * ke * 4), zeroed(t * ke * 4));
+    m5::moe_plan(&s, dids.addr(), t, plan.addr(), pt.addr(), po.addr()).unwrap();
+    let pairs = t * ke;
+    let (ha, hb) = (zeroed(pairs * eh * 4), zeroed(pairs * eh * 4));
+    let (ya, yb) = (zeroed(pairs * lat * 4), zeroed(pairs * lat * 4));
+    m5::expert_gemv(&s, true, dx.addr(), lat, pt.addr(), plan.addr(), pairs, d1c.addr(), d1s.addr(), eh, lat, 16.0, ha.addr(), eh).unwrap();
+    m5::expert_gemm(&s, true, dx.addr(), lat, pt.addr(), plan.addr(), pairs, d1c.addr(), d1s.addr(), eh, lat, 16.0, hb.addr(), eh).unwrap();
+    let a = s.download::<u32>(ha.addr(), pairs * eh).unwrap();
+    let b = s.download::<u32>(hb.addr(), pairs * eh).unwrap();
+    assert_eq!((0..a.len()).filter(|&i| a[i] != b[i]).count(), 0, "fc1 bits");
+    m5::expert_gemv(&s, false, ha.addr(), eh, 0, plan.addr(), pairs, d2c.addr(), d2s.addr(), lat, eh, 16.0, ya.addr(), lat).unwrap();
+    m5::expert_gemm(&s, false, ha.addr(), eh, 0, plan.addr(), pairs, d2c.addr(), d2s.addr(), lat, eh, 16.0, yb.addr(), lat).unwrap();
+    let a = s.download::<u32>(ya.addr(), pairs * lat).unwrap();
+    let b = s.download::<u32>(yb.addr(), pairs * lat).unwrap();
+    assert_eq!((0..a.len()).filter(|&i| a[i] != b[i]).count(), 0, "fc2 bits");
+    assert!(a.iter().any(|&v| v != 0));
+}
+
+/// Prefill expert GEMM timing: 2048 tokens (one canonical chunk), uniform random experts.
+#[test]
+#[ignore]
+fn expert_gemm_bench() {
+    quench6k_cuda::set_device(0).unwrap();
+    let s = Stream::new().unwrap();
+    let t = 2048usize;
+    let (lat, eh, ne, ke) = (m5::LAT, m5::EH, m5::NE, m5::KE);
+    let mut st = 0x1357_9bdfu32;
+    let mut ids = vec![0i32; t * ke];
+    for tt in 0..t {
+        let mut picked: Vec<i32> = Vec::new();
+        while picked.len() < ke {
+            st ^= st << 13;
+            st ^= st >> 17;
+            st ^= st << 5;
+            let e = (st % ne as u32) as i32;
+            if !picked.contains(&e) {
+                picked.push(e);
+            }
+        }
+        ids[tt * ke..(tt + 1) * ke].copy_from_slice(&picked);
+    }
+    let dids = upload(&s, &ids);
+    let (w1c, w1s, w2c, w2s) = (zeroed(ne * eh * lat / 2), zeroed(ne * eh * lat / 32), zeroed(ne * lat * eh / 2), zeroed(ne * lat * eh / 32));
+    let x = zeroed(t * lat * 4);
+    let pairs = t * ke;
+    let (h, y) = (zeroed(pairs * eh * 4), zeroed(pairs * lat * 4));
+    let plan = zeroed(m5::plan_len(t) * 4);
+    let (pt, po) = (zeroed(pairs * 4), zeroed(pairs * 4));
+    m5::moe_plan(&s, dids.addr(), t, plan.addr(), pt.addr(), po.addr()).unwrap();
+    for round in 0..2 {
+        let mut tm = [0f64; 2];
+        for _ in 0..5 {
+            s.synchronize().unwrap();
+            let t0 = std::time::Instant::now();
+            m5::expert_gemm(&s, true, x.addr(), lat, pt.addr(), plan.addr(), pairs, w1c.addr(), w1s.addr(), eh, lat, 16.0, h.addr(), eh).unwrap();
+            s.synchronize().unwrap();
+            let t1 = std::time::Instant::now();
+            m5::expert_gemm(&s, false, h.addr(), eh, 0, plan.addr(), pairs, w2c.addr(), w2s.addr(), lat, eh, 16.0, y.addr(), lat).unwrap();
+            s.synchronize().unwrap();
+            tm[0] += (t1 - t0).as_secs_f64() / 5.0;
+            tm[1] += t1.elapsed().as_secs_f64() / 5.0;
+        }
+        if round == 1 {
+            let fl = 2.0 * pairs as f64 * eh as f64 * lat as f64;
+            println!("T {t}: fc1 {:.2} ms ({:.1} TFLOPS), fc2 {:.2} ms ({:.1} TFLOPS)", tm[0] * 1e3, fl / tm[0] / 1e12, tm[1] * 1e3, fl / tm[1] / 1e12);
+        }
+    }
+}
+
+/// The shared prefill GEMM's MXFP8 format (codes [n, k], UE8M0 bytes [n, k / 32]) gives the bits of its BF16
+/// format on the BF16 matrix the codes stand for.
+#[test]
+fn gemm_mxfp8_matches_bf16_bitwise() {
+    use quench6k_cuda::kernels::{self as k, WeightFormat};
+    quench6k_cuda::set_device(0).unwrap();
+    let s = Stream::new().unwrap();
+    let mut rng = Rng(0x3c6e_f372_fe94_f82b);
+    for &(m, n, kk) in &[(37usize, 256usize, 3072usize), (300, 768, 4096), (2048, 512, 3072), (8192, 4096, 3072)] {
+        let x: Vec<u16> = (0..m * kk).map(|_| half_bits(rng.next() * (2f32).powi((rng.next() * 8.0) as i32))).collect();
+        let codes: Vec<u8> = (0..n * kk).map(|_| ((rng.next().abs() * 127.0) as u8).min(0x7e) | if rng.next() < 0.0 { 0x80 } else { 0 }).collect();
+        let exps: Vec<u8> = (0..n * kk / 32).map(|_| (113.0 + rng.next().abs() * 10.0) as u8).collect();
+        let w: Vec<u16> = (0..n * kk).map(|i| ((e4m3(codes[i]) * f32::from_bits((exps[i / 32] as u32) << 23)).to_bits() >> 16) as u16).collect();
+        let (dx, dw, dc, de) = (upload(&s, &x), upload(&s, &w), upload(&s, &codes), upload(&s, &exps));
+        let (ya, yb) = (zeroed(m * n * 4), zeroed(m * n * 4));
+        k::gemm_f32(&s, dx.addr(), kk, WeightFormat::Bf16, dw.addr(), kk, 0, ya.addr(), n, m, n, kk, 1.0, false).unwrap();
+        k::gemm_f32(&s, dx.addr(), kk, WeightFormat::Mxfp8, dc.addr(), kk, de.addr(), yb.addr(), n, m, n, kk, 1.0, false).unwrap();
+        let a = s.download::<u32>(ya.addr(), m * n).unwrap();
+        let b = s.download::<u32>(yb.addr(), m * n).unwrap();
+        let bad = (0..m * n).filter(|&i| a[i] != b[i]).count();
+        assert_eq!(bad, 0, "m {m} n {n} k {kk}: {bad} of {} differ", m * n);
+    }
+}
+
+/// The MoE plan against a CPU grouping (stable: tokens ascending within an expert), with its pair tiles.
+#[test]
+fn moe_plan_matches_cpu() {
+    quench6k_cuda::set_device(0).unwrap();
+    let s = Stream::new().unwrap();
+    let (ne, ke) = (m5::NE, m5::KE);
+    let mut st = 0x2468_ace1u32;
+    for &t in &[1usize, 3, 25, 300, 2048] {
+        let mut ids = vec![0i32; t * ke];
+        for tt in 0..t {
+            let mut picked: Vec<i32> = Vec::new();
+            while picked.len() < ke {
+                st ^= st << 13;
+                st ^= st >> 17;
+                st ^= st << 5;
+                // Skewed: half the picks from 12 experts.
+                let e = if st & 1 == 0 { (st >> 1) % 12 } else { (st >> 1) % ne as u32 } as i32;
+                if !picked.contains(&e) {
+                    picked.push(e);
+                }
+            }
+            ids[tt * ke..(tt + 1) * ke].copy_from_slice(&picked);
+        }
+        let d = upload(&s, &ids);
+        let (pl, pt, po) = (zeroed(m5::plan_len(t) * 4), zeroed(t * ke * 4), zeroed(t * ke * 4));
+        m5::moe_plan(&s, d.addr(), t, pl.addr(), pt.addr(), po.addr()).unwrap();
+        let plan = s.download::<i32>(pl.addr(), 5 * ne + 3).unwrap();
+        let pair_tok = s.download::<i32>(pt.addr(), t * ke).unwrap();
+        let pair_of = s.download::<i32>(po.addr(), t * ke).unwrap();
+        let mut want_tok = Vec::new();
+        let mut want_of = vec![0i32; t * ke];
+        let (mut active, mut tiles) = (Vec::new(), 0usize);
+        for e in 0..ne {
+            assert_eq!(plan[e] as usize, want_tok.len(), "t {t} offset {e}");
+            let p0 = want_tok.len();
+            for (i, &x) in ids.iter().enumerate() {
+                if x as usize == e {
+                    want_of[i] = want_tok.len() as i32;
+                    want_tok.push((i / ke) as i32);
+                }
+            }
+            let np = want_tok.len() - p0;
+            if np > 0 {
+                let j = active.len();
+                assert_eq!(plan[ne + 2 + j] as usize, e, "t {t} active {j}");
+                assert_eq!((plan[2 * ne + 2 + 2 * j] as usize, plan[2 * ne + 3 + 2 * j] as usize), (p0, np), "t {t} range {j}");
+                assert_eq!(plan[4 * ne + 2 + j] as usize, tiles, "t {t} tile start {j}");
+                tiles += np.div_ceil(32);
+                active.push(e);
+            }
+        }
+        assert_eq!(plan[ne] as usize, t * ke);
+        assert_eq!(plan[ne + 1] as usize, active.len());
+        assert_eq!(plan[4 * ne + 2 + active.len()] as usize, tiles, "t {t} tiles");
+        assert_eq!(pair_tok, want_tok, "t {t} pair_tok");
+        assert_eq!(pair_of, want_of, "t {t} pair_of");
+    }
+}
+
+/// The token-tiled router (many tokens) gives the bits of the per-token one (few tokens).
+#[test]
+fn router_tiled_matches_per_token() {
+    quench6k_cuda::set_device(0).unwrap();
+    let s = Stream::new().unwrap();
+    let mut rng = Rng(0x7777_1111_2222_3333);
+    let (ne, ke, d) = (m5::NE, m5::KE, 3072usize);
+    let t = 100usize;
+    let ldu = d + 64;
+    let u: Vec<f32> = rng.vec(t * ldu);
+    let gate: Vec<u16> = (0..ne * d).map(|_| half_bits(rng.next() * 0.05)).collect();
+    let bias: Vec<f32> = rng.vec(ne).iter().map(|x| x * 0.01).collect();
+    let (du, dg, db) = (upload(&s, &u), upload(&s, &gate), upload(&s, &bias));
+    let run = |pieces: &[usize]| {
+        let (ids, wts, sk) = (zeroed(t * ke * 4), zeroed(t * ke * 4), zeroed(m5::router_scratch_bytes(t)));
+        let mut at = 0;
+        for &n in pieces {
+            let o = (at * ke * 4) as u64;
+            m5::router(&s, du.addr() + (at * ldu * 4) as u64, ldu, dg.addr(), db.addr(), 2.5, n, ids.addr() + o, wts.addr() + o, sk.addr()).unwrap();
+            at += n;
+        }
+        (s.download::<i32>(ids.addr(), t * ke).unwrap(), s.download::<u32>(wts.addr(), t * ke).unwrap())
+    };
+    let whole = run(&[t]);
+    let pieces = run(&[1, 30, 2, 31, 36]);
+    assert_eq!(whole.0, pieces.0, "ids");
+    assert_eq!(whole.1, pieces.1, "weights");
+}
+
+/// The multi-row indexer scores give the bits of the one-row kernel and write only each row's own keys.
+#[test]
+fn index_scores_rows_match_single() {
+    quench6k_cuda::set_device(0).unwrap();
+    let s = Stream::new().unwrap();
+    let mut rng = Rng(0x0bad_cafe_5555_0002);
+    let (iw, ih, id) = (m5::IH * m5::ID, m5::IH, m5::ID);
+    // Rows 0..7 have at most topk keys (skipped); the last row group is partial.
+    let (pos0, t, topk) = (2040usize, 21usize, 2048usize);
+    let nmax = pos0 + t;
+    let lds = nmax + 5;
+    let qc: Vec<u8> = (0..t * iw).map(|_| (rng.next() * 100.0) as i8 as u8 & 0x77).collect();
+    let qs: Vec<f32> = (0..t * ih).map(|_| 2f32.powi((rng.next() * 4.0) as i32 - 6)).collect();
+    let ld = m5::A_PROJ;
+    let proj: Vec<f32> = rng.vec(t * ld);
+    let kc: Vec<u8> = (0..nmax * id).map(|_| (rng.next() * 100.0) as i8 as u8 & 0x77).collect();
+    let ks: Vec<f32> = (0..nmax).map(|_| 2f32.powi((rng.next() * 4.0) as i32 - 6)).collect();
+    let sentinel = vec![12345.0f32; t * lds];
+    let (dqc, dqs, dp, dkc, dks) = (upload(&s, &qc), upload(&s, &qs), upload(&s, &proj), upload(&s, &kc), upload(&s, &ks));
+    let (da, db) = (upload(&s, &sentinel), upload(&s, &sentinel));
+    m5::index_scores(&s, dqc.addr(), dqs.addr(), dp.addr(), ld, dkc.addr(), dks.addr(), pos0, 0, nmax, t, topk, da.addr(), lds).unwrap();
+    for r in 0..t {
+        m5::index_scores(
+            &s,
+            dqc.addr() + (r * iw) as u64,
+            dqs.addr() + (r * ih * 4) as u64,
+            dp.addr() + (r * ld * 4) as u64,
+            ld,
+            dkc.addr(),
+            dks.addr(),
+            pos0 + r,
+            0,
+            pos0 + r + 1,
+            1,
+            topk,
+            db.addr() + (r * lds * 4) as u64,
+            lds,
+        )
+        .unwrap();
+    }
+    let a = s.download::<u32>(da.addr(), t * lds).unwrap();
+    let b = s.download::<u32>(db.addr(), t * lds).unwrap();
+    for r in 0..t {
+        assert_eq!(a[r * lds..(r + 1) * lds], b[r * lds..(r + 1) * lds], "row {r}");
+    }
+    assert!(a[8 * lds..].iter().any(|&x| x != 12345.0f32.to_bits()));
+}
+
+/// Prefill attention timing: 2048 rows of 2048 selected keys, per-row kernel vs the tiled one.
+#[test]
+#[ignore]
+fn attention_prefill_bench() {
+    quench6k_cuda::set_device(0).unwrap();
+    let s = Stream::new().unwrap();
+    let (ah, ad, k) = (m5::AH, m5::AD, 2048usize);
+    let (t, nkeys) = (2048usize, 8192usize);
+    let ld = m5::A_PROJ;
+    let mut rng = Rng(0x1111_2222_3333_4444);
+    let proj: Vec<f32> = rng.vec(t * ld);
+    let kv: Vec<u8> = (0..nkeys * 2 * ad).map(|_| ((rng.next().abs() * 126.0) as u8).min(0x7e)).collect();
+    let kvs: Vec<f32> = vec![0.01; nkeys * 4];
+    let sel: Vec<i32> = (0..t * k).map(|i| ((i % k) * 3 + (i / k)) as i32 % nkeys as i32).collect();
+    let cnt = vec![k as i32; t];
+    let (dp, dkv, dks, dsel, dcnt) = (upload(&s, &proj), upload(&s, &kv), upload(&s, &kvs), upload(&s, &sel), upload(&s, &cnt));
+    let part = zeroed(m5::attention_part_bytes(k));
+    let o = zeroed(t * ah * ad * 4);
+    for &p in &[0u64, part.addr(), 0, part.addr()] {
+        s.synchronize().unwrap();
+        let t0 = std::time::Instant::now();
+        for _ in 0..3 {
+            m5::attention(&s, dp.addr(), ld, dkv.addr(), dks.addr(), dsel.addr(), dcnt.addr(), k, t, o.addr(), ah * ad, p).unwrap();
+        }
+        s.synchronize().unwrap();
+        println!("{}: {:.2} ms", if p == 0 { "per-row" } else { "tiled" }, t0.elapsed().as_secs_f64() * 1e3 / 3.0);
+    }
+}
+
+/// The tiled prefill attention gives the bits of the per-row kernel.
+#[test]
+fn attention_tile_matches_rows() {
+    quench6k_cuda::set_device(0).unwrap();
+    let s = Stream::new().unwrap();
+    let mut rng = Rng(0x1357_2468_9abc_def0);
+    let (ah, ad, k) = (m5::AH, m5::AD, 2048usize);
+    let nkeys = 6000usize;
+    let ld = m5::A_PROJ;
+    let t = 45usize;
+    let counts: Vec<usize> = (0..t).map(|r| [1, 2, 15, 16, 17, 33, 700, 2047, 2048][r % 9]).collect();
+    let proj: Vec<f32> = rng.vec(t * ld).iter().map(|x| x * 4.0).collect();
+    let kv: Vec<u8> = (0..nkeys * 2 * ad).map(|_| ((rng.next().abs() * 126.0) as u8).min(0x7e) | if rng.next() < 0.0 { 0x80 } else { 0 }).collect();
+    let kvs: Vec<f32> = (0..nkeys * 4).map(|_| 2f32.powi((rng.next() * 3.0) as i32 - 5) * (1.0 + rng.next().abs())).collect();
+    let mut sel = vec![0i32; t * k];
+    for (r, &c) in counts.iter().enumerate() {
+        // Distinct keys in a scrambled order (selection order is the chain order).
+        let start = (r * 97) % (nkeys - k);
+        for i in 0..c {
+            sel[r * k + i] = (start + (i * 1031) % c) as i32;
+        }
+    }
+    let cnt: Vec<i32> = counts.iter().map(|&c| c as i32).collect();
+    let (dp, dkv, dks, dsel, dcnt) = (upload(&s, &proj), upload(&s, &kv), upload(&s, &kvs), upload(&s, &sel), upload(&s, &cnt));
+    let part = zeroed(m5::attention_part_bytes(k));
+    let a = zeroed(t * ah * ad * 4);
+    let b = zeroed(t * ah * ad * 4);
+    m5::attention(&s, dp.addr(), ld, dkv.addr(), dks.addr(), dsel.addr(), dcnt.addr(), k, t, a.addr(), ah * ad, 0).unwrap();
+    m5::attention(&s, dp.addr(), ld, dkv.addr(), dks.addr(), dsel.addr(), dcnt.addr(), k, t, b.addr(), ah * ad, part.addr()).unwrap();
+    let ga = s.download::<u32>(a.addr(), t * ah * ad).unwrap();
+    let gb = s.download::<u32>(b.addr(), t * ah * ad).unwrap();
+    let bad = (0..ga.len()).filter(|&i| ga[i] != gb[i]).count();
+    assert_eq!(bad, 0, "{bad} of {} outputs differ", ga.len());
+}
+
+/// Decode DSA timing: one query row over n cached keys: indexer scores (key caches rotated, cold) and the top-k
+/// select (scores hot in L2, as in decode where the indexer has just written them).
+#[test]
+#[ignore]
+fn dsa_decode_bench() {
+    quench6k_cuda::set_device(0).unwrap();
+    let s = Stream::new().unwrap();
+    let mut rng = Rng(0xd5a0_dec0_0000_0003);
+    let (iw, ih, id, k) = (m5::IH * m5::ID, m5::IH, m5::ID, 2048usize);
+    let ld = m5::A_PROJ;
+    for &n in &[8192usize, 65536, 262144] {
+        let pos0 = n - 1;
+        let qc: Vec<u8> = (0..iw).map(|_| (rng.next() * 100.0) as i8 as u8 & 0x77).collect();
+        let qs: Vec<f32> = (0..ih).map(|_| 2f32.powi((rng.next() * 4.0) as i32 - 6)).collect();
+        let proj: Vec<f32> = rng.vec(ld);
+        let kc: Vec<u8> = (0..n * id).map(|_| (rng.next() * 100.0) as i8 as u8 & 0x77).collect();
+        let ks: Vec<f32> = (0..n).map(|_| 2f32.powi((rng.next() * 4.0) as i32 - 6)).collect();
+        let copies = (512 << 20) / (n * id) + 1;
+        let caches: Vec<_> = (0..copies).map(|_| upload(&s, &kc)).collect();
+        let (dqc, dqs, dp, dks) = (upload(&s, &qc), upload(&s, &qs), upload(&s, &proj), upload(&s, &ks));
+        let sc = zeroed(n * 4);
+        let (sel, cnt) = (zeroed(k * 4), zeroed(4));
+        let reps = (2_000_000_000 / (n * id)).clamp(200, 5000);
+        for round in 0..3 {
+            s.synchronize().unwrap();
+            let t0 = std::time::Instant::now();
+            for i in 0..reps {
+                m5::index_scores(&s, dqc.addr(), dqs.addr(), dp.addr(), ld, caches[i % copies].addr(), dks.addr(), pos0, 0, n, 1, k, sc.addr(), n)
+                    .unwrap();
+            }
+            s.synchronize().unwrap();
+            let ti = t0.elapsed().as_secs_f64() / reps as f64;
+            let t0 = std::time::Instant::now();
+            for _ in 0..reps {
+                m5::select(&s, sc.addr(), n, pos0, 0, 1, k, sel.addr(), cnt.addr()).unwrap();
+            }
+            s.synchronize().unwrap();
+            let ts = t0.elapsed().as_secs_f64() / reps as f64;
+            if round > 0 {
+                println!(
+                    "n {n:7}: index_scores {:7.1} us ({:.0} GB/s keys), select {:7.1} us",
+                    ti * 1e6,
+                    (n * (id + 4)) as f64 / ti / 1e9,
+                    ts * 1e6
+                );
+            }
+        }
+    }
+}
+
+/// The fused decode kernels give the bits of the separate ones: write + reads, router + plan, combine + norm,
+/// the activation epilogue of the skinny GEMMs and the MXFP8 fc1 expert kernel.
+#[test]
+fn fused_kernels_match_separate() {
+    quench6k_cuda::set_device(0).unwrap();
+    let s = Stream::new().unwrap();
+    let mut rng = Rng(0xf00d_f00d_1234_5678);
+    let d = 3072usize;
+    let dl = |b: &DeviceBuffer, n: usize| s.download::<u32>(b.addr(), n).unwrap();
+
+    // write + up to two reads.
+    for &(t, reads) in &[(1usize, 1usize), (3, 2), (5, 1)] {
+        let streams: Vec<f32> = rng.vec(t * 3 * d).iter().map(|v| v * 4.0).collect();
+        let (u1, u2) = (rng.vec(t * d), rng.vec(t * d));
+        let (na, nb) = (rng.vec(d), rng.vec(d));
+        let (ret, wr, fa, fb) = ([0.9f32, 1.1, 0.7], [0.3f32, -0.2, 0.5], [0.5f32, 0.25, -1.5], [1.25f32, -0.5, 0.75]);
+        let (sa, sb) = (upload(&s, &streams), upload(&s, &streams));
+        let (du1, du2, dna, dnb) = (upload(&s, &u1), upload(&s, &u2), upload(&s, &na), upload(&s, &nb));
+        let (oa, ob, pa, pb) = (zeroed(t * d * 4), zeroed(t * d * 4), zeroed(t * d * 4), zeroed(t * d * 4));
+        m5::write(&s, sa.addr(), t, &ret, &wr, du1.addr(), du2.addr(), d).unwrap();
+        m5::read(&s, sa.addr(), t, &fa, dna.addr(), 1e-5, 0, oa.addr()).unwrap();
+        if reads > 1 {
+            m5::read(&s, sa.addr(), t, &fb, dnb.addr(), 1e-5, 0, ob.addr()).unwrap();
+        }
+        let mut rt = vec![m5::ReadTo { fac: &fa, norm: dna.addr(), out_f: pa.addr() }];
+        if reads > 1 {
+            rt.push(m5::ReadTo { fac: &fb, norm: dnb.addr(), out_f: pb.addr() });
+        }
+        m5::write_read(&s, sb.addr(), t, &ret, &wr, du1.addr(), du2.addr(), d, &rt, 1e-5).unwrap();
+        assert_eq!(dl(&sa, t * 3 * d), dl(&sb, t * 3 * d), "streams t {t}");
+        assert_eq!(dl(&oa, t * d), dl(&pa, t * d), "read a t {t}");
+        assert_eq!(dl(&ob, t * d), dl(&pb, t * d), "read b t {t}");
+    }
+
+    // Router + plan (fused for up to 16 tokens; 20 takes the separate kernels).
+    let (ne, ke) = (m5::NE, m5::KE);
+    let gate: Vec<u16> = (0..ne * d).map(|_| half_bits(rng.next() * 0.05)).collect();
+    let bias: Vec<f32> = rng.vec(ne).iter().map(|x| x * 0.01).collect();
+    let (dg, db) = (upload(&s, &gate), upload(&s, &bias));
+    for &t in &[1usize, 2, 7, 16, 20] {
+        let u = rng.vec(t * d);
+        let du = upload(&s, &u);
+        let pl = m5::plan_len(t);
+        let run = |fused: bool| {
+            let (ids, wts, sk) = (zeroed(t * ke * 4), zeroed(t * ke * 4), zeroed(m5::router_scratch_bytes(t)));
+            let (plan, pt, po) = (zeroed(pl * 4), zeroed(t * ke * 4), zeroed(t * ke * 4));
+            if fused {
+                m5::router_plan(&s, du.addr(), d, dg.addr(), db.addr(), 2.5, t, ids.addr(), wts.addr(), sk.addr(), plan.addr(), pt.addr(), po.addr()).unwrap();
+            } else {
+                m5::router(&s, du.addr(), d, dg.addr(), db.addr(), 2.5, t, ids.addr(), wts.addr(), sk.addr()).unwrap();
+                m5::moe_plan(&s, ids.addr(), t, plan.addr(), pt.addr(), po.addr()).unwrap();
+            }
+            (dl(&ids, t * ke), dl(&wts, t * ke), dl(&plan, pl), dl(&pt, t * ke), dl(&po, t * ke))
+        };
+        let (a, b) = (run(false), run(true));
+        assert_eq!(a.0, b.0, "ids t {t}");
+        assert_eq!(a.1, b.1, "weights t {t}");
+        assert_eq!(a.2, b.2, "plan t {t}");
+        assert_eq!(a.3, b.3, "pair_tok t {t}");
+        assert_eq!(a.4, b.4, "pair_of t {t}");
+    }
+
+    // Combine + norm.
+    let lat = m5::LAT;
+    for &t in &[1usize, 4] {
+        let pairs = t * ke;
+        let y: Vec<f32> = rng.vec(pairs * lat).iter().map(|v| v * 3.0).collect();
+        let mut po: Vec<i32> = (0..pairs as i32).collect();
+        po.reverse();
+        let wts: Vec<f32> = rng.vec(pairs).iter().map(|v| v.abs()).collect();
+        let nw = rng.vec(lat);
+        let (dy, dpo, dw, dn) = (upload(&s, &y), upload(&s, &po), upload(&s, &wts), upload(&s, &nw));
+        let (acc, oa, ob) = (zeroed(t * lat * 4), zeroed(t * lat * 4), zeroed(t * lat * 4));
+        m5::moe_combine(&s, dy.addr(), lat, dpo.addr(), dw.addr(), t, acc.addr(), lat).unwrap();
+        m5::rmsnorm(&s, acc.addr(), lat, t, lat, dn.addr(), 1e-5, 0, lat, oa.addr()).unwrap();
+        m5::combine_norm(&s, dy.addr(), lat, dpo.addr(), dw.addr(), t, dn.addr(), 1e-5, ob.addr(), lat).unwrap();
+        assert_eq!(dl(&oa, t * lat), dl(&ob, t * lat), "combine_norm t {t}");
+    }
+
+    // Skinny GEMMs with the activation epilogue (BF16 and MXFP8 weights).
+    let (n, kk) = (4096usize, 3072usize);
+    let w: Vec<u16> = (0..n * kk).map(|_| half_bits(rng.next() * 0.05)).collect();
+    let w8: Vec<u8> = (0..n * kk).map(|_| (rng.next() * 100.0) as i8 as u8 & 0x77).collect();
+    let e8: Vec<u8> = (0..n * kk / 32).map(|_| 118 + (rng.next().abs() * 6.0) as u8).collect();
+    let (dw, dw8, de8) = (upload(&s, &w), upload(&s, &w8), upload(&s, &e8));
+    for &m in &[1usize, 3] {
+        let x: Vec<f32> = rng.vec(m * kk).iter().map(|v| v * 2.0).collect();
+        let dx = upload(&s, &x);
+        let (ya, yb) = (zeroed(m * n * 4), zeroed(m * n * 4));
+        m5::skinny(&s, dx.addr(), kk, dw.addr(), n, kk, ya.addr(), n, m, true).unwrap();
+        m5::act(&s, ya.addr(), n, m, n, 16.0, 0, n, ya.addr()).unwrap();
+        m5::skinny_act(&s, dx.addr(), kk, dw.addr(), n, kk, yb.addr(), n, m, true, 16.0).unwrap();
+        assert_eq!(dl(&ya, m * n), dl(&yb, m * n), "skinny_act m {m}");
+        m5::skinny8(&s, dx.addr(), kk, dw8.addr(), de8.addr(), n, kk, ya.addr(), n, m, true).unwrap();
+        m5::act(&s, ya.addr(), n, m, n, 16.0, 0, n, ya.addr()).unwrap();
+        m5::skinny8_act(&s, dx.addr(), kk, dw8.addr(), de8.addr(), n, kk, yb.addr(), n, m, true, 16.0).unwrap();
+        let a = dl(&ya, m * n);
+        assert_eq!(a, dl(&yb, m * n), "skinny8_act m {m}");
+        assert!(a.iter().any(|&v| v != 0));
+    }
+
+    // fc1 with MXFP8 of input and output rows vs mxfp8_rows -> expert_gemv -> mxfp8_rows.
+    let eh = m5::EH;
+    let mut bits = 0x1357_9bdfu32;
+    let mut rb = || {
+        bits ^= bits << 13;
+        bits ^= bits >> 17;
+        bits ^= bits << 5;
+        bits
+    };
+    let w1c: Vec<u8> = (0..ne * eh * lat / 2).map(|_| rb() as u8).collect();
+    let w1s: Vec<u8> = (0..ne * eh * lat / 32).map(|_| 118 + (rb() % 6) as u8).collect();
+    let (d1c, d1s) = (upload(&s, &w1c), upload(&s, &w1s));
+    for &t in &[1usize, 3] {
+        let mut ids = Vec::new();
+        for tt in 0..t {
+            for j in 0..ke {
+                ids.push(((tt * 7 + j * 37) % ne) as i32);
+            }
+        }
+        let x: Vec<f32> = rng.vec(t * lat).iter().map(|v| v * 3.0).collect();
+        let (dids, dx, dx2) = (upload(&s, &ids), upload(&s, &x), upload(&s, &x));
+        let plan = zeroed(m5::plan_len(t) * 4);
+        let (pt, po) = (zeroed(t * ke * 4), zeroed(t * ke * 4));
+        m5::moe_plan(&s, dids.addr(), t, plan.addr(), pt.addr(), po.addr()).unwrap();
+        let pairs = t * ke;
+        let (ha, hb) = (zeroed(pairs * eh * 4), zeroed(pairs * eh * 4));
+        m5::mxfp8_rows(&s, dx.addr(), lat, t, lat, dx.addr(), lat).unwrap();
+        m5::expert_gemv(&s, true, dx.addr(), lat, pt.addr(), plan.addr(), pairs, d1c.addr(), d1s.addr(), eh, lat, 16.0, ha.addr(), eh).unwrap();
+        m5::mxfp8_rows(&s, ha.addr(), eh, pairs, eh, ha.addr(), eh).unwrap();
+        m5::expert_gemv_fc1_mx(&s, dx2.addr(), lat, pt.addr(), plan.addr(), pairs, d1c.addr(), d1s.addr(), eh, lat, 16.0, hb.addr(), eh).unwrap();
+        let a = dl(&ha, pairs * eh);
+        assert_eq!(a, dl(&hb, pairs * eh), "fc1 mx t {t}");
+        assert!(a.iter().any(|&v| v != 0));
+        // The input rows are left as they were.
+        assert_eq!(dl(&dx2, t * lat), x.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+    }
+}
+
+/// The MTP layer's kernels: attention over a BF16 KV cache (the per-row, split and tiled paths give the same
+/// bits, and match an FP64 CPU attention), the GDP state records of a verification step (each the state a
+/// sequence of one-row steps reaches, bit for bit), token / image-row embedding, BF16 row stores and the
+/// three-way add.
+#[test]
+fn mtp_kernels_match_cpu_and_decode() {
+    quench6k_cuda::set_device(0).unwrap();
+    let s = Stream::new().unwrap();
+    let mut rng = Rng(0x2468_ace0_1357_9bdf);
+    let bf = |b: u16| f32::from_bits((b as u32) << 16);
+
+    // BF16 attention.
+    let (ah, ad, k) = (m5::AH, m5::AD, 2048usize);
+    let nkeys = 6000usize;
+    let ld = m5::A_PROJ;
+    let t = 45usize;
+    let counts: Vec<usize> = (0..t).map(|r| [1, 2, 15, 16, 17, 33, 700, 2047, 2048][r % 9]).collect();
+    let proj: Vec<f32> = rng.vec(t * ld).iter().map(|x| x * 4.0).collect();
+    let kv: Vec<u16> = (0..nkeys * 2 * ad).map(|_| half_bits(rng.next() * 3.0)).collect();
+    let mut sel = vec![0i32; t * k];
+    for (r, &c) in counts.iter().enumerate() {
+        let start = (r * 97) % (nkeys - k);
+        for i in 0..c {
+            sel[r * k + i] = (start + (i * 1031) % c) as i32;
+        }
+    }
+    let cnt: Vec<i32> = counts.iter().map(|&c| c as i32).collect();
+    let (dp, dkv, dsel, dcnt) = (upload(&s, &proj), upload(&s, &kv), upload(&s, &sel), upload(&s, &cnt));
+    let part = zeroed(m5::attention_part_bytes(k));
+    let run = |rows: usize, part: u64| -> Vec<u32> {
+        let o = zeroed(rows * ah * ad * 4);
+        m5::attention16(&s, dp.addr(), ld, dkv.addr(), dsel.addr(), dcnt.addr(), k, rows, o.addr(), ah * ad, part).unwrap();
+        s.download::<u32>(o.addr(), rows * ah * ad).unwrap()
+    };
+    let rows_path = run(t, 0);
+    let tiled = run(t, part.addr());
+    assert_eq!(rows_path, tiled, "BF16 attention: tiled vs per-row bits");
+    let few = m5::ATT_PART_ROWS;
+    assert_eq!(&rows_path[..few * ah * ad], &run(few, part.addr())[..], "BF16 attention: split vs per-row bits");
+    let mut worst = 0f64;
+    for r in 0..t {
+        let keys = &sel[r * k..r * k + counts[r]];
+        for h in 0..ah {
+            let q: Vec<f64> = (0..ad).map(|d| proj[r * ld + h * ad + d] as f64 / 16.0).collect();
+            let sc: Vec<f64> = keys.iter().map(|&j| (0..ad).map(|d| q[d] * bf(kv[j as usize * 2 * ad + d]) as f64).sum()).collect();
+            let m = sc.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+            let p: Vec<f64> = sc.iter().map(|x| (x - m).exp()).collect();
+            let l: f64 = p.iter().sum();
+            let o: Vec<f64> =
+                (0..ad).map(|d| keys.iter().zip(&p).map(|(&j, &pp)| pp * bf(kv[j as usize * 2 * ad + ad + d]) as f64).sum::<f64>() / l).collect();
+            let big = o.iter().fold(0f64, |a, v| a.max(v.abs()));
+            for d in 0..ad {
+                worst = worst.max((f32::from_bits(rows_path[r * ah * ad + h * ad + d]) as f64 - o[d]).abs() / big);
+            }
+        }
+    }
+    assert!(worst < 1e-4, "BF16 attention vs CPU: worst error {worst:e} of the largest output");
+
+    // GDP records: a 4-row step from a warmed-up state records the states after rows 0, 1, 2; one-row steps
+    // from the same state reach them.
+    let gl = m5::G_PROJ;
+    let (sb, cb) = (m5::GH * m5::GV * m5::GK, 3 * m5::GCONV);
+    let w: Vec<f32> = rng.vec(m5::GCONV * 4).iter().map(|x| x * 0.8).collect();
+    let a_log: Vec<f32> = rng.vec(m5::GH).iter().map(|x| x * 0.5).collect();
+    let dt_bias: Vec<f32> = rng.vec(m5::GH);
+    let (dw, da, db) = (upload(&s, &w), upload(&s, &a_log), upload(&s, &dt_bias));
+    let warm: Vec<f32> = rng.vec(9 * gl).iter().map(|x| x * 2.0).collect();
+    let step: Vec<f32> = rng.vec(4 * gl).iter().map(|x| x * 2.0).collect();
+    let state = zeroed(sb * 4);
+    let conv_state = zeroed(cb * 4);
+    let conv = zeroed(9 * m5::GCONV * 4);
+    let out = zeroed(9 * m5::GZ * 4);
+    let dwarm = upload(&s, &warm);
+    m5::gdp_conv(&s, dwarm.addr(), gl, 9, dw.addr(), conv_state.addr(), conv.addr()).unwrap();
+    m5::gdp_scan(&s, conv.addr(), dwarm.addr(), gl, da.addr(), db.addr(), state.addr(), 9, out.addr(), m5::GZ).unwrap();
+    let s0 = s.download::<f32>(state.addr(), sb).unwrap();
+    let c0 = s.download::<f32>(conv_state.addr(), cb).unwrap();
+    // The step with records (row stride: one state + one conv state).
+    let rec_ld = sb + cb;
+    let rec = zeroed(3 * rec_ld * 4);
+    let dstep = upload(&s, &step);
+    let (st4, cs4) = (upload(&s, &s0), upload(&s, &c0));
+    m5::gdp_conv_rec(&s, dstep.addr(), gl, 4, dw.addr(), cs4.addr(), conv.addr(), rec.addr() + (sb * 4) as u64, rec_ld).unwrap();
+    m5::gdp_scan_rec(&s, conv.addr(), dstep.addr(), gl, da.addr(), db.addr(), st4.addr(), 4, out.addr(), m5::GZ, rec.addr(), rec_ld).unwrap();
+    let recs = s.download::<u32>(rec.addr(), 3 * rec_ld).unwrap();
+    let out4 = s.download::<u32>(out.addr(), 4 * m5::GZ).unwrap();
+    let final4 = s.download::<u32>(st4.addr(), sb).unwrap();
+    // One row at a time.
+    let (st1, cs1) = (upload(&s, &s0), upload(&s, &c0));
+    let dstep1 = upload(&s, &step);
+    for r in 0..4 {
+        let p = dstep1.addr() + (r * gl * 4) as u64;
+        m5::gdp_conv(&s, p, gl, 1, dw.addr(), cs1.addr(), conv.addr()).unwrap();
+        m5::gdp_scan(&s, conv.addr(), p, gl, da.addr(), db.addr(), st1.addr(), 1, out.addr(), m5::GZ).unwrap();
+        assert_eq!(s.download::<u32>(out.addr(), m5::GZ).unwrap(), &out4[r * m5::GZ..(r + 1) * m5::GZ], "GDP output row {r}");
+        let st = s.download::<u32>(st1.addr(), sb).unwrap();
+        let cs = s.download::<u32>(cs1.addr(), cb).unwrap();
+        if r < 3 {
+            assert_eq!(&recs[r * rec_ld..r * rec_ld + sb], &st[..], "GDP state record {r}");
+            assert_eq!(&recs[r * rec_ld + sb..(r + 1) * rec_ld], &cs[..], "GDP conv record {r}");
+        } else {
+            assert_eq!(st, final4, "GDP state after the step");
+        }
+    }
+
+    // Embedding rows (row 1 and 3 from the image embeddings).
+    let (vocab, d) = (50usize, m5::D);
+    let table: Vec<u16> = (0..vocab * d).map(|_| half_bits(rng.next())).collect();
+    let emb = rng.vec(4 * d);
+    let tokens = [7i32, 10, 49, 10, 0];
+    let img = [-1i32, 2, -1, 0, -1];
+    let (dt, dtab, dimg, demb) = (upload(&s, &tokens), upload(&s, &table), upload(&s, &img), upload(&s, &emb));
+    let e = zeroed(5 * d * 4);
+    m5::embed_rows(&s, dt.addr(), 5, dtab.addr(), dimg.addr(), demb.addr(), e.addr()).unwrap();
+    let got = s.download::<f32>(e.addr(), 5 * d).unwrap();
+    for r in 0..5 {
+        let want: Vec<f32> =
+            if img[r] >= 0 { emb[img[r] as usize * d..(img[r] as usize + 1) * d].to_vec() } else { table[tokens[r] as usize * d..(tokens[r] as usize + 1) * d].iter().map(|&b| bf(b)).collect() };
+        assert_eq!(&got[r * d..(r + 1) * d], &want[..], "embed row {r}");
+    }
+
+    // BF16 rows at a device row offset.
+    let (rows, n, ldx, ldo) = (3usize, 512usize, 600usize, 520usize);
+    let x: Vec<f32> = rng.vec(rows * ldx).iter().map(|v| v * 1e3).collect();
+    let (dx, doff) = (upload(&s, &x), upload(&s, &[5i32]));
+    let o = zeroed((5 + rows) * ldo * 2);
+    m5::bf16_rows(&s, dx.addr(), ldx, rows, n, o.addr(), ldo, doff.addr()).unwrap();
+    let got = s.download::<u16>(o.addr(), (5 + rows) * ldo).unwrap();
+    for r in 0..rows {
+        for c in 0..n {
+            assert_eq!(got[(5 + r) * ldo + c], half_bits(x[r * ldx + c]), "bf16_rows ({r}, {c})");
+        }
+    }
+
+    // (a + b) + c and a + b.
+    let cnt = 10_000usize;
+    let (a, b, c) = (rng.vec(cnt), rng.vec(cnt), rng.vec(cnt));
+    let (da_, db_, dc_) = (upload(&s, &a), upload(&s, &b), upload(&s, &c));
+    let o = zeroed(cnt * 4);
+    m5::add3(&s, da_.addr(), db_.addr(), dc_.addr(), o.addr(), cnt).unwrap();
+    let got = s.download::<f32>(o.addr(), cnt).unwrap();
+    assert!((0..cnt).all(|i| got[i].to_bits() == ((a[i] + b[i]) + c[i]).to_bits()), "add3");
+    m5::add3(&s, da_.addr(), db_.addr(), 0, o.addr(), cnt).unwrap();
+    let got = s.download::<f32>(o.addr(), cnt).unwrap();
+    assert!((0..cnt).all(|i| got[i].to_bits() == (a[i] + b[i]).to_bits()), "add (no c)");
+}

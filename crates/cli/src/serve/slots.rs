@@ -464,6 +464,11 @@ pub(super) trait SlotEngine {
     fn pos(&self, st: &Self::State) -> usize;
     /// Tokens of the state's last step.
     fn last_t(&self, st: &Self::State) -> usize;
+    /// The images of `prompt` (its image spans in order), set on the state before
+    /// [`SlotEngine::rewind`]; engines without vision ignore them.
+    fn images(&mut self, _st: &mut Self::State, _prompt: &[i32], _images: &[std::sync::Arc<quench6k_engine::session::ImageInput>]) -> Result<()> {
+        Ok(())
+    }
     /// Keeps the longest reusable cached prefix of `prompt` (at most all but its last token).
     fn rewind(&mut self, st: &mut Self::State, prompt: &[i32]) -> Result<usize>;
     /// Remembers the state at the end of a prompt (for [`SlotEngine::rewind`]).
@@ -1156,6 +1161,17 @@ impl<E: SlotEngine> Sched<'_, E> {
                 continue;
             }
             self.waiting_for_memory = false;
+            if let Err(e) = self.e.images(self.states[slot].as_mut().unwrap(), &job.ids, &job.params.images) {
+                if is_oom(&e) && self.busy() {
+                    // The vision tower's buffers: after the running requests.
+                    break;
+                }
+                let job = queue.pop_front().unwrap();
+                self.metrics.queued.fetch_sub(1, Ordering::Relaxed);
+                eprintln!("{} worker: slot {slot}, images: {e:#}", self.e.name());
+                let _ = job.tx.send(Msg::Error(format!("images: {e:#}")));
+                continue;
+            }
             let job = queue.pop_front().unwrap();
             self.metrics.queued.fetch_sub(1, Ordering::Relaxed);
             self.used[slot] = Instant::now();
