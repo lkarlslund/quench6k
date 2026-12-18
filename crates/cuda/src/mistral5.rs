@@ -71,12 +71,14 @@ pub mod ffi {
         pub fn quench6k_m5_gdp_gated_norm(o: *const f32, ldo: c_int, z: *const f32, ldz: c_int, w: *const f32, eps: f32, t: c_int, out: *mut c_void, out_f: *mut f32, st: Stream) -> Error;
         pub fn quench6k_m5_index_scores(qc: *const u8, qs: *const f32, proj: *const f32, ld: c_int, wcol: c_int, kc: *const u8, ks: *const f32, pos0: c_int, t: c_int, topk: c_int, scores: *mut f32, lds: c_long, st: Stream) -> Error;
         pub fn quench6k_m5_select(scores: *const f32, lds: c_long, pos0: c_int, t: c_int, k: c_int, sel: *mut i32, count: *mut i32, st: Stream) -> Error;
-        pub fn quench6k_m5_attention(proj: *const f32, ld: c_int, qcol: c_int, kv: *const u8, kvs: *const f32, sel: *const i32, count: *const i32, k: c_int, t: c_int, out: *mut f32, ldo: c_int, st: Stream) -> Error;
-        pub fn quench6k_m5_router(u: *const f32, ldu: c_int, gate: *const c_void, bias: *const f32, rscale: f32, t: c_int, ids: *mut i32, wts: *mut f32, st: Stream) -> Error;
+        pub fn quench6k_m5_attention(proj: *const f32, ld: c_int, qcol: c_int, kv: *const u8, kvs: *const f32, sel: *const i32, count: *const i32, k: c_int, t: c_int, out: *mut f32, ldo: c_int, part: *mut f32, part_rows: c_int, st: Stream) -> Error;
+        pub fn quench6k_m5_router(u: *const f32, ldu: c_int, gate: *const c_void, bias: *const f32, rscale: f32, t: c_int, ids: *mut i32, wts: *mut f32, sk: *mut f32, st: Stream) -> Error;
         pub fn quench6k_m5_moe_plan(ids: *const i32, t: c_int, offsets: *mut i32, pair_tok: *mut i32, pair_of: *mut i32, st: Stream) -> Error;
         pub fn quench6k_m5_expert_gemm(mode: c_int, x: *const f32, ldx: c_int, pair_tok: *const i32, offsets: *const i32, wc: *const u8, ws: *const u8, n: c_int, k: c_int, clamp_c: f32, y: *mut f32, ldy: c_int, st: Stream) -> Error;
+        pub fn quench6k_m5_expert_gemv(mode: c_int, x: *const f32, ldx: c_int, pair_tok: *const i32, plan: *const i32, pairs: c_int, wc: *const u8, ws: *const u8, n: c_int, k: c_int, clamp_c: f32, y: *mut f32, ldy: c_int, st: Stream) -> Error;
         pub fn quench6k_m5_moe_combine(y: *const f32, ldy: c_int, pair_of: *const i32, wts: *const f32, t: c_int, acc: *mut f32, lda: c_int, st: Stream) -> Error;
         pub fn quench6k_m5_split(x: *const f32, ldx: c_int, rows: c_int, n: c_int, hi: *mut c_void, lo: *mut c_void, ldo: c_int, st: Stream) -> Error;
+        pub fn quench6k_m5_skinny(x: *const f32, ldx: c_int, w: *const c_void, n: c_int, k: c_int, y: *mut f32, ldy: c_int, m: c_int, split: c_int, st: Stream) -> Error;
         pub fn quench6k_m5_mxfp4_decode(wc: *const u8, ws: *const u8, n: c_int, k: c_int, out: *mut f32, st: Stream) -> Error;
     }
 }
@@ -238,21 +240,42 @@ pub fn select(s: &Stream, scores: u64, lds: usize, pos0: usize, t: usize, k: usi
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn attention(s: &Stream, proj: u64, ld: usize, kv: u64, kvs: u64, sel: u64, count: u64, k: usize, t: usize, out: u64, ldo: usize) -> Result<()> {
+/// Rows of the decode attention's score buffer ([`attention`] `part`): up to this many rows use it.
+pub const ATT_PART_ROWS: usize = 16;
+/// Bytes of the decode attention's score buffer for top-k `k`.
+pub fn attention_part_bytes(k: usize) -> usize {
+    ATT_PART_ROWS * AH * k * 4
+}
+
+/// Sparse MQA over the selected keys; `part` (0: none) is the score buffer of [`attention_part_bytes`], which
+/// lets up to [`ATT_PART_ROWS`] rows take the decode kernels (scores in parallel, the same bits).
+#[allow(clippy::too_many_arguments)]
+pub fn attention(s: &Stream, proj: u64, ld: usize, kv: u64, kvs: u64, sel: u64, count: u64, k: usize, t: usize, out: u64, ldo: usize, part: u64) -> Result<()> {
     go!(
         "m5_attention",
-        ffi::quench6k_m5_attention(f(proj), n(ld), 0, b(kv), f(kvs), i(sel), i(count), n(k), n(t), fm(out), n(ldo), s.raw())
+        ffi::quench6k_m5_attention(f(proj), n(ld), 0, b(kv), f(kvs), i(sel), i(count), n(k), n(t), fm(out), n(ldo), fm(part), ATT_PART_ROWS as c_int, s.raw())
     )
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn router(s: &Stream, u: u64, ldu: usize, gate: u64, bias: u64, rscale: f32, t: usize, ids: u64, wts: u64) -> Result<()> {
-    go!("m5_router", ffi::quench6k_m5_router(f(u), n(ldu), p(gate), f(bias), rscale, n(t), im(ids), fm(wts), s.raw()))
+/// Router scratch bytes for `t` tokens.
+pub fn router_scratch_bytes(t: usize) -> usize {
+    t * 2 * NE * 4
 }
 
+/// The router: ids and weights of the top KE experts per token; `sk` is scratch of [`router_scratch_bytes`].
+#[allow(clippy::too_many_arguments)]
+pub fn router(s: &Stream, u: u64, ldu: usize, gate: u64, bias: u64, rscale: f32, t: usize, ids: u64, wts: u64, sk: u64) -> Result<()> {
+    go!("m5_router", ffi::quench6k_m5_router(f(u), n(ldu), p(gate), f(bias), rscale, n(t), im(ids), fm(wts), fm(sk), s.raw()))
+}
+
+/// Expert-grouping plan; `offsets` holds [`PLAN_LEN`] i32: [NE + 1] offsets, the active-expert count and list.
 pub fn moe_plan(s: &Stream, ids: u64, t: usize, offsets: u64, pair_tok: u64, pair_of: u64) -> Result<()> {
     go!("m5_moe_plan", ffi::quench6k_m5_moe_plan(i(ids), n(t), im(offsets), im(pair_tok), im(pair_of), s.raw()))
 }
+
+/// Length (i32) of the plan buffer written by [`moe_plan`].
+pub const PLAN_LEN: usize = 2 * NE + 2;
 
 /// Grouped MXFP4 expert GEMM. fc1 (`fc1` true): rows of x by pair_tok, output rounded to BF16 then
 /// relu(c tanh(y / c))^2; fc2: rows of x by pair, plain FP32.
@@ -304,4 +327,53 @@ pub fn split(s: &Stream, x: u64, ldx: usize, rows: usize, cols: usize, hi: u64, 
 
 pub fn mxfp4_decode(s: &Stream, wc: u64, ws: u64, rows: usize, k: usize, out: u64) -> Result<()> {
     go!("m5_mxfp4_decode", ffi::quench6k_m5_mxfp4_decode(b(wc), b(ws), n(rows), n(k), fm(out), s.raw()))
+}
+
+/// Y [m, n] FP32 = X [m, k] (FP32, as BF16 hi + lo when `split`, else BF16) . W [n, k]^T (BF16) for m <= 16:
+/// bit-identical to the two BF16 GEMMs of the prefill path (hi, then lo accumulated), with W read once.
+pub fn skinny(s: &Stream, x: u64, ldx: usize, w: u64, n: usize, k: usize, y: u64, ldy: usize, m: usize, split: bool) -> Result<()> {
+    check(
+        unsafe { ffi::quench6k_m5_skinny(x as *const f32, ldx as c_int, w as *const c_void, n as c_int, k as c_int, y as *mut f32, ldy as c_int, m as c_int, split as c_int, s.raw()) },
+        "m5_skinny",
+    )
+}
+
+/// The decode form of [`expert_gemm`] (the same bits) for `pairs` = T * KE pairs, a grid over the active
+/// experts only; best for a few tokens.
+#[allow(clippy::too_many_arguments)]
+pub fn expert_gemv(
+    s: &Stream,
+    fc1: bool,
+    x: u64,
+    ldx: usize,
+    pair_tok: u64,
+    plan: u64,
+    pairs: usize,
+    wc: u64,
+    ws: u64,
+    rows: usize,
+    k: usize,
+    clamp_c: f32,
+    y: u64,
+    ldy: usize,
+) -> Result<()> {
+    go!(
+        "m5_expert_gemv",
+        ffi::quench6k_m5_expert_gemv(
+            if fc1 { 0 } else { 1 },
+            f(x),
+            n(ldx),
+            i(pair_tok),
+            i(plan),
+            n(pairs),
+            b(wc),
+            b(ws),
+            n(rows),
+            n(k),
+            clamp_c,
+            fm(y),
+            n(ldy),
+            s.raw()
+        )
+    )
 }

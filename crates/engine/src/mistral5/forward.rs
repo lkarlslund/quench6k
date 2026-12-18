@@ -20,6 +20,66 @@ use super::{Ffn, Mixer, MixerKind, Model};
 const F32: usize = 4;
 const BF: usize = 2;
 
+/// Per-op timing (`QUENCH6K_M5_PROFILE=1`): every op group synchronized and timed on the host. Slows
+/// everything down; only for finding where the time goes.
+pub mod prof {
+    use std::cell::RefCell;
+    use std::collections::BTreeMap;
+    use std::sync::OnceLock;
+
+    thread_local! {
+        static TIMES: RefCell<BTreeMap<&'static str, (f64, u64)>> = const { RefCell::new(BTreeMap::new()) };
+    }
+
+    pub fn on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var("QUENCH6K_M5_PROFILE").is_ok_and(|v| v == "1"))
+    }
+
+    pub fn add(label: &'static str, secs: f64) {
+        TIMES.with(|t| {
+            let mut t = t.borrow_mut();
+            let e = t.entry(label).or_insert((0.0, 0));
+            e.0 += secs;
+            e.1 += 1;
+        });
+    }
+
+    pub fn reset() {
+        TIMES.with(|t| t.borrow_mut().clear());
+    }
+
+    /// Lines "label total_ms calls us_per_call", largest first.
+    pub fn report() -> String {
+        TIMES.with(|t| {
+            let t = t.borrow();
+            let mut v: Vec<_> = t.iter().collect();
+            v.sort_by(|a, b| b.1.0.partial_cmp(&a.1.0).unwrap());
+            let total: f64 = v.iter().map(|x| x.1.0).sum();
+            let mut out = format!("profile total {:.1} ms\n", total * 1e3);
+            for (k, (secs, n)) in v {
+                out += &format!("{k:>16} {:9.2} ms {:7} calls {:8.1} us\n", secs * 1e3, n, secs * 1e6 / *n as f64);
+            }
+            out
+        })
+    }
+}
+
+macro_rules! op {
+    ($s:expr, $label:expr, $e:expr) => {{
+        if prof::on() {
+            $s.synchronize()?;
+            let t0 = std::time::Instant::now();
+            let r = $e;
+            $s.synchronize()?;
+            prof::add($label, t0.elapsed().as_secs_f64());
+            r
+        } else {
+            $e
+        }
+    }};
+}
+
 /// Per-sequence state: the GDP recurrent and conv states, the FP8 KV cache and the indexer keys.
 pub struct State {
     pub pos: usize,
@@ -112,6 +172,10 @@ pub struct Workspace {
     iqs: u64,
     scores: u64,
     sel: u64,
+    /// Decode attention scores.
+    att_part: u64,
+    /// Router logits scratch.
+    router_sk: u64,
     cnt: u64,
     att: u64,
     ids: u64,
@@ -187,11 +251,13 @@ impl Workspace {
             iqs: alloc(c * m5::IH * F32)?,
             scores: alloc(score_rows * cap * F32)?,
             sel: alloc(c * cfg.topk * 4)?,
+            att_part: alloc(m5::attention_part_bytes(cfg.topk))?,
+            router_sk: alloc(m5::router_scratch_bytes(c))?,
             cnt: alloc(c * 4)?,
             att: alloc(c * m5::AH * m5::AD * F32)?,
             ids: alloc(c * m5::KE * 4)?,
             wts: alloc(c * m5::KE * F32)?,
-            offsets: alloc((m5::NE + 1) * 4)?,
+            offsets: alloc(m5::PLAN_LEN * 4)?,
             pair_tok: alloc(c * m5::KE * 4)?,
             pair_of: alloc(c * m5::KE * 4)?,
             lat: alloc(c * m5::LAT * F32)?,
@@ -222,10 +288,17 @@ fn gemm(s: &Stream, x: u64, ldx: usize, w: u64, y: u64, ldy: usize, m: usize, n:
     k::gemm_f32(s, x, ldx, WeightFormat::Bf16, w, kk, 0, y, ldy, m, n, kk, 1.0, acc)
 }
 
+/// Chunks of up to this many rows use the skinny (decode) GEMM.
+const SKINNY_ROWS: usize = 16;
+
 /// Y [m, n] (FP32) = X [m, kk] (FP32) . W [n, kk]^T (BF16): X split into hi + lo BF16 (two GEMMs, about 16
 /// significant bits of the activation) or rounded to BF16 (`ws.split` false).
 #[allow(clippy::too_many_arguments)]
 fn lin(s: &Stream, ws: &Workspace, x: u64, ldx: usize, w: u64, y: u64, ldy: usize, m: usize, n: usize, kk: usize) -> Result<()> {
+    if m <= SKINNY_ROWS {
+        // The same bits as the two GEMMs below, reading W once.
+        return m5::skinny(s, x, ldx, w, n, kk, y, ldy, m, ws.split);
+    }
     m5::split(s, x, ldx, m, kk, ws.xhi, if ws.split { ws.xlo } else { 0 }, kk)?;
     gemm(s, ws.xhi, kk, w, y, ldy, m, n, kk, false)?;
     if ws.split {
@@ -248,33 +321,37 @@ impl Model {
         let eps = cfg.eps;
         let pos = st.pos;
         s.upload_to(ws.tok, tokens)?;
-        m5::embed(s, ws.tok, t, self.embed, ws.streams)?;
+        op!(s, "embed", m5::embed(s, ws.tok, t, self.embed, ws.streams))?;
         for (bi, b) in self.blocks.iter().enumerate() {
             let moe = match &b.ffn {
                 Some((_, _, Ffn::Moe(m))) => Some(m.as_ref()),
                 _ => None,
             };
-            m5::read(s, ws.streams, t, &b.att_read.fac, b.att_read.norm, eps, 0, ws.a_f)?;
-            if let Some(m) = moe {
-                m5::read(s, ws.streams, t, &m.shortcut.fac, m.shortcut.norm, eps, 0, ws.u_f)?;
-            }
+            op!(s, "read", {
+                m5::read(s, ws.streams, t, &b.att_read.fac, b.att_read.norm, eps, 0, ws.a_f)?;
+                if let Some(m) = moe {
+                    m5::read(s, ws.streams, t, &m.shortcut.fac, m.shortcut.norm, eps, 0, ws.u_f)?;
+                }
+                Ok::<(), anyhow::Error>(())
+            })?;
 
             match &b.mixer {
                 Mixer::Gdp(g) => {
                     let (state, conv) = st.gdp[bi].unwrap();
                     let ld = m5::G_PROJ;
-                    lin(s, ws, ws.a_f, d, g.proj, ws.proj, ld, t, ld, d)?;
-                    m5::gdp_conv(s, ws.proj, ld, t, g.conv, conv, ws.conv)?;
-                    m5::gdp_scan(s, ws.conv, ws.proj, ld, g.a_log, g.dt_bias, state, t, ws.o, m5::GZ)?;
-                    m5::gdp_gated_norm(s, ws.o, m5::GZ, ws.proj + (m5::G_Z_COL * F32) as u64, ld, g.o_norm, eps, t, 0, ws.x_f)?;
-                    lin(s, ws, ws.x_f, m5::GZ, g.wo, ws.y, d, t, d, m5::GZ)?;
+                    op!(s, "gdp.proj", lin(s, ws, ws.a_f, d, g.proj, ws.proj, ld, t, ld, d))?;
+                    op!(s, "gdp.conv", m5::gdp_conv(s, ws.proj, ld, t, g.conv, conv, ws.conv))?;
+                    op!(s, "gdp.scan", m5::gdp_scan(s, ws.conv, ws.proj, ld, g.a_log, g.dt_bias, state, t, ws.o, m5::GZ))?;
+                    op!(s, "gdp.norm", m5::gdp_gated_norm(s, ws.o, m5::GZ, ws.proj + (m5::G_Z_COL * F32) as u64, ld, g.o_norm, eps, t, 0, ws.x_f))?;
+                    op!(s, "gdp.wo", lin(s, ws, ws.x_f, m5::GZ, g.wo, ws.y, d, t, d, m5::GZ))?;
                 }
                 Mixer::Dsa(a) => {
                     let (kv, kvs, ikc, iks) = st.kv[bi].unwrap();
                     let ld = m5::A_PROJ;
                     let col = |c: usize| ws.proj + (c * F32) as u64;
-                    lin(s, ws, ws.a_f, d, a.proj, ws.proj, ld, t, ld, d)?;
+                    op!(s, "dsa.proj", lin(s, ws, ws.a_f, d, a.proj, ws.proj, ld, t, ld, d))?;
                     // Append K and V (FP8, a scale per 128) and the indexer keys (LayerNorm, FP8) to the cache.
+                    op!(s, "dsa.kvq", {
                     let kv0 = kv + (pos * m5::KV_ROW) as u64;
                     let kvs0 = kvs + (pos * m5::KV_SCALES * F32) as u64;
                     m5::fp8_group(s, col(m5::A_K_COL), ld, t, m5::AD, kv0, m5::KV_ROW, kvs0, m5::KV_SCALES)?;
@@ -286,11 +363,14 @@ impl Model {
                     m5::layernorm(s, ws.a_f, d, t, d, a.q_norm_w, a.q_norm_b, cfg.ieps, 0, d, ws.qin_f)?;
                     lin(s, ws, ws.qin_f, d, a.wq_b, ws.iq, iw, t, iw, d)?;
                     m5::fp8_group(s, ws.iq, iw, t, iw, ws.iqc, iw, ws.iqs, m5::IH)?;
+                    Ok::<(), anyhow::Error>(())
+                    })?;
                     // Top-k keys per query.
+                    let iw = m5::IH * m5::ID;
                     let lds = ws.score_cap;
                     for r0 in (0..t).step_by(ws.score_rows) {
                         let rr = ws.score_rows.min(t - r0);
-                        m5::index_scores(
+                        op!(s, "dsa.score", m5::index_scores(
                             s,
                             ws.iqc + (r0 * iw) as u64,
                             ws.iqs + (r0 * m5::IH * F32) as u64,
@@ -303,42 +383,62 @@ impl Model {
                             cfg.topk,
                             ws.scores,
                             lds,
-                        )?;
-                        m5::select(s, ws.scores, lds, pos + r0, rr, cfg.topk, ws.sel + (r0 * cfg.topk * 4) as u64, ws.cnt + (r0 * 4) as u64)?;
+                        ))?;
+                        op!(s, "dsa.select", m5::select(s, ws.scores, lds, pos + r0, rr, cfg.topk, ws.sel + (r0 * cfg.topk * 4) as u64, ws.cnt + (r0 * 4) as u64))?;
                     }
                     let aw = m5::AH * m5::AD;
-                    m5::attention(s, ws.proj, ld, kv, kvs, ws.sel, ws.cnt, cfg.topk, t, ws.att, aw)?;
-                    lin(s, ws, ws.att, aw, a.wo, ws.y, d, t, d, aw)?;
+                    op!(s, "dsa.attn", m5::attention(s, ws.proj, ld, kv, kvs, ws.sel, ws.cnt, cfg.topk, t, ws.att, aw, ws.att_part))?;
+                    op!(s, "dsa.wo", lin(s, ws, ws.att, aw, a.wo, ws.y, d, t, d, aw))?;
                 }
             }
-            m5::write(s, ws.streams, t, &b.att_write.ret, &b.att_write.w, ws.y, 0, d)?;
+            op!(s, "write", m5::write(s, ws.streams, t, &b.att_write.ret, &b.att_write.w, ws.y, 0, d))?;
             if let Some((rd, wr, ffn)) = &b.ffn {
-                m5::read(s, ws.streams, t, &rd.fac, rd.norm, eps, 0, ws.f_f)?;
+                op!(s, "read", m5::read(s, ws.streams, t, &rd.fac, rd.norm, eps, 0, ws.f_f))?;
                 match ffn {
                     Ffn::Dense(dn) => {
                         let h = cfg.hidden;
-                        lin(s, ws, ws.f_f, d, dn.w1, ws.h, h, t, h, d)?;
-                        m5::act(s, ws.h, h, t, h, cfg.clamp, 0, h, ws.h)?;
-                        lin(s, ws, ws.h, h, dn.w2, ws.y, d, t, d, h)?;
-                        m5::write(s, ws.streams, t, &wr.ret, &wr.w, ws.y, 0, d)?;
+                        op!(s, "dense", {
+                            lin(s, ws, ws.f_f, d, dn.w1, ws.h, h, t, h, d)?;
+                            m5::act(s, ws.h, h, t, h, cfg.clamp, 0, h, ws.h)?;
+                            lin(s, ws, ws.h, h, dn.w2, ws.y, d, t, d, h)
+                        })?;
+                        op!(s, "write", m5::write(s, ws.streams, t, &wr.ret, &wr.w, ws.y, 0, d))?;
                     }
                     Ffn::Moe(m) => {
                         let (lat, eh, ke) = (m5::LAT, m5::EH, m5::KE);
-                        m5::router(s, ws.u_f, d, m.gate, m.bias, cfg.routed_scale, t, ws.ids, ws.wts)?;
-                        lin(s, ws, ws.u_f, d, m.down, ws.lat, lat, t, lat, d)?;
-                        m5::mxfp8_rows(s, ws.lat, lat, t, lat, ws.lat, lat)?;
-                        m5::moe_plan(s, ws.ids, t, ws.offsets, ws.pair_tok, ws.pair_of)?;
-                        m5::expert_gemm(s, true, ws.lat, lat, ws.pair_tok, ws.offsets, m.w1c, m.w1s, eh, lat, cfg.clamp, ws.eh, eh)?;
-                        m5::mxfp8_rows(s, ws.eh, eh, t * ke, eh, ws.eh, eh)?;
-                        m5::expert_gemm(s, false, ws.eh, eh, 0, ws.offsets, m.w2c, m.w2s, lat, eh, cfg.clamp, ws.ey, lat)?;
-                        m5::moe_combine(s, ws.ey, lat, ws.pair_of, ws.wts, t, ws.acc, lat)?;
-                        m5::rmsnorm(s, ws.acc, lat, t, lat, m.norm, eps, 0, lat, ws.acc_f)?;
-                        lin(s, ws, ws.acc_f, lat, m.up, ws.y, d, t, d, lat)?;
+                        op!(s, "moe.router", m5::router(s, ws.u_f, d, m.gate, m.bias, cfg.routed_scale, t, ws.ids, ws.wts, ws.router_sk))?;
+                        op!(s, "moe.down", {
+                            lin(s, ws, ws.u_f, d, m.down, ws.lat, lat, t, lat, d)?;
+                            m5::mxfp8_rows(s, ws.lat, lat, t, lat, ws.lat, lat)
+                        })?;
+                        op!(s, "moe.plan", m5::moe_plan(s, ws.ids, t, ws.offsets, ws.pair_tok, ws.pair_of))?;
+                        // Few tokens: the kernels over the active experts only (the same bits).
+                        let gemv = t <= SKINNY_ROWS;
+                        op!(s, "moe.fc1", if gemv {
+                            m5::expert_gemv(s, true, ws.lat, lat, ws.pair_tok, ws.offsets, t * ke, m.w1c, m.w1s, eh, lat, cfg.clamp, ws.eh, eh)
+                        } else {
+                            m5::expert_gemm(s, true, ws.lat, lat, ws.pair_tok, ws.offsets, m.w1c, m.w1s, eh, lat, cfg.clamp, ws.eh, eh)
+                        })?;
+                        op!(s, "moe.fc2", {
+                            m5::mxfp8_rows(s, ws.eh, eh, t * ke, eh, ws.eh, eh)?;
+                            if gemv {
+                                m5::expert_gemv(s, false, ws.eh, eh, 0, ws.offsets, t * ke, m.w2c, m.w2s, lat, eh, cfg.clamp, ws.ey, lat)
+                            } else {
+                                m5::expert_gemm(s, false, ws.eh, eh, 0, ws.offsets, m.w2c, m.w2s, lat, eh, cfg.clamp, ws.ey, lat)
+                            }
+                        })?;
+                        op!(s, "moe.up", {
+                            m5::moe_combine(s, ws.ey, lat, ws.pair_of, ws.wts, t, ws.acc, lat)?;
+                            m5::rmsnorm(s, ws.acc, lat, t, lat, m.norm, eps, 0, lat, ws.acc_f)?;
+                            lin(s, ws, ws.acc_f, lat, m.up, ws.y, d, t, d, lat)
+                        })?;
                         // Shared expert on the FFN read.
-                        lin(s, ws, ws.f_f, d, m.sh1, ws.h, eh, t, eh, d)?;
-                        m5::act(s, ws.h, eh, t, eh, cfg.clamp, 0, eh, ws.h)?;
-                        lin(s, ws, ws.h, eh, m.sh2, ws.y2, d, t, d, eh)?;
-                        m5::write(s, ws.streams, t, &wr.ret, &wr.w, ws.y, ws.y2, d)?;
+                        op!(s, "moe.shared", {
+                            lin(s, ws, ws.f_f, d, m.sh1, ws.h, eh, t, eh, d)?;
+                            m5::act(s, ws.h, eh, t, eh, cfg.clamp, 0, eh, ws.h)?;
+                            lin(s, ws, ws.h, eh, m.sh2, ws.y2, d, t, d, eh)
+                        })?;
+                        op!(s, "write", m5::write(s, ws.streams, t, &wr.ret, &wr.w, ws.y, ws.y2, d))?;
                     }
                 }
             }
@@ -346,7 +446,7 @@ impl Model {
                 dump_streams(s, ws, t, dir, bi)?;
             }
         }
-        m5::read(s, ws.streams, t, &self.readout.fac, self.readout.norm, eps, 0, ws.hf)?;
+        op!(s, "read", m5::read(s, ws.streams, t, &self.readout.fac, self.readout.norm, eps, 0, ws.hf))?;
         st.pos += t;
         Ok(())
     }
@@ -359,12 +459,17 @@ impl Model {
         let v = self.cfg.vocab;
         let h = ws.hf + (row0 * d * F32) as u64;
         let split = std::env::var("QUENCH6K_M5_HEAD").map(|v| v != "bf16").unwrap_or(true);
-        m5::split(s, h, d, rows, d, ws.hhi, if split { ws.hlo } else { 0 }, d)?;
-        gemm(s, ws.hhi, d, self.head, ws.logits, v, rows, v, d, false)?;
-        if split {
-            gemm(s, ws.hlo, d, self.head, ws.logits, v, rows, v, d, true)?;
+        if rows <= SKINNY_ROWS {
+            return op!(s, "head", m5::skinny(s, h, d, self.head, v, d, ws.logits, v, rows, split));
         }
-        Ok(())
+        op!(s, "head", {
+            m5::split(s, h, d, rows, d, ws.hhi, if split { ws.hlo } else { 0 }, d)?;
+            gemm(s, ws.hhi, d, self.head, ws.logits, v, rows, v, d, false)?;
+            if split {
+                gemm(s, ws.hlo, d, self.head, ws.logits, v, rows, v, d, true)?;
+            }
+            Ok::<(), anyhow::Error>(())
+        })
     }
 
     /// Greedy next tokens of rows of `ws.logits` (ties: lower index).

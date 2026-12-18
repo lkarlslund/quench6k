@@ -335,6 +335,10 @@ fn generate(model: &Model, s: &quench6k_cuda::Stream, prompt: &[i32], n: usize, 
     s.synchronize()?;
     let prefill = t0.elapsed().as_secs_f64();
     let mut completion = vec![next];
+    if quench6k_engine::mistral5::forward::prof::on() {
+        eprint!("prefill {}", quench6k_engine::mistral5::forward::prof::report());
+    }
+    quench6k_engine::mistral5::forward::prof::reset();
     let t1 = Instant::now();
     while completion.len() < n && !stop.contains(&next) {
         model.forward(&mut st, &ws, s, &[next])?;
@@ -343,6 +347,9 @@ fn generate(model: &Model, s: &quench6k_cuda::Stream, prompt: &[i32], n: usize, 
         completion.push(next);
     }
     let decode = t1.elapsed().as_secs_f64();
+    if quench6k_engine::mistral5::forward::prof::on() {
+        eprint!("decode {}", quench6k_engine::mistral5::forward::prof::report());
+    }
     eprintln!(
         "prefill {} tokens in {prefill:.2}s ({:.0} tok/s); decode {} tokens in {decode:.2}s ({:.1} tok/s)",
         prompt.len(),

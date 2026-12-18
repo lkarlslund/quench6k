@@ -253,7 +253,7 @@ fn experts_match_cpu() {
     }
     let (dids, dwts, dx) = (upload(&s, &ids), upload(&s, &wts), upload(&s, &x));
     let (d1c, d1s, d2c, d2s) = (upload(&s, &w1c), upload(&s, &w1s), upload(&s, &w2c), upload(&s, &w2s));
-    let offsets = zeroed((ne + 1) * 4);
+    let offsets = zeroed(m5::PLAN_LEN * 4);
     let pair_tok = zeroed(t * ke * 4);
     let pair_of = zeroed(t * ke * 4);
     let h = zeroed(t * ke * eh * 4);
@@ -263,6 +263,16 @@ fn experts_match_cpu() {
     m5::expert_gemm(&s, true, dx.addr(), lat, pair_tok.addr(), offsets.addr(), d1c.addr(), d1s.addr(), eh, lat, clamp, h.addr(), eh).unwrap();
     m5::mxfp8_rows(&s, h.addr(), eh, t * ke, eh, h.addr(), eh).unwrap();
     m5::expert_gemm(&s, false, h.addr(), eh, 0, offsets.addr(), d2c.addr(), d2s.addr(), lat, eh, clamp, y.addr(), lat).unwrap();
+    // The decode kernels give the same bits.
+    {
+        let h2 = zeroed(t * ke * eh * 4);
+        let y2 = zeroed(t * ke * lat * 4);
+        m5::expert_gemv(&s, true, dx.addr(), lat, pair_tok.addr(), offsets.addr(), t * ke, d1c.addr(), d1s.addr(), eh, lat, clamp, h2.addr(), eh).unwrap();
+        m5::mxfp8_rows(&s, h2.addr(), eh, t * ke, eh, h2.addr(), eh).unwrap();
+        m5::expert_gemv(&s, false, h.addr(), eh, 0, offsets.addr(), t * ke, d2c.addr(), d2s.addr(), lat, eh, clamp, y2.addr(), lat).unwrap();
+        assert_eq!(s.download::<u32>(h.addr(), t * ke * eh).unwrap(), s.download::<u32>(h2.addr(), t * ke * eh).unwrap(), "fc1");
+        assert_eq!(s.download::<u32>(y.addr(), t * ke * lat).unwrap(), s.download::<u32>(y2.addr(), t * ke * lat).unwrap(), "fc2");
+    }
     m5::moe_combine(&s, y.addr(), lat, pair_of.addr(), dwts.addr(), t, acc.addr(), lat).unwrap();
     let got = s.download::<f32>(acc.addr(), t * lat).unwrap();
     let scale = want.iter().fold(0f64, |m, v| m.max(v.abs()));
@@ -321,4 +331,197 @@ fn index_scores_stay_in_their_rows() {
         }
     }
     assert!(got[t * lds..].iter().all(|&x| x == sentinel), "wrote past the buffer");
+}
+
+/// The skinny decode GEMM gives the bits of the prefill path: two BF16 GEMMs (hi, then lo accumulated).
+#[test]
+fn skinny_matches_split_gemm_bitwise() {
+    use quench6k_cuda::kernels::{self as k, WeightFormat};
+    quench6k_cuda::set_device(0).unwrap();
+    let s = Stream::new().unwrap();
+    let mut rng = Rng(0x2545_f491_4f6c_dd1d);
+    for &(m, n, kk) in &[(1usize, 8usize, 64usize), (1, 37, 96), (2, 200, 3072), (3, 768, 1536), (5, 129, 4096), (8, 64, 12288), (9, 333, 768), (16, 520, 3072)] {
+        // Activations with a wide spread of magnitudes; weights BF16.
+        let x: Vec<f32> = (0..m * kk).map(|_| rng.next() * (2f32).powi((rng.next() * 12.0) as i32)).collect();
+        let w: Vec<u16> = (0..n * kk).map(|_| half_bits(rng.next() * 0.05)).collect();
+        let dx = upload(&s, &x);
+        let dw = upload(&s, &w);
+        let hi = zeroed(m * kk * 2);
+        let lo = zeroed(m * kk * 2);
+        let want = zeroed(m * n * 4);
+        let got = zeroed(m * n * 4);
+        for split in [true, false] {
+            m5::split(&s, dx.addr(), kk, m, kk, hi.addr(), if split { lo.addr() } else { 0 }, kk).unwrap();
+            k::gemm_f32(&s, hi.addr(), kk, WeightFormat::Bf16, dw.addr(), kk, 0, want.addr(), n, m, n, kk, 1.0, false).unwrap();
+            if split {
+                k::gemm_f32(&s, lo.addr(), kk, WeightFormat::Bf16, dw.addr(), kk, 0, want.addr(), n, m, n, kk, 1.0, true).unwrap();
+            }
+            m5::skinny(&s, dx.addr(), kk, dw.addr(), n, kk, got.addr(), n, m, split).unwrap();
+            let a = s.download::<u32>(want.addr(), m * n).unwrap();
+            let b = s.download::<u32>(got.addr(), m * n).unwrap();
+            let bad = (0..m * n).filter(|&i| a[i] != b[i]).count();
+            assert_eq!(bad, 0, "m {m} n {n} k {kk} split {split}: {bad} of {} differ", m * n);
+        }
+    }
+}
+
+/// BF16 bits of an f32 (round to nearest even).
+fn half_bits(v: f32) -> u16 {
+    let b = v.to_bits();
+    ((b + 0x7fff + ((b >> 16) & 1)) >> 16) as u16
+}
+
+/// Timing of the skinny GEMM on the model's shapes (M = 1), weights rotated through 4 copies (past L2).
+#[test]
+#[ignore]
+fn skinny_bench() {
+    quench6k_cuda::set_device(0).unwrap();
+    let s = Stream::new().unwrap();
+    let shapes = [(262144usize, 3072usize), (18528, 3072), (3072, 1536), (768, 3072), (3072, 4096), (4096, 3072), (3072, 12288), (18528, 3072)];
+    for &(n, kk) in &shapes {
+        let copies = if n * kk * 2 > 400 << 20 { 1 } else { 4 };
+        let ws: Vec<DeviceBuffer> = (0..copies).map(|_| zeroed(n * kk * 2)).collect();
+        let x = zeroed(16 * kk * 4);
+        let y = zeroed(16 * n * 4);
+        for split in [true] {
+            for _ in 0..3 {
+                m5::skinny(&s, x.addr(), kk, ws[0].addr(), n, kk, y.addr(), n, 1, split).unwrap();
+            }
+            s.synchronize().unwrap();
+            let iters = if n > 100000 { 200 } else { 400 };
+            let t0 = std::time::Instant::now();
+            for i in 0..iters {
+                m5::skinny(&s, x.addr(), kk, ws[i % copies].addr(), n, kk, y.addr(), n, 1, split).unwrap();
+            }
+            s.synchronize().unwrap();
+            let us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+            println!("n {n:6} k {kk:5} split {split}: {us:8.1} us  {:6.0} GB/s", (n * kk * 2) as f64 / us / 1e3);
+        }
+    }
+}
+
+/// Timing of the decode expert kernels for one token (10 experts), weights of all 512 experts.
+#[test]
+#[ignore]
+fn expert_gemv_bench() {
+    quench6k_cuda::set_device(0).unwrap();
+    let s = Stream::new().unwrap();
+    let (lat, eh, ne, ke) = (m5::LAT, m5::EH, m5::NE, m5::KE);
+    let w1c = zeroed(ne * eh * lat / 2);
+    let w1s = zeroed(ne * eh * lat / 32);
+    let w2c = zeroed(ne * lat * eh / 2);
+    let w2s = zeroed(ne * lat * eh / 32);
+    let x = zeroed(16 * eh * 4);
+    let h = zeroed(16 * ke * eh * 4);
+    let y = zeroed(16 * ke * lat * 4);
+    let plan = zeroed(m5::PLAN_LEN * 4);
+    let pair_tok = zeroed(16 * ke * 4);
+    let pair_of = zeroed(16 * ke * 4);
+    let mut it = 0usize;
+    for t in [1usize, 4] {
+        let iters = 200;
+        let mut tm = [0f64; 2];
+        for i in 0..iters {
+            let ids: Vec<i32> = (0..t * ke).map(|j| ((it * 131 + j * 37 + i * 7) % ne) as i32).collect();
+            it += 1;
+            let d = upload(&s, &ids);
+            m5::moe_plan(&s, d.addr(), t, plan.addr(), pair_tok.addr(), pair_of.addr()).unwrap();
+            s.synchronize().unwrap();
+            let t0 = std::time::Instant::now();
+            m5::expert_gemv(&s, true, x.addr(), lat, pair_tok.addr(), plan.addr(), t * ke, w1c.addr(), w1s.addr(), eh, lat, 16.0, h.addr(), eh).unwrap();
+            s.synchronize().unwrap();
+            let t1 = std::time::Instant::now();
+            m5::expert_gemv(&s, false, h.addr(), eh, 0, plan.addr(), t * ke, w2c.addr(), w2s.addr(), lat, eh, 16.0, y.addr(), lat).unwrap();
+            s.synchronize().unwrap();
+            if i >= 10 {
+                tm[0] += (t1 - t0).as_secs_f64();
+                tm[1] += t1.elapsed().as_secs_f64();
+            }
+        }
+        let n = (iters - 10) as f64;
+        println!("T {t}: fc1 {:.1} us, fc2 {:.1} us (incl. sync)", tm[0] * 1e6 / n, tm[1] * 1e6 / n);
+    }
+}
+
+/// The attention's decode path (chunks in parallel, then folded) gives the bits of the per-row path, and both
+/// match an f64 CPU attention.
+#[test]
+fn attention_split_matches_rows() {
+    quench6k_cuda::set_device(0).unwrap();
+    let s = Stream::new().unwrap();
+    let mut rng = Rng(0x0dd5_eed5_1234_9876);
+    let (ah, ad, k) = (m5::AH, m5::AD, 2048usize);
+    let nkeys = 5000usize;
+    let ld = m5::A_PROJ;
+    let counts = [1usize, 31, 33, 700, 2048];
+    let t = counts.len();
+    let mut proj = vec![0f32; t * ld];
+    for v in proj.iter_mut() {
+        *v = rng.next() * 4.0;
+    }
+    // E4M3 codes without the NaN pattern (0x7f / 0xff).
+    let kv: Vec<u8> = (0..nkeys * 2 * ad).map(|_| ((rng.next().abs() * 126.0) as u8).min(0x7e) | if rng.next() < 0.0 { 0x80 } else { 0 }).collect();
+    let kvs: Vec<f32> = (0..nkeys * 4).map(|_| 2f32.powi((rng.next() * 3.0) as i32 - 5)).collect();
+    let mut sel = vec![0i32; t * k];
+    for (r, &c) in counts.iter().enumerate() {
+        let mut picked: Vec<i32> = (0..nkeys as i32).filter(|_| rng.next() > 0.0).take(c).collect();
+        while picked.len() < c {
+            picked.push(picked.len() as i32);
+        }
+        picked.sort();
+        picked.dedup();
+        assert_eq!(picked.len(), c);
+        sel[r * k..r * k + c].copy_from_slice(&picked);
+    }
+    let cnt: Vec<i32> = counts.iter().map(|&c| c as i32).collect();
+    let (dp, dkv, dks, dsel, dcnt) = (upload(&s, &proj), upload(&s, &kv), upload(&s, &kvs), upload(&s, &sel), upload(&s, &cnt));
+    let part = zeroed(m5::attention_part_bytes(k));
+    let a = zeroed(t * ah * ad * 4);
+    let b = zeroed(t * ah * ad * 4);
+    m5::attention(&s, dp.addr(), ld, dkv.addr(), dks.addr(), dsel.addr(), dcnt.addr(), k, t, a.addr(), ah * ad, 0).unwrap();
+    m5::attention(&s, dp.addr(), ld, dkv.addr(), dks.addr(), dsel.addr(), dcnt.addr(), k, t, b.addr(), ah * ad, part.addr()).unwrap();
+    let ga = s.download::<u32>(a.addr(), t * ah * ad).unwrap();
+    let gb = s.download::<u32>(b.addr(), t * ah * ad).unwrap();
+    assert_eq!(ga, gb, "split vs per-row bits");
+    // CPU f64.
+    let e4 = |c: u8| -> f64 { e4m3(c) as f64 };
+    let mut worst = 0f64;
+    for r in 0..t {
+        for h in 0..ah {
+            let q: Vec<f64> = (0..ad).map(|d| proj[r * ld + h * ad + d] as f64 / 16.0).collect();
+            let keys = &sel[r * k..r * k + counts[r]];
+            let sc: Vec<f64> = keys
+                .iter()
+                .map(|&s| {
+                    let s = s as usize;
+                    (0..ad).map(|d| q[d] * e4(kv[s * 2 * ad + d]) * kvs[s * 4 + d / 128] as f64).sum()
+                })
+                .collect();
+            let m = sc.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+            let p: Vec<f64> = sc.iter().map(|x| (x - m).exp()).collect();
+            let l: f64 = p.iter().sum();
+            let o: Vec<f64> = (0..ad)
+                .map(|d| {
+                    keys.iter()
+                        .zip(&p)
+                        .map(|(&s, &pp)| pp * e4(kv[s as usize * 2 * ad + ad + d]) * kvs[s as usize * 4 + 2 + d / 128] as f64)
+                        .sum::<f64>()
+                        / l
+                })
+                .collect();
+            let big = o.iter().fold(0f64, |a, v| a.max(v.abs()));
+            for d in 0..ad {
+                let g = f32::from_bits(ga[r * ah * ad + h * ad + d]) as f64;
+                worst = worst.max((g - o[d]).abs() / big);
+            }
+        }
+    }
+    assert!(worst < 1e-4, "attention vs CPU: worst error {worst:e} of the largest output");
+}
+
+/// E4M3 code to its value (no NaN codes expected).
+fn e4m3(c: u8) -> f32 {
+    let (sgn, e, m) = (c >> 7, (c >> 3) & 15, c & 7);
+    let v = if e == 0 { m as f32 * 2f32.powi(-9) } else { (1.0 + m as f32 / 8.0) * 2f32.powi(e as i32 - 7) };
+    if sgn == 1 { -v } else { v }
 }
