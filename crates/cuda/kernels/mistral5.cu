@@ -573,12 +573,19 @@ __global__ void __launch_bounds__(512) attention_scores_kernel(const float* __re
     if (lane < cnt) sc[((size_t)r * AH + h) * k + i0 + lane] = mine;
 }
 
+constexpr int REC_S = 4;
+
+SQ_DEVICE void cp_async4(void* smem, const void* gmem, bool valid) {
+    const unsigned a = static_cast<unsigned>(__cvta_generic_to_shared(smem));
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;\n" ::"r"(a), "l"(gmem), "r"(valid ? 4 : 0));
+}
+
 // Part 2: block (row, head) of AD threads: prefix max, corrections and probabilities into shared memory, then
 // thread d runs acc[d] = fmaf(p, v[d], acc[d] * corr) over the keys in order; l as in attention_kernel.
 __global__ void __launch_bounds__(AD) attention_rec_kernel(const uint8_t* __restrict__ kv, const float* __restrict__ kvs,
                                                             const int* __restrict__ sel, const int* __restrict__ count, int k,
                                                             const float* __restrict__ sc, float* out, int ldo) {
-    extern __shared__ float rec_smem[];  // corr [k], p [k], idx [k]
+    extern __shared__ __align__(16) float rec_smem[];  // corr [k], p [k], idx [k], V ring, scale ring
     float* cs = rec_smem;
     float* ps = rec_smem + k;
     int* ids = reinterpret_cast<int*>(rec_smem + 2 * k);
@@ -605,17 +612,48 @@ __global__ void __launch_bounds__(AD) attention_rec_kernel(const uint8_t* __rest
         m = mn;
     }
     __syncthreads();
+    // V rows and scales of 32 keys per tile through an REC_S-deep cp.async ring: 32 x 16 pieces of 16 B
+    // (2 per thread) and the 2 scales per key.
+    uint8_t* vring = reinterpret_cast<uint8_t*>(rec_smem + 3 * k);  // [REC_S][32][AD]
+    float* sring = rec_smem + 3 * k + REC_S * 32 * AD / 4;            // [REC_S][32][2]
+    const int tiles = (n + 31) / 32;
+    auto issue = [&](int tl) {
+        const int slot = tl % REC_S;
+        const bool ok = tl < tiles;
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const int piece = tid + AD * j, key = piece >> 4, part = piece & 15;
+            const int i = min(tl * 32 + key, n - 1);
+            const int sidx = ok ? ids[i] : 0;
+            cp_async16(vring + ((size_t)slot * 32 + key) * AD + part * 16, kv + (size_t)sidx * 2 * AD + AD + part * 16, ok);
+        }
+        if (tid < 64) {
+            const int key = tid >> 1, i = min(tl * 32 + key, n - 1);
+            const int sidx = ok ? ids[i] : 0;
+            cp_async4(sring + ((size_t)slot * 32 + key) * 2 + (tid & 1), kvs + (size_t)sidx * 4 + 2 + (tid & 1), ok);
+        }
+        cp_async_commit();
+    };
+    for (int tl = 0; tl < REC_S - 1; ++tl) issue(tl);
     const int grp = tid >> 7;
     float l = 0.0f, acc = 0.0f;
+    for (int tl = 0; tl < tiles; ++tl) {
+        cp_async_wait<REC_S - 2>();
+        __syncthreads();
+        issue(tl + REC_S - 1);
+        const int slot = tl % REC_S, base = tl * 32, cnt = min(32, n - base);
+        const uint8_t* vt = vring + (size_t)slot * 32 * AD + tid;
+        const float* st = sring + (size_t)slot * 64 + grp;
 #pragma unroll 8
-    for (int i = 0; i < n; ++i) {
-        const int s = ids[i];
-        const float corr = cs[i], p = ps[i];
-        const float vsc = kvs[(size_t)s * 4 + 2 + grp];
-        const float v = e4m3_value(kv[(size_t)s * 2 * AD + AD + tid]);
-        l = l * corr + p;
-        acc = fmaf(p, v * vsc, acc * corr);
+        for (int j = 0; j < cnt; ++j) {
+            const float corr = cs[base + j], p = ps[base + j];
+            const float vsc = st[2 * j];
+            const float v = e4m3_value(vt[j * AD]);
+            l = l * corr + p;
+            acc = fmaf(p, v * vsc, acc * corr);
+        }
     }
+    cp_async_wait<0>();
     const float inv = 1.0f / l;
     out[(size_t)r * ldo + h * AD + tid] = acc * inv;
 }
@@ -969,36 +1007,49 @@ SQ_DEVICE void split_pair(float2 x, uint32_t& hi, uint32_t& lo) {
 // Y [M, N] FP32 = X [M, K] (FP32, as BF16 hi + lo) . W [N, K]^T (BF16), M <= 16: per output element the MMA
 // sequence of quench6k_gemm_bf16_f32 (m16n8k16 steps over k in order from 0, accumulator from 0), for the hi
 // and the lo part, summed as the two-GEMM path does (Y = acc_hi, then Y += acc_lo): the same bits, with W read
-// once. One warp per 8 output columns streams its 8 W rows and the M X rows 32 k at a time through its own
-// cp.async ring; W rows are padded to 80 B (conflict-free ldmatrix.x4, which gives the standard B fragments),
-// X rows to 160 B (conflict-free 8-byte reads).
-constexpr int SK_WARPS = 4, SK_WROW = 80, SK_W = 8 * SK_WROW, SK_XROW = 160;
+// once. One warp per 8 output columns streams its 8 W rows 32 k at a time through its own cp.async ring (rows
+// padded to 80 B: conflict-free ldmatrix.x4, which gives the standard B fragments). X: XFULL, all M rows
+// loaded into shared memory once per block (rows padded by 8 floats); otherwise staged with W in the ring
+// (rows padded to 160 B). Per-step X copies in every warp's ring cost ~40% on narrow N, hence XFULL.
+constexpr int SK_WROW = 80, SK_W = 8 * SK_WROW, SK_XROW = 160, SK_XFULL_BYTES = 52 * 1024;
 
-__host__ __device__ constexpr int skinny_stage(int m) { return SK_W + m * SK_XROW; }
+__host__ __device__ constexpr int skinny_stage(bool xfull, int m) { return xfull ? SK_W : SK_W + m * SK_XROW; }
 
-template <bool SPLIT, int STAGES>
+template <bool SPLIT, bool XFULL, int STAGES, int SK_WARPS>
 __global__ void __launch_bounds__(SK_WARPS * 32) skinny_kernel(const float* __restrict__ X, int ldx, const __nv_bfloat16* __restrict__ W,
                                                               int N, int K, float* __restrict__ Y, int ldy, int M) {
     extern __shared__ __align__(128) uint8_t sk_smem[];
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int xld = K + 8;  // XFULL row stride (floats)
+    const int xbytes = XFULL ? M * xld * 4 : 0;
+    if (XFULL) {
+        float4* xs = reinterpret_cast<float4*>(sk_smem);
+        for (int i = threadIdx.x; i < M * (K / 4); i += SK_WARPS * 32) {
+            const int r = i / (K / 4), c = i % (K / 4);
+            xs[r * (xld / 4) + c] = *reinterpret_cast<const float4*>(X + (size_t)r * ldx + 4 * c);
+        }
+        __syncthreads();
+    }
     // Persistent: warp gw takes column groups gw, gw + TW, ... as one stream of (group, k step) jobs.
     const int gw = blockIdx.x * SK_WARPS + warp, tw = gridDim.x * SK_WARPS;
     const int groups = (N + 7) / 8;
     if (gw >= groups) return;
     const int steps = K / 32;
     const int jobs = (groups - gw + tw - 1) / tw * steps;
-    const int stage = skinny_stage(M);
-    uint8_t* ring = sk_smem + (size_t)warp * STAGES * stage;
+    const int stage = skinny_stage(XFULL, M);
+    uint8_t* ring = sk_smem + xbytes + (size_t)warp * STAGES * stage;
     const int g = lane >> 2, t4 = lane & 3;
     const int wdst = g * SK_WROW + t4 * 16;
-    const int xpieces = M * 8;
+    const int xpieces = XFULL ? 0 : M * 8;
     // ldmatrix row address: matrix c = lane / 8 (k offset 8 c), row lane % 8.
     const int lds = (lane & 7) * SK_WROW + (lane >> 3) * 16;
     const bool va = g < M, vb = g + 8 < M;
+    const float* xfa = reinterpret_cast<const float*>(sk_smem) + g * xld + 2 * t4;
+    const float* xfb = xfa + 8 * xld;
     const int xa = SK_W + g * SK_XROW + 8 * t4, xb = xa + 8 * SK_XROW;
     float ch[4] = {0.0f, 0.0f, 0.0f, 0.0f}, cl[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     // Producer position: job j = (group gi, step si); lane copies 16 B of W row n0 + g at k offset 8 t4 (rows
-    // past N repeat the last row) and its share of the M X rows (8 x 16 B per row).
+    // past N repeat the last row) and, unless XFULL, its share of the M X rows (8 x 16 B per row).
     int pj = 0, pg = gw, ps = 0;
     auto issue = [&]() {
         uint8_t* slot = ring + (pj % STAGES) * stage;
@@ -1006,8 +1057,9 @@ __global__ void __launch_bounds__(SK_WARPS * 32) skinny_kernel(const float* __re
         const int sc = ok ? ps : 0, gc = ok ? pg : gw;
         const __nv_bfloat16* wsrc = W + (size_t)min(gc * 8 + g, N - 1) * K + t4 * 8 + sc * 32;
         cp_async16(slot + wdst, wsrc, ok);
-        for (int p = lane; p < xpieces; p += 32)
-            cp_async16(slot + SK_W + (p >> 3) * SK_XROW + (p & 7) * 16, X + (size_t)(p >> 3) * ldx + sc * 32 + (p & 7) * 4, ok);
+        if (!XFULL)
+            for (int p = lane; p < xpieces; p += 32)
+                cp_async16(slot + SK_W + (p >> 3) * SK_XROW + (p & 7) * 16, X + (size_t)(p >> 3) * ldx + sc * 32 + (p & 7) * 4, ok);
         cp_async_commit();
         ++pj;
         if (++ps == steps) {
@@ -1026,12 +1078,22 @@ __global__ void __launch_bounds__(SK_WARPS * 32) skinny_kernel(const float* __re
         ldmatrix_x4(b, slot + lds);
         uint32_t ah[2][4], al[2][4];
         const float2 z = make_float2(0.0f, 0.0f);
+        const int k = cs * 32;
 #pragma unroll
         for (int sub = 0; sub < 2; ++sub) {
-            const float2 x0 = va ? *reinterpret_cast<const float2*>(slot + xa + 64 * sub) : z;
-            const float2 x1 = vb ? *reinterpret_cast<const float2*>(slot + xb + 64 * sub) : z;
-            const float2 x2 = va ? *reinterpret_cast<const float2*>(slot + xa + 64 * sub + 32) : z;
-            const float2 x3 = vb ? *reinterpret_cast<const float2*>(slot + xb + 64 * sub + 32) : z;
+            float2 x0, x1, x2, x3;
+            if (XFULL) {
+                const int kk = k + 16 * sub;
+                x0 = va ? *reinterpret_cast<const float2*>(xfa + kk) : z;
+                x1 = vb ? *reinterpret_cast<const float2*>(xfb + kk) : z;
+                x2 = va ? *reinterpret_cast<const float2*>(xfa + kk + 8) : z;
+                x3 = vb ? *reinterpret_cast<const float2*>(xfb + kk + 8) : z;
+            } else {
+                x0 = va ? *reinterpret_cast<const float2*>(slot + xa + 64 * sub) : z;
+                x1 = vb ? *reinterpret_cast<const float2*>(slot + xb + 64 * sub) : z;
+                x2 = va ? *reinterpret_cast<const float2*>(slot + xa + 64 * sub + 32) : z;
+                x3 = vb ? *reinterpret_cast<const float2*>(slot + xb + 64 * sub + 32) : z;
+            }
             split_pair(x0, ah[sub][0], al[sub][0]);
             split_pair(x1, ah[sub][1], al[sub][1]);
             split_pair(x2, ah[sub][2], al[sub][2]);
@@ -1061,20 +1123,37 @@ __global__ void __launch_bounds__(SK_WARPS * 32) skinny_kernel(const float* __re
     cp_async_wait<0>();
 }
 
-template <bool SPLIT, int STAGES>
+template <bool SPLIT, bool XFULL, int STAGES, int SK_WARPS>
 cudaError_t skinny_launch(const float* x, int ldx, const void* w, int N, int K, float* y, int ldy, int M, cudaStream_t st) {
-    const size_t smem = (size_t)SK_WARPS * STAGES * skinny_stage(M);
+    const size_t xbytes = XFULL ? (size_t)M * (K + 8) * 4 : 0;
+    const size_t smem = xbytes + (size_t)SK_WARPS * STAGES * skinny_stage(XFULL, M);
     static bool attr = false;
     if (!attr) {
-        const cudaError_t e = cudaFuncSetAttribute(skinny_kernel<SPLIT, STAGES>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                                   SK_WARPS * STAGES * skinny_stage(STAGES == 16 ? 4 : 16));
+        const size_t most = XFULL ? SK_XFULL_BYTES + (size_t)SK_WARPS * STAGES * SK_W
+                                  : (size_t)SK_WARPS * STAGES * skinny_stage(false, STAGES >= 16 ? 4 : 16);
+        const cudaError_t e = cudaFuncSetAttribute(skinny_kernel<SPLIT, XFULL, STAGES, SK_WARPS>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)most);
         if (e != cudaSuccess) return e;
         attr = true;
     }
-    // One column group per warp measured best (a persistent grid gained nothing); the loop allows either.
-    const unsigned blocks = (unsigned)((N + 8 * SK_WARPS - 1) / (8 * SK_WARPS));
-    skinny_kernel<SPLIT, STAGES><<<blocks, SK_WARPS * 32, smem, st>>>(x, ldx, (const __nv_bfloat16*)w, N, K, y, ldy, M);
+    // Persistent grid (XFULL: X is loaded once per block): at most the resident blocks.
+    static int resident = 0;
+    if (resident == 0) {
+        int dev = 0, sms = 0, per = 0;
+        cudaGetDevice(&dev);
+        cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per, skinny_kernel<SPLIT, XFULL, STAGES, SK_WARPS>, SK_WARPS * 32, smem);
+        resident = sms * max(per, 1);
+    }
+    const unsigned blocks = (unsigned)min((N + 8 * SK_WARPS - 1) / (8 * SK_WARPS), resident);
+    skinny_kernel<SPLIT, XFULL, STAGES, SK_WARPS><<<blocks, SK_WARPS * 32, smem, st>>>(x, ldx, (const __nv_bfloat16*)w, N, K, y, ldy, M);
     return cudaGetLastError();
+}
+
+template <bool SPLIT>
+cudaError_t skinny_pick(const float* x, int ldx, const void* w, int N, int K, float* y, int ldy, int M, cudaStream_t st) {
+    if ((size_t)M * (K + 8) * 4 <= SK_XFULL_BYTES) return skinny_launch<SPLIT, true, 16, 4>(x, ldx, w, N, K, y, ldy, M, st);
+    if (M > 4) return skinny_launch<SPLIT, false, 6, 4>(x, ldx, w, N, K, y, ldy, M, st);
+    return skinny_launch<SPLIT, false, 16, 4>(x, ldx, w, N, K, y, ldy, M, st);
 }
 
 // Decodes MXFP4 rows of one matrix [N, K] to FP32 (checks).
@@ -1186,9 +1265,10 @@ cudaError_t quench6k_m5_attention(const float* proj, int ld, int qcol, const uin
     if (T == 0) return cudaSuccess;
     if (part && T <= part_rows) {
         static bool attr = false;
-        const size_t smem = 3 * (size_t)k * sizeof(float);
+        const size_t ring = REC_S * 32 * (AD + 2 * sizeof(float));
+        const size_t smem = 3 * (size_t)k * sizeof(float) + ring;
         if (!attr) {
-            const cudaError_t e = cudaFuncSetAttribute(attention_rec_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, 3 * 4096 * sizeof(float));
+            const cudaError_t e = cudaFuncSetAttribute(attention_rec_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, 3 * 4096 * sizeof(float) + ring);
             if (e != cudaSuccess) return e;
             attr = true;
         }
@@ -1245,10 +1325,7 @@ cudaError_t quench6k_m5_split(const float* x, int ldx, int rows, int n, void* hi
 cudaError_t quench6k_m5_skinny(const float* x, int ldx, const void* w, int N, int K, float* y, int ldy, int M, int split, cudaStream_t st) {
     if (M == 0 || N == 0) return cudaSuccess;
     if (M > 16 || K % 32 != 0 || ldx % 4 != 0 || (uintptr_t)x % 16 != 0 || (uintptr_t)w % 16 != 0) return cudaErrorInvalidValue;
-    // Up to 4 rows: a 16-deep ring (in flight per warp: 7.5 KB of W); more rows: 4 deep (smem).
-    if (M <= 4)
-        return split ? skinny_launch<true, 16>(x, ldx, w, N, K, y, ldy, M, st) : skinny_launch<false, 16>(x, ldx, w, N, K, y, ldy, M, st);
-    return split ? skinny_launch<true, 6>(x, ldx, w, N, K, y, ldy, M, st) : skinny_launch<false, 6>(x, ldx, w, N, K, y, ldy, M, st);
+    return split ? skinny_pick<true>(x, ldx, w, N, K, y, ldy, M, st) : skinny_pick<false>(x, ldx, w, N, K, y, ldy, M, st);
 }
 
 cudaError_t quench6k_m5_mxfp4_decode(const uint8_t* wc, const uint8_t* ws, int N, int K, float* out, cudaStream_t st) {

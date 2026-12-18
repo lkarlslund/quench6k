@@ -383,7 +383,7 @@ fn skinny_bench() {
         let ws: Vec<DeviceBuffer> = (0..copies).map(|_| zeroed(n * kk * 2)).collect();
         let x = zeroed(16 * kk * 4);
         let y = zeroed(16 * n * 4);
-        for split in [true] {
+        for split in [true, false] {
             for _ in 0..3 {
                 m5::skinny(&s, x.addr(), kk, ws[0].addr(), n, kk, y.addr(), n, 1, split).unwrap();
             }
