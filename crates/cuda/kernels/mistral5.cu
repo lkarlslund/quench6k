@@ -560,6 +560,57 @@ __global__ void index_scores_kernel(const uint8_t* __restrict__ qc, const float*
     }
 }
 
+// index_scores_kernel for IS_R rows per block (the same per-score arithmetic, so the same bits): each thread's
+// key is loaded once for all the block's rows, whose queries sit in shared memory.
+constexpr int IS_R = 8;
+
+__global__ void __launch_bounds__(128) index_scores_rows_kernel(const uint8_t* __restrict__ qc, const float* __restrict__ qs,
+                                                                const float* __restrict__ proj, int ld, int wcol,
+                                                                const uint8_t* __restrict__ kc, const float* __restrict__ ks, int pos0,
+                                                                const int* __restrict__ dpos, int T, int topk, float* scores, long lds) {
+    pdl_wait();
+    pdl_launch_dependents();
+    if (dpos) pos0 += *dpos;
+    const int r0 = blockIdx.y * IS_R, rows = min(IS_R, T - r0);
+    const int last = pos0 + r0 + rows;  // the last row's key count
+    if (last <= topk) return;
+    const int s = blockIdx.x * blockDim.x + threadIdx.x;
+    if ((int)blockIdx.x * (int)blockDim.x >= last) return;
+    __shared__ float q[IS_R][IH * ID];
+    __shared__ float wh[IS_R][IH];
+    for (int i = threadIdx.x; i < rows * IH * ID; i += blockDim.x) q[i / (IH * ID)][i % (IH * ID)] = e4m3_value(qc[(size_t)r0 * IH * ID + i]);
+    if (threadIdx.x < rows * IH) {
+        const int rr = threadIdx.x / IH, h = threadIdx.x % IH, r = r0 + rr;
+        wh[rr][h] = proj[(size_t)r * ld + wcol + h] * qs[(size_t)r * IH + h] * (1.0f / sqrtf((float)ID)) * 0.5f;
+    }
+    __syncthreads();
+    if (s >= last) return;
+    const uint8_t* kr = kc + (size_t)s * ID;
+    float k[ID];
+#pragma unroll
+    for (int i = 0; i < ID; i += 16) {
+        const uint4 v = *reinterpret_cast<const uint4*>(kr + i);
+        const uint8_t* b = reinterpret_cast<const uint8_t*>(&v);
+#pragma unroll
+        for (int j = 0; j < 16; ++j) k[i + j] = e4m3_value(b[j]);
+    }
+    const float sc = ks[s];
+#pragma unroll 1
+    for (int rr = 0; rr < rows; ++rr) {
+        const int nkeys = pos0 + r0 + rr + 1;
+        if (nkeys <= topk || s >= nkeys) continue;
+        float out = 0.0f;
+#pragma unroll
+        for (int h = 0; h < IH; ++h) {
+            float d = 0.0f;
+#pragma unroll
+            for (int i = 0; i < ID; ++i) d = fmaf(q[rr][h * ID + i], k[i], d);
+            out = fmaf(wh[rr][h], fmaxf(d * sc, 0.0f), out);
+        }
+        scores[(size_t)(r0 + rr) * lds + s] = out;
+    }
+}
+
 SQ_DEVICE unsigned order_key(float f) {
     const unsigned u = __float_as_uint(f);
     return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
@@ -1771,12 +1822,24 @@ cudaError_t quench6k_m5_gdp_gated_norm(const float* o, int ldo, const float* z, 
     M5_LAUNCH(sq_launch(gdp_gated_norm_kernel, (unsigned)((n + 7) / 8), 256, 0, st, o, ldo, z, ldz, w, eps, T, (__nv_bfloat16*)out, out_f));
 }
 
+// QUENCH6K_M5_IS_ROWS=0: one row per block (A/B timing; the same bits).
+static bool rows_off() {
+    static const bool off = [] {
+        const char* e = getenv("QUENCH6K_M5_IS_ROWS");
+        return e && e[0] == '0';
+    }();
+    return off;
+}
+
 cudaError_t quench6k_m5_index_scores(const uint8_t* qc, const float* qs, const float* proj, int ld, int wcol, const uint8_t* kc,
                                      const float* ks, int pos0, const int* dpos, int nmax, int T, int topk, float* scores, long lds,
                                      cudaStream_t st) {
     // pos0 (+ *dpos): the first row's position; nmax >= the last row's key count sizes the grid.
     if (T == 0) return cudaSuccess;
     if (nmax <= topk) return cudaSuccess;
+    if (T >= IS_R && !rows_off())
+        M5_LAUNCH(sq_launch(index_scores_rows_kernel, dim3((nmax + 127) / 128, (T + IS_R - 1) / IS_R), 128, 0, st, qc, qs, proj, ld, wcol, kc, ks,
+                            pos0, dpos, T, topk, scores, lds));
     dim3 grid((nmax + 127) / 128, T);
     M5_LAUNCH(sq_launch(index_scores_kernel, grid, 128, 0, st, qc, qs, proj, ld, wcol, kc, ks, pos0, dpos, topk, scores, lds));
 }

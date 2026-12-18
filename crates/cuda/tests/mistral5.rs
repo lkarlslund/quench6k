@@ -849,3 +849,79 @@ fn router_tiled_matches_per_token() {
     assert_eq!(whole.0, pieces.0, "ids");
     assert_eq!(whole.1, pieces.1, "weights");
 }
+
+/// The multi-row indexer scores give the bits of the one-row kernel and write only each row's own keys.
+#[test]
+fn index_scores_rows_match_single() {
+    quench6k_cuda::set_device(0).unwrap();
+    let s = Stream::new().unwrap();
+    let mut rng = Rng(0x0bad_cafe_5555_0002);
+    let (iw, ih, id) = (m5::IH * m5::ID, m5::IH, m5::ID);
+    // Rows 0..7 have at most topk keys (skipped); the last row group is partial.
+    let (pos0, t, topk) = (2040usize, 21usize, 2048usize);
+    let nmax = pos0 + t;
+    let lds = nmax + 5;
+    let qc: Vec<u8> = (0..t * iw).map(|_| (rng.next() * 100.0) as i8 as u8 & 0x77).collect();
+    let qs: Vec<f32> = (0..t * ih).map(|_| 2f32.powi((rng.next() * 4.0) as i32 - 6)).collect();
+    let ld = m5::A_PROJ;
+    let proj: Vec<f32> = rng.vec(t * ld);
+    let kc: Vec<u8> = (0..nmax * id).map(|_| (rng.next() * 100.0) as i8 as u8 & 0x77).collect();
+    let ks: Vec<f32> = (0..nmax).map(|_| 2f32.powi((rng.next() * 4.0) as i32 - 6)).collect();
+    let sentinel = vec![12345.0f32; t * lds];
+    let (dqc, dqs, dp, dkc, dks) = (upload(&s, &qc), upload(&s, &qs), upload(&s, &proj), upload(&s, &kc), upload(&s, &ks));
+    let (da, db) = (upload(&s, &sentinel), upload(&s, &sentinel));
+    m5::index_scores(&s, dqc.addr(), dqs.addr(), dp.addr(), ld, dkc.addr(), dks.addr(), pos0, 0, nmax, t, topk, da.addr(), lds).unwrap();
+    for r in 0..t {
+        m5::index_scores(
+            &s,
+            dqc.addr() + (r * iw) as u64,
+            dqs.addr() + (r * ih * 4) as u64,
+            dp.addr() + (r * ld * 4) as u64,
+            ld,
+            dkc.addr(),
+            dks.addr(),
+            pos0 + r,
+            0,
+            pos0 + r + 1,
+            1,
+            topk,
+            db.addr() + (r * lds * 4) as u64,
+            lds,
+        )
+        .unwrap();
+    }
+    let a = s.download::<u32>(da.addr(), t * lds).unwrap();
+    let b = s.download::<u32>(db.addr(), t * lds).unwrap();
+    for r in 0..t {
+        assert_eq!(a[r * lds..(r + 1) * lds], b[r * lds..(r + 1) * lds], "row {r}");
+    }
+    assert!(a[8 * lds..].iter().any(|&x| x != 12345.0f32.to_bits()));
+}
+
+/// Prefill attention timing: 2048 rows of 2048 selected keys (the per-row kernel).
+#[test]
+#[ignore]
+fn attention_prefill_bench() {
+    quench6k_cuda::set_device(0).unwrap();
+    let s = Stream::new().unwrap();
+    let (ah, ad, k) = (m5::AH, m5::AD, 2048usize);
+    let (t, nkeys) = (2048usize, 8192usize);
+    let ld = m5::A_PROJ;
+    let mut rng = Rng(0x1111_2222_3333_4444);
+    let proj: Vec<f32> = rng.vec(t * ld);
+    let kv: Vec<u8> = (0..nkeys * 2 * ad).map(|_| ((rng.next().abs() * 126.0) as u8).min(0x7e)).collect();
+    let kvs: Vec<f32> = vec![0.01; nkeys * 4];
+    let sel: Vec<i32> = (0..t * k).map(|i| ((i % k) * 3 + (i / k)) as i32 % nkeys as i32).collect();
+    let cnt = vec![k as i32; t];
+    let (dp, dkv, dks, dsel, dcnt) = (upload(&s, &proj), upload(&s, &kv), upload(&s, &kvs), upload(&s, &sel), upload(&s, &cnt));
+    let o = zeroed(t * ah * ad * 4);
+    for &p in &[0u64, 0] {
+        s.synchronize().unwrap();
+        let t0 = std::time::Instant::now();
+        for _ in 0..3 {
+            m5::attention(&s, dp.addr(), ld, dkv.addr(), dks.addr(), dsel.addr(), dcnt.addr(), k, t, o.addr(), ah * ad, p).unwrap();
+        }
+        s.synchronize().unwrap();
+        println!("per-row: {:.2} ms", t0.elapsed().as_secs_f64() * 1e3 / 3.0);
+    }
+}
