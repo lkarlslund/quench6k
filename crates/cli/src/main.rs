@@ -6,6 +6,9 @@ mod hy4;
 mod inkling;
 mod inkling_batch;
 mod mistral5;
+// Mistral 5 tokenizer and chat format; the server uses them from the serving stage on.
+#[allow(dead_code)]
+mod mistral5_chat;
 mod nemotron;
 mod gpumon;
 mod kbench;
@@ -15,6 +18,8 @@ mod multi;
 mod overlay;
 mod sass;
 mod serve;
+#[allow(dead_code)]
+mod tekken;
 mod traffic;
 
 use std::path::PathBuf;
