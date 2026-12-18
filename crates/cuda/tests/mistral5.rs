@@ -45,7 +45,7 @@ fn select_is_exact_with_ties() {
     let ds = upload(&s, &scores);
     let sel = zeroed(t * k * 4);
     let cnt = zeroed(t * 4);
-    m5::select(&s, ds.addr(), ld, pos0, t, k, sel.addr(), cnt.addr()).unwrap();
+    m5::select(&s, ds.addr(), ld, pos0, 0, t, k, sel.addr(), cnt.addr()).unwrap();
     let got = s.download::<i32>(sel.addr(), t * k).unwrap();
     let count = s.download::<i32>(cnt.addr(), t).unwrap();
     for r in 0..t {
@@ -59,7 +59,7 @@ fn select_is_exact_with_ties() {
         assert_eq!(&got[r * k..(r + 1) * k], &want[..], "row {r}");
     }
     // Rows with at most k keys select all of them.
-    m5::select(&s, ds.addr(), ld, 100, 2, k, sel.addr(), cnt.addr()).unwrap();
+    m5::select(&s, ds.addr(), ld, 100, 0, 2, k, sel.addr(), cnt.addr()).unwrap();
     let got = s.download::<i32>(sel.addr(), 2 * k).unwrap();
     let count = s.download::<i32>(cnt.addr(), 2).unwrap();
     assert_eq!(count, vec![101, 102]);
@@ -310,7 +310,7 @@ fn index_scores_stay_in_their_rows() {
     let sentinel = 12345.0f32;
     let scores = vec![sentinel; t * lds + 64];
     let (dqc, dqs, dp, dkc, dks, dsc) = (upload(&s, &qc), upload(&s, &qs), upload(&s, &proj), upload(&s, &kc), upload(&s, &ks), upload(&s, &scores));
-    m5::index_scores(&s, dqc.addr(), dqs.addr(), dp.addr(), ld, dkc.addr(), dks.addr(), pos0, t, topk, dsc.addr(), lds).unwrap();
+    m5::index_scores(&s, dqc.addr(), dqs.addr(), dp.addr(), ld, dkc.addr(), dks.addr(), pos0, 0, pos0 + t, t, topk, dsc.addr(), lds).unwrap();
     let got = s.download::<f32>(dsc.addr(), t * lds + 64).unwrap();
     let v = |c: u8| quench6k_cuda::nemotron::reference::e4m3_value(c);
     for r in 0..t {

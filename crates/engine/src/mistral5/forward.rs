@@ -13,7 +13,7 @@
 use anyhow::{Result, ensure};
 use quench6k_cuda::kernels::{self as k, WeightFormat};
 use quench6k_cuda::mistral5 as m5;
-use quench6k_cuda::{DeviceBuffer, Stream};
+use quench6k_cuda::{DeviceBuffer, Graph, Stream};
 
 use super::{Ffn, Mixer, MixerKind, Model};
 
@@ -148,6 +148,7 @@ pub struct Workspace {
     /// Indexer score rows per launch.
     score_rows: usize,
     score_cap: usize,
+    /// I32 [1 + chunk]: the first row's position, then the tokens (the position is read on the device).
     tok: u64,
     streams: u64,
     a_f: u64,
@@ -203,6 +204,8 @@ pub struct Workspace {
     pub argmax_scratch: u64,
     pub argmax_out: u64,
     pub dump: Option<std::path::PathBuf>,
+    /// Captured small steps by (rows, key-count bucket, state).
+    graphs: std::cell::RefCell<std::collections::HashMap<(usize, usize, u64), Graph>>,
     _buffers: Vec<DeviceBuffer>,
 }
 
@@ -230,7 +233,7 @@ impl Workspace {
             head_rows,
             score_rows,
             score_cap: cap,
-            tok: alloc(c * 4)?,
+            tok: alloc((c + 1) * 4)?,
             streams: alloc(c * 3 * d * F32)?,
             a_f: alloc(c * d * F32)?,
             u_f: alloc(c * d * F32)?,
@@ -278,6 +281,7 @@ impl Workspace {
             argmax_scratch: alloc(k::argmax_scratch(head_rows, vocab))?,
             argmax_out: alloc(head_rows * 4)?,
             dump: None,
+            graphs: Default::default(),
             _buffers: buffers,
         })
     }
@@ -290,6 +294,17 @@ fn gemm(s: &Stream, x: u64, ldx: usize, w: u64, y: u64, ldy: usize, m: usize, n:
 
 /// Chunks of up to this many rows use the skinny (decode) GEMM.
 const SKINNY_ROWS: usize = 16;
+
+/// Steps of up to this many rows run as CUDA graphs (QUENCH6K_M5_GRAPHS=0: eager; never while profiling or
+/// dumping), one per row count and bucket of GRAPH_KEYS keys (the indexer grid).
+const GRAPH_ROWS: usize = 16;
+const GRAPH_KEYS: usize = 4096;
+const MAX_GRAPHS: usize = 64;
+
+fn graphs_on(ws: &Workspace) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("QUENCH6K_M5_GRAPHS").map_or(true, |v| v != "0")) && !prof::on() && ws.dump.is_none()
+}
 
 /// Y [m, n] (FP32) = X [m, kk] (FP32) . W [n, kk]^T (BF16): X split into hi + lo BF16 (two GEMMs, about 16
 /// significant bits of the activation) or rounded to BF16 (`ws.split` false).
@@ -317,11 +332,38 @@ impl Model {
         ensure!(st.pos + t <= ws.score_cap, "sequence of {} tokens exceeds the workspace's {}", st.pos + t, ws.score_cap);
         let cfg = &self.cfg;
         ensure!(tokens.iter().all(|&x| x >= 0 && (x as usize) < cfg.vocab), "token id outside the vocabulary");
+        let pos = st.pos;
+        let mut up = Vec::with_capacity(t + 1);
+        up.push(pos as i32);
+        up.extend_from_slice(tokens);
+        s.upload_to(ws.tok, &up)?;
+        if t <= GRAPH_ROWS && graphs_on(ws) {
+            let kmax = (pos + t).div_ceil(GRAPH_KEYS) * GRAPH_KEYS;
+            let key = (t, kmax, st.gdp_bytes.first().map_or(0, |x| x.0));
+            let mut graphs = ws.graphs.borrow_mut();
+            if !graphs.contains_key(&key) {
+                if graphs.len() >= MAX_GRAPHS {
+                    graphs.clear();
+                }
+                let g = Graph::capture(s, |s| self.body(st, ws, s, t, kmax))?;
+                graphs.insert(key, g);
+            }
+            graphs[&key].launch(s)?;
+        } else {
+            self.body(st, ws, s, t, pos + t)?;
+        }
+        st.pos += t;
+        Ok(())
+    }
+
+    /// The trunk for `t` rows at the device position `ws.tok[0]`; `kmax` >= the last row's key count (sizes the
+    /// indexer grid). Enqueues only (capturable).
+    fn body(&self, st: &State, ws: &Workspace, s: &Stream, t: usize, kmax: usize) -> Result<()> {
+        let cfg = &self.cfg;
         let d = m5::D;
         let eps = cfg.eps;
-        let pos = st.pos;
-        s.upload_to(ws.tok, tokens)?;
-        op!(s, "embed", m5::embed(s, ws.tok, t, self.embed, ws.streams))?;
+        let dpos = ws.tok;
+        op!(s, "embed", m5::embed(s, ws.tok + 4, t, self.embed, ws.streams))?;
         for (bi, b) in self.blocks.iter().enumerate() {
             let moe = match &b.ffn {
                 Some((_, _, Ffn::Moe(m))) => Some(m.as_ref()),
@@ -352,17 +394,16 @@ impl Model {
                     op!(s, "dsa.proj", lin(s, ws, ws.a_f, d, a.proj, ws.proj, ld, t, ld, d))?;
                     // Append K and V (FP8, a scale per 128) and the indexer keys (LayerNorm, FP8) to the cache.
                     op!(s, "dsa.kvq", {
-                    let kv0 = kv + (pos * m5::KV_ROW) as u64;
-                    let kvs0 = kvs + (pos * m5::KV_SCALES * F32) as u64;
-                    m5::fp8_group(s, col(m5::A_K_COL), ld, t, m5::AD, kv0, m5::KV_ROW, kvs0, m5::KV_SCALES)?;
-                    m5::fp8_group(s, col(m5::A_V_COL), ld, t, m5::AD, kv0 + m5::AD as u64, m5::KV_ROW, kvs0 + (2 * F32) as u64, m5::KV_SCALES)?;
+                    // Rows from the device position.
+                    m5::fp8_group(s, col(m5::A_K_COL), ld, t, m5::AD, kv, m5::KV_ROW, kvs, m5::KV_SCALES, dpos)?;
+                    m5::fp8_group(s, col(m5::A_V_COL), ld, t, m5::AD, kv + m5::AD as u64, m5::KV_ROW, kvs + (2 * F32) as u64, m5::KV_SCALES, dpos)?;
                     m5::layernorm(s, col(m5::A_IK_COL), ld, t, m5::ID, a.k_norm_w, a.k_norm_b, cfg.ieps, 0, m5::ID, ws.ik)?;
-                    m5::fp8_group(s, ws.ik, m5::ID, t, m5::ID, ikc + (pos * m5::ID) as u64, m5::ID, iks + (pos * F32) as u64, 1)?;
+                    m5::fp8_group(s, ws.ik, m5::ID, t, m5::ID, ikc, m5::ID, iks, 1, dpos)?;
                     // Indexer queries: LayerNorm(a) -> wq_b -> FP8 per head.
                     let iw = m5::IH * m5::ID;
                     m5::layernorm(s, ws.a_f, d, t, d, a.q_norm_w, a.q_norm_b, cfg.ieps, 0, d, ws.qin_f)?;
                     lin(s, ws, ws.qin_f, d, a.wq_b, ws.iq, iw, t, iw, d)?;
-                    m5::fp8_group(s, ws.iq, iw, t, iw, ws.iqc, iw, ws.iqs, m5::IH)?;
+                    m5::fp8_group(s, ws.iq, iw, t, iw, ws.iqc, iw, ws.iqs, m5::IH, 0)?;
                     Ok::<(), anyhow::Error>(())
                     })?;
                     // Top-k keys per query.
@@ -378,13 +419,15 @@ impl Model {
                             ld,
                             ikc,
                             iks,
-                            pos + r0,
+                            r0,
+                            dpos,
+                            kmax,
                             rr,
                             cfg.topk,
                             ws.scores,
                             lds,
                         ))?;
-                        op!(s, "dsa.select", m5::select(s, ws.scores, lds, pos + r0, rr, cfg.topk, ws.sel + (r0 * cfg.topk * 4) as u64, ws.cnt + (r0 * 4) as u64))?;
+                        op!(s, "dsa.select", m5::select(s, ws.scores, lds, r0, dpos, rr, cfg.topk, ws.sel + (r0 * cfg.topk * 4) as u64, ws.cnt + (r0 * 4) as u64))?;
                     }
                     let aw = m5::AH * m5::AD;
                     op!(s, "dsa.attn", m5::attention(s, ws.proj, ld, kv, kvs, ws.sel, ws.cnt, cfg.topk, t, ws.att, aw, ws.att_part))?;
@@ -447,7 +490,6 @@ impl Model {
             }
         }
         op!(s, "read", m5::read(s, ws.streams, t, &self.readout.fac, self.readout.norm, eps, 0, ws.hf))?;
-        st.pos += t;
         Ok(())
     }
 

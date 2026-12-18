@@ -65,12 +65,12 @@ pub mod ffi {
         pub fn quench6k_m5_layernorm(x: *const f32, ldx: c_int, rows: c_int, n: c_int, w: *const f32, b: *const f32, eps: f32, out: *mut c_void, ldo: c_int, out_f: *mut f32, st: Stream) -> Error;
         pub fn quench6k_m5_act(x: *const f32, ldx: c_int, rows: c_int, n: c_int, c: f32, out: *mut c_void, ldo: c_int, out_f: *mut f32, st: Stream) -> Error;
         pub fn quench6k_m5_mxfp8_rows(x: *const f32, ldx: c_int, rows: c_int, n: c_int, out: *mut f32, ldo: c_int, st: Stream) -> Error;
-        pub fn quench6k_m5_fp8_group(x: *const f32, ldx: c_int, rows: c_int, n: c_int, codes: *mut u8, ldc: c_int, scales: *mut f32, lds: c_int, st: Stream) -> Error;
+        pub fn quench6k_m5_fp8_group(x: *const f32, ldx: c_int, rows: c_int, n: c_int, codes: *mut u8, ldc: c_int, scales: *mut f32, lds: c_int, rowoff: *const i32, st: Stream) -> Error;
         pub fn quench6k_m5_gdp_conv(proj: *const f32, ld: c_int, t: c_int, w: *const f32, state: *mut f32, out: *mut f32, st: Stream) -> Error;
         pub fn quench6k_m5_gdp_scan(conv: *const f32, proj: *const f32, ld: c_int, dcol: c_int, bcol: c_int, a_log: *const f32, dt_bias: *const f32, state: *mut f32, t: c_int, out: *mut f32, ldo: c_int, st: Stream) -> Error;
         pub fn quench6k_m5_gdp_gated_norm(o: *const f32, ldo: c_int, z: *const f32, ldz: c_int, w: *const f32, eps: f32, t: c_int, out: *mut c_void, out_f: *mut f32, st: Stream) -> Error;
-        pub fn quench6k_m5_index_scores(qc: *const u8, qs: *const f32, proj: *const f32, ld: c_int, wcol: c_int, kc: *const u8, ks: *const f32, pos0: c_int, t: c_int, topk: c_int, scores: *mut f32, lds: c_long, st: Stream) -> Error;
-        pub fn quench6k_m5_select(scores: *const f32, lds: c_long, pos0: c_int, t: c_int, k: c_int, sel: *mut i32, count: *mut i32, st: Stream) -> Error;
+        pub fn quench6k_m5_index_scores(qc: *const u8, qs: *const f32, proj: *const f32, ld: c_int, wcol: c_int, kc: *const u8, ks: *const f32, pos0: c_int, dpos: *const i32, nmax: c_int, t: c_int, topk: c_int, scores: *mut f32, lds: c_long, st: Stream) -> Error;
+        pub fn quench6k_m5_select(scores: *const f32, lds: c_long, pos0: c_int, dpos: *const i32, t: c_int, k: c_int, sel: *mut i32, count: *mut i32, st: Stream) -> Error;
         pub fn quench6k_m5_attention(proj: *const f32, ld: c_int, qcol: c_int, kv: *const u8, kvs: *const f32, sel: *const i32, count: *const i32, k: c_int, t: c_int, out: *mut f32, ldo: c_int, part: *mut f32, part_rows: c_int, st: Stream) -> Error;
         pub fn quench6k_m5_router(u: *const f32, ldu: c_int, gate: *const c_void, bias: *const f32, rscale: f32, t: c_int, ids: *mut i32, wts: *mut f32, sk: *mut f32, st: Stream) -> Error;
         pub fn quench6k_m5_moe_plan(ids: *const i32, t: c_int, offsets: *mut i32, pair_tok: *mut i32, pair_of: *mut i32, st: Stream) -> Error;
@@ -158,10 +158,12 @@ pub fn mxfp8_rows(s: &Stream, x: u64, ldx: usize, rows: usize, cols: usize, out:
 
 /// E4M3 codes with one power-of-two scale (rounded up) per 128 values.
 #[allow(clippy::too_many_arguments)]
-pub fn fp8_group(s: &Stream, x: u64, ldx: usize, rows: usize, cols: usize, codes: u64, ldc: usize, scales: u64, lds: usize) -> Result<()> {
+/// `rowoff` (0: none): a device i32 added to the destination row (codes and scales).
+#[allow(clippy::too_many_arguments)]
+pub fn fp8_group(s: &Stream, x: u64, ldx: usize, rows: usize, cols: usize, codes: u64, ldc: usize, scales: u64, lds: usize, rowoff: u64) -> Result<()> {
     go!(
         "m5_fp8_group",
-        ffi::quench6k_m5_fp8_group(f(x), n(ldx), n(rows), n(cols), bm(codes), n(ldc), fm(scales), n(lds), s.raw())
+        ffi::quench6k_m5_fp8_group(f(x), n(ldx), n(rows), n(cols), bm(codes), n(ldc), fm(scales), n(lds), i(rowoff), s.raw())
     )
 }
 
@@ -197,7 +199,8 @@ pub fn gdp_gated_norm(s: &Stream, o: u64, ldo: usize, z: u64, ldz: usize, w: u64
     go!("m5_gdp_gated_norm", ffi::quench6k_m5_gdp_gated_norm(f(o), n(ldo), f(z), n(ldz), f(w), eps, n(t), pm(out), fm(out_f), s.raw()))
 }
 
-/// Indexer scores of t query rows (positions pos0 ..) over their causal keys; rows with <= topk keys skipped.
+/// Indexer scores of t query rows (positions pos0 (+ the device i32 `dpos` when set) ..) over their causal keys;
+/// rows with <= topk keys skipped. `nmax` (>= the last row's key count) sizes the grid.
 #[allow(clippy::too_many_arguments)]
 pub fn index_scores(
     s: &Stream,
@@ -208,6 +211,8 @@ pub fn index_scores(
     kc: u64,
     ks: u64,
     pos0: usize,
+    dpos: u64,
+    nmax: usize,
     t: usize,
     topk: usize,
     scores: u64,
@@ -224,6 +229,8 @@ pub fn index_scores(
             b(kc),
             f(ks),
             n(pos0),
+            i(dpos),
+            n(nmax),
             n(t),
             n(topk),
             fm(scores),
@@ -233,13 +240,13 @@ pub fn index_scores(
     )
 }
 
-/// Per row: the top-k keys by score (ties: lower index) in ascending index order, or all keys when <= k.
+/// Per row: the top-k keys by score (ties: lower index) in ascending index order, or all keys when <= k. The
+/// first row is at position pos0 (+ the device i32 `dpos` when set).
 #[allow(clippy::too_many_arguments)]
-pub fn select(s: &Stream, scores: u64, lds: usize, pos0: usize, t: usize, k: usize, sel: u64, count: u64) -> Result<()> {
-    go!("m5_select", ffi::quench6k_m5_select(f(scores), lds as c_long, n(pos0), n(t), n(k), im(sel), im(count), s.raw()))
+pub fn select(s: &Stream, scores: u64, lds: usize, pos0: usize, dpos: u64, t: usize, k: usize, sel: u64, count: u64) -> Result<()> {
+    go!("m5_select", ffi::quench6k_m5_select(f(scores), lds as c_long, n(pos0), i(dpos), n(t), n(k), im(sel), im(count), s.raw()))
 }
 
-#[allow(clippy::too_many_arguments)]
 /// Rows of the decode attention's score buffer ([`attention`] `part`): up to this many rows use it.
 pub const ATT_PART_ROWS: usize = 16;
 /// Bytes of the decode attention's score buffer for top-k `k`.

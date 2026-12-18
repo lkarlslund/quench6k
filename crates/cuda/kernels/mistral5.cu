@@ -192,8 +192,12 @@ __global__ void mxfp8_rows_kernel(const float* __restrict__ x, int ldx, int rows
 // FP8 with one power-of-two scale (rounded up) per `group` (128) values: codes [rows, n] E4M3,
 // scales [rows, n / group] FP32. One warp per group (4 values per lane).
 __global__ void fp8_group_kernel(const float* __restrict__ x, int ldx, int rows, int n, uint8_t* codes, int ldc,
-                                 float* scales, int lds) {
+                                 float* scales, int lds, const int* __restrict__ rowoff) {
     const int groups = n / 128;
+    if (rowoff) {
+        codes += (size_t)*rowoff * ldc;
+        scales += (size_t)*rowoff * lds;
+    }
     const long g = (long)blockIdx.x * (blockDim.x / 32) + (threadIdx.x >> 5);
     if (g >= (long)rows * groups) return;
     const int r = (int)(g / groups), gi = (int)(g % groups), lane = threadIdx.x & 31;
@@ -350,8 +354,9 @@ __global__ void gdp_gated_norm_kernel(const float* __restrict__ o, int ldo, cons
 // q codes [T, IH * ID] E4M3 with scales qs [T, IH]; wts FP32 at proj[:, wcol]; key codes [*, ID] with scale ks.
 // Grid (key tiles of 128, rows); rows whose query sees <= k keys are skipped (all keys selected).
 __global__ void index_scores_kernel(const uint8_t* __restrict__ qc, const float* __restrict__ qs, const float* __restrict__ proj,
-                                    int ld, int wcol, const uint8_t* __restrict__ kc, const float* __restrict__ ks, int pos0,
+                                    int ld, int wcol, const uint8_t* __restrict__ kc, const float* __restrict__ ks, int pos0, const int* __restrict__ dpos,
                                     int topk, float* scores, long lds) {
+    if (dpos) pos0 += *dpos;
     const int r = blockIdx.y;
     const int nkeys = pos0 + r + 1;
     if (nkeys <= topk) return;
@@ -435,8 +440,9 @@ SQ_DEVICE void scan2(int a, int b, int& ea, int& eb, int& ta, int& tb, int* sm) 
 
 // Per row r (query at position pos0 + r, n = pos0 + r + 1 keys): the indices of the top k scores (ties: the
 // lower index), in ascending index order; all n indices when n <= k. sel [rows, k], count [rows].
-__global__ void __launch_bounds__(1024) select_kernel(const float* __restrict__ scores, long lds, int pos0, int k, int* sel,
+__global__ void __launch_bounds__(1024) select_kernel(const float* __restrict__ scores, long lds, int pos0, const int* __restrict__ dpos, int k, int* sel,
                                                        int* count) {
+    if (dpos) pos0 += *dpos;
     const int r = blockIdx.x, tid = threadIdx.x;
     const int n = pos0 + r + 1;
     int* out = sel + (size_t)r * k;
@@ -1221,11 +1227,11 @@ cudaError_t quench6k_m5_mxfp8_rows(const float* x, int ldx, int rows, int n, flo
 }
 
 cudaError_t quench6k_m5_fp8_group(const float* x, int ldx, int rows, int n, uint8_t* codes, int ldc, float* scales, int lds,
-                                  cudaStream_t st) {
+                                  const int* rowoff, cudaStream_t st) {
     if (rows == 0) return cudaSuccess;
     if (n % 128) return cudaErrorInvalidValue;
     const long groups = (long)rows * (n / 128);
-    M5_LAUNCH(fp8_group_kernel<<<(unsigned)((groups + 7) / 8), 256, 0, st>>>(x, ldx, rows, n, codes, ldc, scales, lds));
+    M5_LAUNCH(fp8_group_kernel<<<(unsigned)((groups + 7) / 8), 256, 0, st>>>(x, ldx, rows, n, codes, ldc, scales, lds, rowoff));
 }
 
 cudaError_t quench6k_m5_gdp_conv(const float* proj, int ld, int T, const float* w, float* state, float* out, cudaStream_t st) {
@@ -1247,17 +1253,19 @@ cudaError_t quench6k_m5_gdp_gated_norm(const float* o, int ldo, const float* z, 
 }
 
 cudaError_t quench6k_m5_index_scores(const uint8_t* qc, const float* qs, const float* proj, int ld, int wcol, const uint8_t* kc,
-                                     const float* ks, int pos0, int T, int topk, float* scores, long lds, cudaStream_t st) {
+                                     const float* ks, int pos0, const int* dpos, int nmax, int T, int topk, float* scores, long lds,
+                                     cudaStream_t st) {
+    // pos0 (+ *dpos): the first row's position; nmax >= the last row's key count sizes the grid.
     if (T == 0) return cudaSuccess;
-    const int nmax = pos0 + T;
     if (nmax <= topk) return cudaSuccess;
     dim3 grid((nmax + 127) / 128, T);
-    M5_LAUNCH(index_scores_kernel<<<grid, 128, 0, st>>>(qc, qs, proj, ld, wcol, kc, ks, pos0, topk, scores, lds));
+    M5_LAUNCH(index_scores_kernel<<<grid, 128, 0, st>>>(qc, qs, proj, ld, wcol, kc, ks, pos0, dpos, topk, scores, lds));
 }
 
-cudaError_t quench6k_m5_select(const float* scores, long lds, int pos0, int T, int k, int* sel, int* count, cudaStream_t st) {
+cudaError_t quench6k_m5_select(const float* scores, long lds, int pos0, const int* dpos, int T, int k, int* sel, int* count,
+                              cudaStream_t st) {
     if (T == 0) return cudaSuccess;
-    M5_LAUNCH(select_kernel<<<T, 1024, 0, st>>>(scores, lds, pos0, k, sel, count));
+    M5_LAUNCH(select_kernel<<<T, 1024, 0, st>>>(scores, lds, pos0, dpos, k, sel, count));
 }
 
 cudaError_t quench6k_m5_attention(const float* proj, int ld, int qcol, const uint8_t* kv, const float* kvs, const int* sel,
