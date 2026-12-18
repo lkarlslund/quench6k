@@ -8,6 +8,7 @@ use clap::Subcommand;
 use quench6k_cuda::kernels as k;
 use quench6k_engine::checkpoint::Checkpoint;
 use quench6k_engine::mistral5::forward::{State, TOP_K, Workspace};
+use quench6k_engine::mistral5::vision::{self as m5v, ImageRows, Vision};
 use quench6k_engine::mistral5::{self as m5e, Config, Model};
 
 #[derive(Subcommand)]
@@ -59,6 +60,31 @@ pub enum Mistral5Cmd {
         /// Score each fixture this many times in the process and check that every run is bit-identical.
         #[arg(long, default_value_t = 1)]
         repeat: usize,
+        /// Take image embeddings from <dir>/<fixture>/image-embeds.npy (FP32 [rows, D]) instead of the
+        /// vision encoder (for comparisons).
+        #[arg(long)]
+        image_embeds: Option<PathBuf>,
+    },
+    /// Image embeddings of the vision encoder: from a fixture's preprocessed `image-N.npy`, or from image
+    /// files preprocessed here (written as `image-N.npy` to `--out`). Writes `vision-embeds.npy` and, with
+    /// `--layers`, every layer's activations to `--out`.
+    Vision {
+        #[arg(long)]
+        model: Option<PathBuf>,
+        #[arg(long)]
+        fixture: Option<PathBuf>,
+        #[arg(long, num_args = 1..)]
+        image: Vec<PathBuf>,
+        #[arg(long)]
+        out: PathBuf,
+        /// Only preprocess `--image` files (no GPU).
+        #[arg(long)]
+        preprocess_only: bool,
+        #[arg(long)]
+        layers: bool,
+        /// Encode this many times and check that every run is bit-identical.
+        #[arg(long, default_value_t = 1)]
+        repeat: usize,
     },
     /// Greedy generation from token ids (decode the ids with the tokenizer outside).
     Generate {
@@ -87,14 +113,15 @@ pub fn run(cmd: Mistral5Cmd) -> Result<()> {
     match cmd {
         Mistral5Cmd::Plan { model, device_gib, ctx } => plan(&model, device_gib, ctx),
         Mistral5Cmd::CheckWeights { model, out, mxfp8, mxfp4 } => check_weights(&model, &out, &mxfp8, mxfp4.as_deref()),
-        Mistral5Cmd::Score { model, fixture, out, suffix, chunk, limit, dump, repeat } => {
+        Mistral5Cmd::Score { model, fixture, out, suffix, chunk, limit, dump, repeat, image_embeds } => {
             let (m, s) = load(&model)?;
+            let vision = if image_embeds.is_none() && fixture.iter().any(|f| f.join("image-0.npy").exists()) { Some(Vision::load(&model, &s)?) } else { None };
             for f in &fixture {
                 let name = f.file_name().context("fixture name")?.to_string_lossy().to_string();
                 let path = out.join(format!("{name}{suffix}"));
-                let first = score(&m, &s, f, &path, chunk, limit, dump.as_deref())?;
+                let first = score(&m, vision.as_ref(), image_embeds.as_deref(), &s, f, &path, chunk, limit, dump.as_deref())?;
                 for r in 1..repeat {
-                    let again = score(&m, &s, f, &out.join(format!("{name}{suffix}-repeat")), chunk, limit, None)?;
+                    let again = score(&m, vision.as_ref(), image_embeds.as_deref(), &s, f, &out.join(format!("{name}{suffix}-repeat")), chunk, limit, None)?;
                     let differ: Vec<usize> = (0..first.lse.len())
                         .filter(|&p| {
                             first.lse[p].to_bits() != again.lse[p].to_bits()
@@ -105,6 +132,9 @@ pub fn run(cmd: Mistral5Cmd) -> Result<()> {
                 }
             }
             Ok(())
+        }
+        Mistral5Cmd::Vision { model, fixture, image, out, preprocess_only, layers, repeat } => {
+            vision(model.as_deref(), fixture.as_deref(), &image, &out, preprocess_only, layers, repeat)
         }
         Mistral5Cmd::Generate { model, ids, fixture, n, chunk, stop, out } => {
             let prompt = match fixture {
@@ -235,8 +265,48 @@ fn sequence(fixture: &Path) -> Result<(Vec<i32>, usize)> {
     Ok((tokens, pl))
 }
 
+fn vision(model: Option<&Path>, fixture: Option<&Path>, files: &[PathBuf], out: &Path, preprocess_only: bool, layers: bool, repeat: usize) -> Result<()> {
+    std::fs::create_dir_all(out)?;
+    let images = match fixture {
+        Some(f) => m5v::fixture_images(f)?,
+        None => {
+            let mut v = Vec::new();
+            for (i, p) in files.iter().enumerate() {
+                let px = m5e::image::preprocess(&std::fs::read(p).with_context(|| p.display().to_string())?)?;
+                m5v::write_npy(&out.join(format!("image-{i}.npy")), &px.data, &[3, px.height(), px.width()])?;
+                println!("{}: {} x {} tokens, {} x {} px", p.display(), px.cols, px.rows, px.width(), px.height());
+                v.push(px);
+            }
+            v
+        }
+    };
+    ensure!(!images.is_empty(), "no images (--fixture with image-N.npy, or --image)");
+    if preprocess_only {
+        return Ok(());
+    }
+    let model = model.context("--model")?;
+    quench6k_cuda::set_device(0)?;
+    let s = quench6k_cuda::Stream::new()?;
+    let t0 = Instant::now();
+    let v = Vision::load(model, &s)?;
+    eprintln!("vision: {:.2} GiB in {:.1}s", gib(v.device_bytes), t0.elapsed().as_secs_f64());
+    let t1 = Instant::now();
+    let e = v.encode(&s, &images, layers.then_some(out))?;
+    let first = e.download(&s)?;
+    println!("{} images, {} embedding rows {:?} in {:.2}s", images.len(), e.rows, e.per_image, t1.elapsed().as_secs_f64());
+    m5v::write_npy(&out.join("vision-embeds.npy"), &first, &[e.rows, m5v::D])?;
+    for r in 1..repeat {
+        let again = v.encode(&s, &images, None)?.download(&s)?;
+        let differ = first.iter().zip(&again).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+        println!("repeat {r}: {differ} of {} values differ from the first run", first.len());
+    }
+    Ok(())
+}
+
 fn score(
     model: &Model,
+    vision: Option<&Vision>,
+    image_embeds: Option<&Path>,
     s: &quench6k_cuda::Stream,
     fixture: &Path,
     out: &Path,
@@ -266,6 +336,21 @@ fn score(
         ws.dump = Some(dir);
     }
     let mut st = State::new(model, cap, s)?;
+    let images = m5v::fixture_images(fixture)?;
+    if !images.is_empty() {
+        let t0 = Instant::now();
+        let e = match image_embeds {
+            Some(d) => {
+                let (shape, data) = m5v::read_npy(&d.join(fixture.file_name().unwrap_or_default()).join("image-embeds.npy"))?;
+                ensure!(shape.len() == 2 && shape[1] == m5v::D, "image-embeds.npy: shape {shape:?}");
+                let per_image = images.iter().map(|p| p.rows * p.cols).collect();
+                m5v::Embeddings::from_host(s, &data, per_image)?
+            }
+            None => vision.context("fixture with images, vision encoder not loaded")?.encode(s, &images, None)?,
+        };
+        eprintln!("{} images: {} embedding rows in {:.2}s", images.len(), e.rows, t0.elapsed().as_secs_f64());
+        st.images = Some(ImageRows::new(e, &tokens, chunk)?);
+    }
     let p = tokens.len() - 1;
     let (mut lse, mut target, mut top_ids, mut top_logits) = (vec![], vec![], vec![], vec![]);
     let t0 = Instant::now();
