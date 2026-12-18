@@ -311,12 +311,6 @@ const GRAPH_ROWS: usize = 16;
 const GRAPH_KEYS: usize = 4096;
 const MAX_GRAPHS: usize = 64;
 
-/// QUENCH6K_M5_F8=0: the BF16 matrices in the decode GEMMs too (the same bits).
-fn f8_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("QUENCH6K_M5_F8").map_or(true, |v| v != "0"))
-}
-
 fn graphs_on(ws: &Workspace) -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("QUENCH6K_M5_GRAPHS").map_or(true, |v| v != "0")) && !prof::on() && ws.dump.is_none()
@@ -326,21 +320,26 @@ fn graphs_on(ws: &Workspace) -> bool {
 /// significant bits of the activation) or rounded to BF16 (`ws.split` false).
 #[allow(clippy::too_many_arguments)]
 fn lin(f8: &F8Map, s: &Stream, ws: &Workspace, x: u64, ldx: usize, w: u64, y: u64, ldy: usize, m: usize, n: usize, kk: usize) -> Result<()> {
+    // MXFP8-stored matrices (`f8`): the same bits as their BF16 values, read from the codes.
+    let mx = f8.get(&w).copied();
     if m <= SKINNY_ROWS && kk.is_multiple_of(64) {
-        // The same bits as the two GEMMs below, reading W once (as MXFP8 when the BF16 values are MXFP8 ones).
-        if let Some(&(c, e)) = f8.get(&w)
-            && kk.is_multiple_of(128)
-            && m * (kk + 8) * 4 <= 52 * 1024
-            && f8_on()
-        {
-            return m5::skinny8(s, x, ldx, c, e, n, kk, y, ldy, m, ws.split);
+        // The same bits as the two GEMMs below, reading W once.
+        if let Some(e) = mx {
+            if kk.is_multiple_of(128) && m * (kk + 8) * 4 <= 52 * 1024 {
+                return m5::skinny8(s, x, ldx, w, e, n, kk, y, ldy, m, ws.split);
+            }
+        } else {
+            return m5::skinny(s, x, ldx, w, n, kk, y, ldy, m, ws.split);
         }
-        return m5::skinny(s, x, ldx, w, n, kk, y, ldy, m, ws.split);
     }
     m5::split(s, x, ldx, m, kk, ws.xhi, if ws.split { ws.xlo } else { 0 }, kk)?;
-    gemm(s, ws.xhi, kk, w, y, ldy, m, n, kk, false)?;
+    let (fmt, sc) = match mx {
+        Some(e) => (WeightFormat::Mxfp8, e),
+        None => (WeightFormat::Bf16, 0),
+    };
+    k::gemm_f32(s, ws.xhi, kk, fmt, w, kk, sc, y, ldy, m, n, kk, 1.0, false)?;
     if ws.split {
-        gemm(s, ws.xlo, kk, w, y, ldy, m, n, kk, true)?;
+        k::gemm_f32(s, ws.xlo, kk, fmt, w, kk, sc, y, ldy, m, n, kk, 1.0, true)?;
     }
     Ok(())
 }

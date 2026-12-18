@@ -535,9 +535,8 @@ pub struct Block {
     pub ffn: Option<(Read, Write, Ffn)>,
 }
 
-/// Decode copies of MXFP8-valued BF16 matrices, by the BF16 matrix's address: (codes, exponents) packed by
-/// [`m5::mxfp8_pack`].
-pub type F8Map = std::collections::HashMap<u64, (u64, u64)>;
+/// Matrices stored as MXFP8 (see `Loader::linear_mx`): the codes' address to the exponents' address.
+pub type F8Map = std::collections::HashMap<u64, u64>;
 
 pub struct Model {
     pub cfg: Config,
@@ -642,12 +641,21 @@ impl<'a> Loader<'a> {
         mxfp8_weight(&w, &sc, k).with_context(|| base.to_string())
     }
 
-    /// Projections of the same input stacked row-wise into one BF16 matrix. When every part is MXFP8-valued,
-    /// also a packed MXFP8 copy for the decode GEMM (the same bits at half the bytes).
+    /// Projections of the same input stacked row-wise into one BF16 matrix.
     fn linear(&mut self, part: &str, parts: &[(&str, usize)], k: usize) -> Result<u64> {
+        self.linear_as(part, parts, k, false)
+    }
+
+    /// [`Self::linear`] for matrices used only through the forward's `lin`: when every part is MXFP8-valued,
+    /// stored as MXFP8 only (E4M3 codes [rows, k] and E8M0 exponents [rows, k / 32], registered in `f8`): the
+    /// GEMMs read the exact BF16 values from them, with the BF16 matrix's bits, at about half the bytes.
+    fn linear_mx(&mut self, part: &str, parts: &[(&str, usize)], k: usize) -> Result<u64> {
+        self.linear_as(part, parts, k, true)
+    }
+
+    fn linear_as(&mut self, part: &str, parts: &[(&str, usize)], k: usize, mx: bool) -> Result<u64> {
         let rows: usize = parts.iter().map(|p| p.1).sum();
-        let f8 = rows.is_multiple_of(8) && k.is_multiple_of(64) && parts.iter().all(|p| self.ck.tensors.contains_key(&format!("{}.qscale_weight", p.0)));
-        let f8_part = format!("{part} (decode MXFP8)");
+        let f8 = mx && rows.is_multiple_of(8) && k.is_multiple_of(128) && parts.iter().all(|p| self.ck.tensors.contains_key(&format!("{}.qscale_weight", p.0)));
         if self.s.is_none() {
             for &(base, n) in parts {
                 self.info(&format!("{base}.weight"), DType::BF16, &[n, k])?;
@@ -656,10 +664,7 @@ impl<'a> Loader<'a> {
                     self.info(&sname, DType::F32, &[n, k / 32])?;
                 }
             }
-            if f8 {
-                self.alloc(&f8_part, rows * k + rows * k / 32)?;
-            }
-            return self.alloc(part, rows * k * 2);
+            return self.alloc(part, if f8 { rows * k + rows * k / 32 } else { rows * k * 2 });
         }
         let mut all = Vec::with_capacity(rows * k);
         let mut scales = Vec::new();
@@ -669,14 +674,18 @@ impl<'a> Loader<'a> {
                 scales.extend(self.f32s(&format!("{base}.qscale_weight"), n * k / 32)?);
             }
         }
-        let a = self.upload(part, &all)?;
-        if f8 && let Some((codes, exps)) = mxfp8_codes(&all, &scales, k) {
-            let (pw, pe) = m5::mxfp8_pack(&codes, &exps, rows, k);
-            let w = self.upload(&f8_part, &pw)?;
-            let e = self.upload(&f8_part, &pe)?;
-            self.f8.insert(a, (w, e));
+        if f8 {
+            match mxfp8_codes(&all, &scales, k) {
+                Some((codes, exps)) => {
+                    let w = self.upload(part, &codes)?;
+                    let e = self.upload(part, &exps)?;
+                    self.f8.insert(w, e);
+                    return Ok(w);
+                }
+                None => eprintln!("{}: not exactly MXFP8, kept as BF16", parts[0].0),
+            }
         }
-        Ok(a)
+        self.upload(part, &all)
     }
 
     /// A large BF16 tensor uploaded in pieces.
@@ -821,13 +830,13 @@ impl Model {
                     let refs: Vec<(&str, usize)> = names.iter().map(|(a, b)| (a.as_str(), *b)).collect();
                     let ix = format!("{at}indexer.");
                     Mixer::Dsa(Dsa {
-                        proj: l.linear("dsa projections", &refs, d)?,
-                        wq_b: l.linear("dsa projections", &[(&format!("{ix}wq_b"), m5::IH * m5::ID)], d)?,
+                        proj: l.linear_mx("dsa projections", &refs, d)?,
+                        wq_b: l.linear_mx("dsa projections", &[(&format!("{ix}wq_b"), m5::IH * m5::ID)], d)?,
                         q_norm_w: l.vec_f32("norms", &format!("{ix}q_input_norm.weight"), d)?,
                         q_norm_b: l.vec_f32("norms", &format!("{ix}q_input_norm.bias"), d)?,
                         k_norm_w: l.vec_f32("norms", &format!("{ix}k_norm.weight"), m5::ID)?,
                         k_norm_b: l.vec_f32("norms", &format!("{ix}k_norm.bias"), m5::ID)?,
-                        wo: l.linear("dsa projections", &[(&format!("{at}wo"), d)], m5::AH * m5::AD)?,
+                        wo: l.linear_mx("dsa projections", &[(&format!("{at}wo"), d)], m5::AH * m5::AD)?,
                     })
                 }
             };
@@ -841,8 +850,8 @@ impl Model {
                         FfnKind::Dense => {
                             let h = cfg.hidden;
                             Ffn::Dense(Dense {
-                                w1: l.linear("dense ffn", &[(&format!("{fpre}ffn.ffn.w1"), h)], d)?,
-                                w2: l.linear("dense ffn", &[(&format!("{fpre}ffn.ffn.w2"), d)], h)?,
+                                w1: l.linear_mx("dense ffn", &[(&format!("{fpre}ffn.ffn.w1"), h)], d)?,
+                                w2: l.linear_mx("dense ffn", &[(&format!("{fpre}ffn.ffn.w2"), d)], h)?,
                             })
                         }
                         FfnKind::Moe => {
@@ -852,15 +861,15 @@ impl Model {
                                 shortcut,
                                 gate: l.linear("router + latent", &[(&format!("{pre}gate"), m5::NE)], d)?,
                                 bias: l.vec_f32("router + latent", &format!("{pre}router_biases"), m5::NE)?,
-                                down: l.linear("router + latent", &[(&format!("{pre}routed_expert_down_proj"), m5::LAT)], d)?,
-                                up: l.linear("router + latent", &[(&format!("{pre}routed_expert_up_proj"), d)], m5::LAT)?,
+                                down: l.linear_mx("router + latent", &[(&format!("{pre}routed_expert_down_proj"), m5::LAT)], d)?,
+                                up: l.linear_mx("router + latent", &[(&format!("{pre}routed_expert_up_proj"), d)], m5::LAT)?,
                                 norm: l.vec_f32("norms", &format!("{pre}routed_expert_norm.weight"), m5::LAT)?,
                                 w1c: l.experts("routed experts", &pre, "w1.weight", m5::EH, m5::LAT / 2)?,
                                 w1s: l.experts("routed experts", &pre, "w1.weight_scale", m5::EH, m5::LAT / 32)?,
                                 w2c: l.experts("routed experts", &pre, "w2.weight", m5::LAT, m5::EH / 2)?,
                                 w2s: l.experts("routed experts", &pre, "w2.weight_scale", m5::LAT, m5::EH / 32)?,
-                                sh1: l.linear("shared experts", &[(&format!("{pre}shared_experts.w1"), m5::EH)], d)?,
-                                sh2: l.linear("shared experts", &[(&format!("{pre}shared_experts.w2"), d)], m5::EH)?,
+                                sh1: l.linear_mx("shared experts", &[(&format!("{pre}shared_experts.w1"), m5::EH)], d)?,
+                                sh2: l.linear_mx("shared experts", &[(&format!("{pre}shared_experts.w2"), d)], m5::EH)?,
                             }))
                         }
                     };

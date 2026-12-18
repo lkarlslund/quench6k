@@ -350,6 +350,141 @@ __global__ void __launch_bounds__(ROWS * 4) gdp_scan_kernel(const float* __restr
     for (int i = 0; i < 32; ++i) st[i] = S[i];
 }
 
+SQ_DEVICE void cp_async4(void* smem, const void* gmem, bool valid) {
+    const unsigned a = static_cast<unsigned>(__cvta_generic_to_shared(smem));
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;\n" ::"r"(a), "l"(gmem), "r"(valid ? 4 : 0));
+}
+
+// Long chunks: gdp_scan_kernel's per-token prologue for all tokens at once, in place: q and k_j l2-normalized
+// in conv (the same code, so the same values), and proj[:, dcol + h] = exp(g), proj[:, bcol + 3 h + j] =
+// beta_j (nothing else reads those columns or conv). Grid (T, GH), 256 threads (the scan's 8 roles).
+__global__ void __launch_bounds__(256) gdp_prep_kernel(float* conv, float* proj, int ld, int dcol, int bcol,
+                                                       const float* __restrict__ a_log, const float* __restrict__ dt_bias) {
+    pdl_wait();
+    pdl_launch_dependents();
+    const int t = blockIdx.x, h = blockIdx.y, lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    float* row = conv + (size_t)t * GCONV;
+    if (warp < 4) {
+        float* src = warp == 0 ? row + h * GK : row + GQ + (h * GNH + (warp - 1)) * GK;
+        float x[4];
+        float ss = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            x[j] = src[lane * 4 + j];
+            ss = fmaf(x[j], x[j], ss);
+        }
+        ss = warp_sum_p(ss);
+        const float inv = 1.0f / sqrtf(ss + 1e-6f);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) src[lane * 4 + j] = x[j] * inv;
+    } else if (warp == 7 && lane == 0) {
+        float* pr = proj + (size_t)t * ld;
+        const float A = -expf(a_log[h]);
+        const float x = pr[dcol + h] + dt_bias[h];
+        const float sp = x > 20.0f ? x : log1pf(expf(x));
+        float b[GNH];
+#pragma unroll
+        for (int j = 0; j < GNH; ++j) b[j] = sigmoid_p(pr[bcol + h * GNH + j]);
+        pr[dcol + h] = expf(A * sp);
+#pragma unroll
+        for (int j = 0; j < GNH; ++j) pr[bcol + h * GNH + j] = b[j];
+    }
+}
+
+// The recurrence of gdp_scan_kernel (the same per-row arithmetic, so the same bits) on gdp_prep_kernel's
+// output: one warp per (head, 8 value rows), lane (v = lane / 4, quarter = lane % 4). Each token's normalized
+// q, k_j (quarters padded to 36 floats against bank conflicts), the 8 rows' v_j and the gates are staged
+// GS_D tokens ahead with cp.async.
+constexpr int GS_D = 16, GS_QK = 4 * 36, GS_SLOT = 4 * GS_QK + 3 * 8 + 4 + 4;  // floats per slot (16 B multiple)
+
+__global__ void __launch_bounds__(32) gdp_scan_seq_kernel(const float* __restrict__ conv, const float* __restrict__ proj, int ld,
+                                                          int dcol, int bcol, float* state, int T, float* out, int ldo) {
+    pdl_wait();
+    pdl_launch_dependents();
+    __shared__ __align__(16) float ring[GS_D][GS_SLOT];
+    const int h = blockIdx.x, lane = threadIdx.x, v8 = lane >> 2, qr = lane & 3, v = blockIdx.y * 8 + v8;
+    float* st = state + (size_t)h * GV * GK + v * GK + qr * 32;
+    auto issue = [&](int t) {
+        float* slot = ring[t % GS_D];
+        const bool ok = t < T;
+        const int tt = ok ? t : 0;
+        const float* row = conv + (size_t)tt * GCONV;
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            const int quarter = lane >> 3, piece = lane & 7;
+            const float* src = (r == 0 ? row + h * GK : row + GQ + (h * GNH + r - 1) * GK) + quarter * 32 + piece * 4;
+            cp_async16(slot + r * GS_QK + quarter * 36 + piece * 4, src, ok);
+        }
+        if (lane < 6) {
+            const int j = lane >> 1, half = lane & 1;
+            cp_async16(slot + 4 * GS_QK + j * 8 + half * 4, row + GQ + GKW + (h * GNH + j) * GV + blockIdx.y * 8 + half * 4, ok);
+        }
+    };
+    // Gates (4 B each, written in place by gdp_prep_kernel): __ldcg into a register at issue, stored into the
+    // slot one token later (L2 reads: no stale L1 lines across the PDL boundary).
+    float gpend = 0.0f;
+    int gslot = -1;
+    auto gate_load = [&](int t) {
+        if (gslot >= 0 && lane >= 6 && lane < 10) ring[gslot][4 * GS_QK + 24 + lane - 6] = gpend;
+        gslot = t < T ? t % GS_D : -1;
+        if (t < T && lane >= 6 && lane < 10) {
+            const float* pr = proj + (size_t)t * ld;
+            gpend = __ldcg(lane == 6 ? pr + dcol + h : pr + bcol + h * GNH + lane - 7);
+        }
+    };
+#pragma unroll 1
+    for (int t = 0; t < GS_D - 1; ++t) {
+        issue(t);
+        gate_load(t);
+        cp_async_commit();
+    }
+    gate_load(T);  // stores token GS_D - 2's gates
+    float S[32];
+#pragma unroll
+    for (int i = 0; i < 32; ++i) S[i] = st[i];
+    const float scale = 1.0f / sqrtf((float)GK);
+#pragma unroll 1
+    for (int t = 0; t < T; ++t) {
+        cp_async_wait<GS_D - 2>();
+        __syncwarp();
+        issue(t + GS_D - 1);
+        cp_async_commit();
+        gate_load(t + GS_D - 1);
+        __syncwarp();
+        const float* slot = ring[t % GS_D];
+        const float* g = slot + 4 * GS_QK + 24;
+        const float eg = g[0];
+#pragma unroll
+        for (int i = 0; i < 32; ++i) S[i] *= eg;
+#pragma unroll
+        for (int j = 0; j < GNH; ++j) {
+            const float* kj = slot + (j + 1) * GS_QK + qr * 36;
+            float kv[32];
+#pragma unroll
+            for (int i = 0; i < 32; i += 4) *reinterpret_cast<float4*>(kv + i) = *reinterpret_cast<const float4*>(kj + i);
+            float d = 0.0f;
+#pragma unroll
+            for (int i = 0; i < 32; ++i) d = fmaf(S[i], kv[i], d);
+            d += __shfl_xor_sync(0xffffffff, d, 1);
+            d += __shfl_xor_sync(0xffffffff, d, 2);
+            const float delta = g[1 + j] * (slot[4 * GS_QK + j * 8 + v8] - d);
+#pragma unroll
+            for (int i = 0; i < 32; ++i) S[i] = fmaf(delta, kv[i], S[i]);
+        }
+        const float* q = slot + qr * 36;
+        float o = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 32; ++i) o = fmaf(S[i], q[i], o);
+        o += __shfl_xor_sync(0xffffffff, o, 1);
+        o += __shfl_xor_sync(0xffffffff, o, 2);
+        if (qr == 0) out[(size_t)t * ldo + h * GV + v] = o * scale;
+        __syncwarp();
+    }
+    cp_async_wait<0>();
+#pragma unroll
+    for (int i = 0; i < 32; ++i) st[i] = S[i];
+}
+
 // y = RMSNorm_64(o * silu(z)) * w per (token, head): BF16 [T, GH * GV]. One warp per (token, head).
 __global__ void gdp_gated_norm_kernel(const float* __restrict__ o, int ldo, const float* __restrict__ z, int ldz,
                                       const float* __restrict__ w, float eps, int T, __nv_bfloat16* out, float* out_f) {
@@ -628,10 +763,6 @@ __global__ void __launch_bounds__(512) attention_scores_kernel(const float* __re
 // Ring depth (tiles of 32 keys), threads (dims) per block, most keys of the decode path.
 constexpr int REC_S = 8, REC_T = 64, REC_KMAX = 2048;
 
-SQ_DEVICE void cp_async4(void* smem, const void* gmem, bool valid) {
-    const unsigned a = static_cast<unsigned>(__cvta_generic_to_shared(smem));
-    asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;\n" ::"r"(a), "l"(gmem), "r"(valid ? 4 : 0));
-}
 
 // Part 2: block (row, head, quarter of the dims) of REC_T threads: prefix max, corrections and probabilities
 // into shared memory, then thread d runs acc[d] = fmaf(p, v[d], acc[d] * corr) over the keys in order; l as in
@@ -878,83 +1009,132 @@ SQ_DEVICE float e2m1(unsigned code) {
     return (code & 8) ? -a : a;
 }
 
-// Grouped MXFP4 expert GEMM: for expert e (blockIdx.y), output rows [64 * blockIdx.x, + 64) of N, every pair
-// of the expert: y[p, n] = sum_k x[row(p), k] * W_e[n, k]. W codes [NE, N, K / 2] (even element in the low
-// nibble), scales [NE, N, K / 32] E8M0. x rows: x_tok (indexed by pair_tok) when set, else x by pair.
-// MODE 0 (fc1): y rounded to BF16, then relu(c tanh(y / c))^2 in FP32. MODE 1 (fc2): plain FP32.
-template <int MODE>
-__global__ void __launch_bounds__(256) expert_gemm_kernel(const float* __restrict__ x, int ldx, const int* __restrict__ pair_tok,
-                                                          const int* __restrict__ offsets, const uint8_t* __restrict__ wc,
-                                                          const uint8_t* __restrict__ ws, int N, int K, float clamp_c,
-                                                          float* y, int ldy) {
-    pdl_wait();
-    pdl_launch_dependents();
-    const int e = blockIdx.y, n0 = blockIdx.x * 64;
-    const int p0 = offsets[e], np = offsets[e + 1] - p0;
-    if (np == 0) return;
-    __shared__ float W[64][65];
-    __shared__ float X[16][65];
-    const int tid = threadIdx.x, row = tid & 63, pg = tid >> 6;  // 4 pair groups of 4
-    const uint8_t* wce = wc + (size_t)e * N * (K / 2);
-    const uint8_t* wse = ws + (size_t)e * N * (K / 32);
-    for (int pt = 0; pt < np; pt += 16) {
-        const int npt = min(16, np - pt);
-        float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        for (int k0 = 0; k0 < K; k0 += 64) {
-            // W tile: 64 rows x 64 k = 64 x 32 bytes; each thread decodes 8 bytes (16 values).
-            {
-                const int r = tid >> 2, part = tid & 3;  // 4 parts of 8 bytes per row
-                const uint8_t* src = wce + (size_t)(n0 + r) * (K / 2) + k0 / 2 + part * 8;
-                const float sc = __uint_as_float((unsigned)wse[(size_t)(n0 + r) * (K / 32) + (k0 + part * 16) / 32] << 23);
-                const uint2 b = *reinterpret_cast<const uint2*>(src);
-                const uint8_t* bb = reinterpret_cast<const uint8_t*>(&b);
-#pragma unroll
-                for (int j = 0; j < 8; ++j) {
-                    W[r][part * 16 + 2 * j] = e2m1(bb[j] & 15) * sc;
-                    W[r][part * 16 + 2 * j + 1] = e2m1(bb[j] >> 4) * sc;
-                }
-            }
-            for (int i = tid; i < 16 * 64; i += 256) {
-                const int pp = i >> 6, kk = i & 63;
-                float v = 0.0f;
-                if (pp < npt) {
-                    const int p = p0 + pt + pp;
-                    const size_t xr = pair_tok ? (size_t)pair_tok[p] : (size_t)p;
-                    v = x[xr * ldx + k0 + kk];
-                }
-                X[pp][kk] = v;
-            }
-            __syncthreads();
-#pragma unroll 8
-            for (int kk = 0; kk < 64; ++kk) {
-                const float w = W[row][kk];
-#pragma unroll
-                for (int j = 0; j < 4; ++j) acc[j] = fmaf(w, X[pg * 4 + j][kk], acc[j]);
-            }
-            __syncthreads();
-        }
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const int pp = pg * 4 + j;
-            if (pp < npt) {
-                float v = acc[j];
-                if (MODE == 0) {
-                    v = __bfloat162float(__float2bfloat16_rn(v));
-                    const float a = fmaxf(clamp_c * tanhf(v / clamp_c), 0.0f);
-                    v = a * a;
-                }
-                y[(size_t)(p0 + pt + pp) * ldy + n0 + row] = v;
-            }
-        }
-    }
-}
-
 // Two E2M1 codes (one byte, even element in the low nibble) to FP32 (exact: E2M1 is a subset of FP16).
 SQ_DEVICE float2 e2m1x2(uint32_t byte) {
     uint32_t h;
     asm("{\n.reg .b8 b;\ncvt.u8.u32 b, %1;\ncvt.rn.f16x2.e2m1x2 %0, b;\n}" : "=r"(h) : "r"(byte));
     return __half22float2(*reinterpret_cast<const __half2*>(&h));
 }
+
+// Grouped MXFP4 expert GEMM: y[p, n] = sum_k x[row(p), k] * W_e[n, k] for every pair p of expert e, each output
+// one FP32 chain acc = fmaf(e2m1 * scale, x[k], acc) over k ascending from 0 (the bits of expert_gemv). W codes
+// [NE, N, K / 2] (even element in the low nibble), scales [NE, N, K / 32] E8M0. x rows: indexed by pair_tok
+// when set, else by pair. MODE 0 (fc1): y rounded to BF16, then relu(c tanh(y / c))^2 in FP32; MODE 1 (fc2):
+// plain FP32. Block = 128 rows of N x 32 pairs of one active expert (blockIdx.y indexes the plan's active list;
+// the block loops over the expert's pair tiles); 128 threads, each 8 rows x 4 pairs.
+// Per 32-k step the W tile (decoded to FP32) and the X tile go to shared memory transposed ([k][n], [k][p]),
+// double-buffered, the next step's global loads in registers during the current step's FMAs.
+constexpr int XG_N = 128, XG_P = 32, XG_PP = XG_P + 4;
+
+template <int MODE, int XG_K>
+__global__ void __launch_bounds__(128) expert_tiled_kernel(const float* __restrict__ x, int ldx, const int* __restrict__ pair_tok,
+                                                           const int* __restrict__ plan, const uint8_t* __restrict__ wc,
+                                                           const uint8_t* __restrict__ ws, int N, int K, float clamp_c, float* y,
+                                                           int ldy) {
+    pdl_wait();
+    pdl_launch_dependents();
+    static_assert(XG_K == 16 || XG_K == 32, "k step");
+    constexpr int XF = XG_K / 4;  // X floats per loader thread
+    __shared__ __align__(16) float Ws[2][XG_K][XG_N];
+    __shared__ __align__(16) float Xs[2][XG_K][XG_PP];
+    const int j = blockIdx.y;
+    if (j >= plan[NE + 1]) return;
+    const int e = plan[NE + 2 + j];
+    const int p0 = plan[2 * NE + 2 + 2 * j], np = plan[2 * NE + 2 + 2 * j + 1];
+    const int tid = threadIdx.x, n0 = blockIdx.x * XG_N;
+    const int rg = tid & 15, pg = tid >> 4;  // rows rg * 8 .. + 8, pairs pg * 4 .. + 4
+    // Loaders: W row tid (XG_K / 2 bytes of codes and their scale); X pair tid / 4, XF k at (tid % 4) * XF.
+    const uint8_t* wrow = wc + ((size_t)e * N + n0 + tid) * (K / 2);
+    const uint8_t* srow = ws + ((size_t)e * N + n0 + tid) * (K / 32);
+    const int xp = tid >> 2, xk = (tid & 3) * XF;
+    const int steps = K / XG_K;
+    for (int pt = 0; pt < np; pt += XG_P) {
+        const int npt = min(XG_P, np - pt);
+        const bool xv = xp < npt;
+        const float* xrow = x + (xv ? (size_t)(pair_tok ? pair_tok[p0 + pt + xp] : p0 + pt + xp) * ldx : 0) + xk;
+        uint32_t wd[XG_K / 8];
+        uint32_t wsc;
+        float4 xq[XF / 4];
+        auto load = [&](int st) {
+            if constexpr (XG_K == 32) {
+                const uint4 q = *reinterpret_cast<const uint4*>(wrow + st * 16);
+                wd[0] = q.x, wd[1] = q.y, wd[2] = q.z, wd[3] = q.w;
+            } else {
+                const uint2 q = *reinterpret_cast<const uint2*>(wrow + st * 8);
+                wd[0] = q.x, wd[1] = q.y;
+            }
+            wsc = srow[st * XG_K / 32];
+            const float4 z = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+#pragma unroll
+            for (int i = 0; i < XF / 4; ++i) xq[i] = xv ? *reinterpret_cast<const float4*>(xrow + st * XG_K + 4 * i) : z;
+        };
+        auto store = [&](int b) {
+            const float sc = __uint_as_float(wsc << 23);
+#pragma unroll
+            for (int q = 0; q < XG_K / 8; ++q)
+#pragma unroll
+                for (int bi = 0; bi < 4; ++bi) {
+                    const float2 w = e2m1x2((wd[q] >> (8 * bi)) & 0xffu);
+                    Ws[b][q * 8 + 2 * bi][tid] = w.x * sc;
+                    Ws[b][q * 8 + 2 * bi + 1][tid] = w.y * sc;
+                }
+#pragma unroll
+            for (int i = 0; i < XF / 4; ++i) {
+                Xs[b][xk + 4 * i][xp] = xq[i].x;
+                Xs[b][xk + 4 * i + 1][xp] = xq[i].y;
+                Xs[b][xk + 4 * i + 2][xp] = xq[i].z;
+                Xs[b][xk + 4 * i + 3][xp] = xq[i].w;
+            }
+        };
+        float acc[8][4];
+#pragma unroll
+        for (int r = 0; r < 8; ++r)
+#pragma unroll
+            for (int c = 0; c < 4; ++c) acc[r][c] = 0.0f;
+        if (pt) __syncthreads();
+        load(0);
+        store(0);
+        __syncthreads();
+        for (int st = 0; st < steps; ++st) {
+            const int b = st & 1;
+            if (st + 1 < steps) load(st + 1);
+#pragma unroll 4
+            for (int k = 0; k < XG_K; ++k) {
+                const float4 w0 = *reinterpret_cast<const float4*>(&Ws[b][k][rg * 8]);
+                const float4 w1 = *reinterpret_cast<const float4*>(&Ws[b][k][rg * 8 + 4]);
+                const float4 xq = *reinterpret_cast<const float4*>(&Xs[b][k][pg * 4]);
+                const float wv[8] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w};
+                const float xv4[4] = {xq.x, xq.y, xq.z, xq.w};
+#pragma unroll
+                for (int r = 0; r < 8; ++r)
+#pragma unroll
+                    for (int c = 0; c < 4; ++c) acc[r][c] = fmaf(wv[r], xv4[c], acc[r][c]);
+            }
+            if (st + 1 < steps) store(b ^ 1);
+            __syncthreads();
+        }
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            const int pp = pg * 4 + c;
+            if (pp >= npt) continue;
+            float* yr = y + (size_t)(p0 + pt + pp) * ldy + n0 + rg * 8;
+            float o[8];
+#pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                float v = acc[r][c];
+                if (MODE == 0) {
+                    v = __bfloat162float(__float2bfloat16_rn(v));
+                    const float a = fmaxf(clamp_c * tanhf(v / clamp_c), 0.0f);
+                    v = a * a;
+                }
+                o[r] = v;
+            }
+            *reinterpret_cast<float4*>(yr) = make_float4(o[0], o[1], o[2], o[3]);
+            *reinterpret_cast<float4*>(yr + 4) = make_float4(o[4], o[5], o[6], o[7]);
+        }
+    }
+}
+
 
 // Decode form of expert_gemm_kernel for few pairs: block (64 rows of N, active expert blockIdx.y), one row per
 // thread and two pairs at a time; per output the same FP32 chain acc = fmaf(e2m1 * scale, x[k], acc) over k
@@ -1160,12 +1340,12 @@ SQ_DEVICE void split_pair(float2 x, uint32_t& hi, uint32_t& lo) {
 // loaded into shared memory once per block (rows padded by 8 floats); otherwise staged with W in the ring
 // (rows padded by 32 B). Per-step X copies in every warp's ring cost ~40% on narrow N, hence XFULL.
 //
-// F8: W as MXFP8 (E4M3 codes and an E8M0 exponent per 32 k) whose values are BF16 numbers (code x 2^(e-127) is
-// exact in BF16), so the B fragments, and the bits, are those of the BF16 matrix at half the bytes. Codes are
-// stored per 64-k block of a row as 4 x 16 B, thread t4's 16 B holding its fragment bytes of the 4 k16 steps
-// (k = 16 c + {2 t4, 2 t4 + 1, 8 + 2 t4, 9 + 2 t4}); exponents as [K / 64, N, 2] (8 rows' step in 16 B).
+// F8: W as MXFP8 (E4M3 codes [N, K] and E8M0 exponents [N, K / 32], the shared GEMM's MXFP8 layout) whose
+// values are BF16 numbers (code x 2^(e-127) is exact in BF16), so the B fragments, and the bits, are those of
+// the BF16 matrix at half the bytes. A step stages 8 rows x 128 codes (rows padded by 16 B) and their 4
+// exponents each; lane (g, t4) takes the bytes k = 16 c + {2 t4, 2 t4 + 1} and {8 + 2 t4, 9 + 2 t4} of row g.
 constexpr int SK_KS = 64, SK_WROW = 2 * SK_KS + 16, SK_W = 8 * SK_WROW, SK_XROW = 4 * SK_KS + 32, SK_XFULL_BYTES = 52 * 1024;
-constexpr int SK_KS8 = 128, SK_W8 = 8 * SK_KS8 + 32;  // F8: 128 k per step (2 blocks of 64), XFULL only
+constexpr int SK_KS8 = 128, SK_R8 = SK_KS8 + 16, SK_W8 = 8 * SK_R8 + 32;  // F8: 128 k per step, XFULL only
 
 __host__ __device__ constexpr int skinny_stage(bool xfull, int m, bool f8 = false) {
     return (f8 ? SK_W8 : SK_W) + (xfull ? 0 : m * SK_XROW);
@@ -1220,9 +1400,11 @@ __global__ void __launch_bounds__(SK_WARPS * 32) skinny_kernel(const float* __re
         const int sc = ok ? ps : 0, gc = ok ? pg : gw;
         if (F8) {
 #pragma unroll
-            for (int bl = 0; bl < 2; ++bl)
-                cp_async16(slot + bl * 512 + lane * 16, W8 + (size_t)min(gc * 8 + g, N - 1) * K + (sc * 2 + bl) * SK_KS + t4 * 16, ok);
-            if (lane < 2) cp_async16(slot + 1024 + lane * 16, WE + ((size_t)(sc * 2 + lane) * N + gc * 8) * 2, ok);
+            for (int bl = 0; bl < 2; ++bl) {
+                const int piece = lane + 32 * bl, r = piece >> 3, ch = piece & 7;
+                cp_async16(slot + r * SK_R8 + ch * 16, W8 + (size_t)min(gc * 8 + r, N - 1) * K + sc * SK_KS8 + ch * 16, ok);
+            }
+            if (lane < 8) cp_async4(slot + 8 * SK_R8 + lane * 4, WE + (size_t)min(gc * 8 + lane, N - 1) * (K / 32) + sc * 4, ok);
         } else {
             const __nv_bfloat16* wsrc = W + (size_t)min(gc * 8 + g, N - 1) * K + t4 * 8 + sc * SK_KS;
             cp_async16(slot + wdst, wsrc, ok);
@@ -1271,17 +1453,14 @@ __global__ void __launch_bounds__(SK_WARPS * 32) skinny_kernel(const float* __re
         const uint8_t* slot = ring + (j % STAGES) * stage;
         uint32_t b[2 * SUBS];
         if (F8) {
+            const uint8_t* rw = slot + g * SK_R8 + 4 * (t4 >> 1);
+            const int sh = 16 * (t4 & 1);
+            const uint32_t ee = *reinterpret_cast<const uint32_t*>(slot + 8 * SK_R8 + 4 * g);
 #pragma unroll
-            for (int bl = 0; bl < 2; ++bl) {
-                const uint4 wv = *reinterpret_cast<const uint4*>(slot + bl * 512 + lane * 16);
-                const uint32_t ee = *reinterpret_cast<const uint16_t*>(slot + 1024 + bl * 16 + 2 * g);
-                const float s0 = __uint_as_float((ee & 0xffu) << 23), s1 = __uint_as_float((ee >> 8) << 23);
-                const uint32_t wd[4] = {wv.x, wv.y, wv.z, wv.w};
-#pragma unroll
-                for (int c = 0; c < 4; ++c) {
-                    b[bl * 8 + 2 * c] = e4m3x2_bf16x2(wd[c], c < 2 ? s0 : s1);
-                    b[bl * 8 + 2 * c + 1] = e4m3x2_bf16x2(wd[c] >> 16, c < 2 ? s0 : s1);
-                }
+            for (int c = 0; c < 8; ++c) {
+                const float sc = __uint_as_float(((ee >> (8 * (c >> 1))) & 0xffu) << 23);
+                b[2 * c] = e4m3x2_bf16x2(*reinterpret_cast<const uint32_t*>(rw + 16 * c) >> sh, sc);
+                b[2 * c + 1] = e4m3x2_bf16x2(*reinterpret_cast<const uint32_t*>(rw + 16 * c + 8) >> sh, sc);
             }
         } else {
             ldmatrix_x4(b, slot + lds);
@@ -1462,12 +1641,25 @@ cudaError_t quench6k_m5_gdp_conv(const float* proj, int ld, int T, const float* 
 
 constexpr int GDP_SPLIT_T = 64;
 
+// QUENCH6K_M5_GDP_SEQ=0: long chunks use gdp_scan_kernel<64> (the same bits; for A/B timing).
+static bool gdp_seq_on() {
+    static const bool on = [] {
+        const char* e = getenv("QUENCH6K_M5_GDP_SEQ");
+        return !(e && e[0] == '0');
+    }();
+    return on;
+}
+
 cudaError_t quench6k_m5_gdp_scan(const float* conv, const float* proj, int ld, int dcol, int bcol, const float* a_log,
                                  const float* dt_bias, float* state, int T, float* out, int ldo, cudaStream_t st) {
     if (T == 0) return cudaSuccess;
     // Few tokens: 16 rows per block (96 blocks); long chunks: 64 (the per-token prologue once per head).
     if (T <= GDP_SPLIT_T) M5_LAUNCH(sq_launch(gdp_scan_kernel<16>, dim3(GH, GV / 16), 64, 0, st, conv, proj, ld, dcol, bcol, a_log, dt_bias, state, T, out, ldo));
-    M5_LAUNCH(sq_launch(gdp_scan_kernel<64>, dim3(GH, 1), 256, 0, st, conv, proj, ld, dcol, bcol, a_log, dt_bias, state, T, out, ldo));
+    // Long chunks: the prologue for all tokens in parallel (in place), then the recurrence alone (192 warps).
+    if (!gdp_seq_on())
+        M5_LAUNCH(sq_launch(gdp_scan_kernel<64>, dim3(GH, 1), 256, 0, st, conv, proj, ld, dcol, bcol, a_log, dt_bias, state, T, out, ldo));
+    SQ_CHECK_LAUNCH(sq_launch(gdp_prep_kernel, dim3(T, GH), 256, 0, st, const_cast<float*>(conv), const_cast<float*>(proj), ld, dcol, bcol, a_log, dt_bias));
+    M5_LAUNCH(sq_launch(gdp_scan_seq_kernel, dim3(GH, GV / 8), 32, 0, st, conv, proj, ld, dcol, bcol, state, T, out, ldo));
 }
 
 cudaError_t quench6k_m5_gdp_gated_norm(const float* o, int ldo, const float* z, int ldz, const float* w, float eps, int T,
@@ -1526,11 +1718,14 @@ cudaError_t quench6k_m5_moe_plan(const int* ids, int T, int* offsets, int* pair_
 cudaError_t quench6k_m5_expert_gemm(int mode, const float* x, int ldx, const int* pair_tok, const int* offsets,
                                     const uint8_t* wc, const uint8_t* ws, int N, int K, float clamp_c, float* y, int ldy,
                                     cudaStream_t st) {
-    if (N % 64 || K % 64) return cudaErrorInvalidValue;
-    dim3 grid(N / 64, NE);
-    if (mode == 0)
-        M5_LAUNCH(sq_launch(expert_gemm_kernel<0>, grid, 256, 0, st, x, ldx, pair_tok, offsets, wc, ws, N, K, clamp_c, y, ldy));
-    M5_LAUNCH(sq_launch(expert_gemm_kernel<1>, grid, 256, 0, st, x, ldx, pair_tok, offsets, wc, ws, N, K, clamp_c, y, ldy));
+    if (N % XG_N == 0 && K % 32 == 0 && ldx % 4 == 0 && ldy % 4 == 0 && (uintptr_t)x % 16 == 0 && (uintptr_t)y % 16 == 0) {
+        // k steps of 16 for fc1 (K = 768), 32 for fc2 (K = 4096): the faster of each (the same bits).
+        dim3 grid(N / XG_N, NE);
+        if (mode == 0)
+            M5_LAUNCH(sq_launch(expert_tiled_kernel<0, 16>, grid, 128, 0, st, x, ldx, pair_tok, offsets, wc, ws, N, K, clamp_c, y, ldy));
+        M5_LAUNCH(sq_launch(expert_tiled_kernel<1, 32>, grid, 128, 0, st, x, ldx, pair_tok, offsets, wc, ws, N, K, clamp_c, y, ldy));
+    }
+    return cudaErrorInvalidValue;
 }
 
 cudaError_t quench6k_m5_expert_gemv(int mode, const float* x, int ldx, const int* pair_tok, const int* plan, int pairs,
@@ -1561,12 +1756,12 @@ cudaError_t quench6k_m5_skinny(const float* x, int ldx, const void* w, int N, in
                  : skinny_pick<false, false>(x, ldx, w, nullptr, N, K, y, ldy, M, st);
 }
 
-// W: MXFP8 codes [N, K] (fragment order, see skinny_kernel) and exponents [K / 64, N, 2].
+// W: MXFP8 codes [N, K] and E8M0 exponents [N, K / 32].
 cudaError_t quench6k_m5_skinny8(const float* x, int ldx, const uint8_t* w, const uint8_t* we, int N, int K, float* y, int ldy, int M,
                                 int split, cudaStream_t st) {
     if (M == 0 || N == 0) return cudaSuccess;
     if (M > 16 || K % SK_KS8 != 0 || (size_t)M * (K + 8) * 4 > SK_XFULL_BYTES || N % 8 != 0 || ldx % 4 != 0 || (uintptr_t)x % 16 != 0 || (uintptr_t)w % 16 != 0 ||
-        (uintptr_t)we % 16 != 0)
+        (uintptr_t)we % 4 != 0)
         return cudaErrorInvalidValue;
     return split ? skinny_pick<true, true>(x, ldx, w, we, N, K, y, ldy, M, st) : skinny_pick<false, true>(x, ldx, w, we, N, K, y, ldy, M, st);
 }

@@ -124,16 +124,18 @@ fn gdp_matches_cpu_and_is_chunk_invariant() {
     quench6k_cuda::set_device(0).unwrap();
     let s = Stream::new().unwrap();
     let mut rng = Rng(0x0123_4567_89ab_cdef);
-    // Long enough that the whole run takes the long-chunk kernel and the pieces the few-token one.
-    let t = 100;
+    // Long enough that the whole run takes the long-chunk kernels and the pieces the few-token one (and both).
+    let t = 200;
     let ld = m5::G_PROJ;
     let proj: Vec<f32> = rng.vec(t * ld).iter().map(|x| x * 2.0).collect();
     let w: Vec<f32> = rng.vec(m5::GCONV * 4).iter().map(|x| x * 0.8).collect();
     let a_log: Vec<f32> = rng.vec(m5::GH).iter().map(|x| x * 0.5).collect();
     let dt_bias: Vec<f32> = rng.vec(m5::GH);
     let want = gdp_cpu(&proj, t, &w, &a_log, &dt_bias);
-    let (dp, dw, da, db) = (upload(&s, &proj), upload(&s, &w), upload(&s, &a_log), upload(&s, &dt_bias));
+    let (dw, da, db) = (upload(&s, &w), upload(&s, &a_log), upload(&s, &dt_bias));
     let run = |splits: &[usize]| -> Vec<f32> {
+        // Long chunks rewrite their gate columns in place: a fresh copy per run.
+        let dp = upload(&s, &proj);
         let state = zeroed(m5::GH * m5::GV * m5::GK * 4);
         let conv_state = zeroed(3 * m5::GCONV * 4);
         let conv = zeroed(t * m5::GCONV * 4);
@@ -149,8 +151,10 @@ fn gdp_matches_cpu_and_is_chunk_invariant() {
         s.download::<f32>(out.addr(), t * m5::GZ).unwrap()
     };
     let whole = run(&[t]);
-    let pieces = run(&[1, 7, 13, 1, 18, 60]);
-    assert!(whole.iter().zip(&pieces).all(|(a, b)| a.to_bits() == b.to_bits()), "chunking changes the result");
+    for splits in [&[1usize, 7, 13, 1, 18, 60, 64, 36][..], &[65, 1, 134]] {
+        let pieces = run(splits);
+        assert!(whole.iter().zip(&pieces).all(|(a, b)| a.to_bits() == b.to_bits()), "chunking {splits:?} changes the result");
+    }
     let mut worst = 0f64;
     let scale = want.iter().fold(0f64, |m, x| m.max(x.abs()));
     for (g, w) in whole.iter().zip(&want) {
@@ -384,8 +388,7 @@ fn skinny8_matches_bf16_bitwise() {
                 (v.to_bits() >> 16) as u16
             })
             .collect();
-        let (pw, pe) = m5::mxfp8_pack(&codes, &exps, n, kk);
-        let (dx, dw, dpw, dpe) = (upload(&s, &x), upload(&s, &w), upload(&s, &pw), upload(&s, &pe));
+        let (dx, dw, dpw, dpe) = (upload(&s, &x), upload(&s, &w), upload(&s, &codes), upload(&s, &exps));
         let want = zeroed(m * n * 4);
         let got = zeroed(m * n * 4);
         for split in [true, false] {
@@ -623,5 +626,137 @@ fn attention_bench() {
         if round > 0 {
             println!("decode attention k {k}: {:.1} us", t0.elapsed().as_secs_f64() / reps as f64 * 1e6);
         }
+    }
+}
+
+/// The tiled prefill expert GEMM gives the bits of the decode GEMV (both: one sequential FP32 chain per
+/// output) on many tokens with uneven expert loads.
+#[test]
+fn expert_gemm_matches_gemv_bitwise() {
+    quench6k_cuda::set_device(0).unwrap();
+    let s = Stream::new().unwrap();
+    let mut rng = Rng(0x0e0e_7a11_0d00_5eed);
+    let t = 300usize;
+    let (lat, eh, ne, ke) = (m5::LAT, m5::EH, m5::NE, m5::KE);
+    // Tokens pick from 60 experts with a skew (some experts get many pairs, some one).
+    let mut ids = vec![0i32; t * ke];
+    for tt in 0..t {
+        let mut picked = Vec::new();
+        while picked.len() < ke {
+            let r = rng.next().abs();
+            let e = ((r * r * 60.0) as usize).min(59) * 8 + 3;
+            if !picked.contains(&e) {
+                picked.push(e);
+            }
+        }
+        for (j, &e) in picked.iter().enumerate() {
+            ids[tt * ke + j] = e as i32;
+        }
+    }
+    let mut bits = 0x9e37_79b9u32;
+    let mut rb = || {
+        bits ^= bits << 13;
+        bits ^= bits >> 17;
+        bits ^= bits << 5;
+        bits
+    };
+    let w1c: Vec<u8> = (0..ne * eh * lat / 2).map(|_| rb() as u8).collect();
+    let w1s: Vec<u8> = (0..ne * eh * lat / 32).map(|_| 118 + (rb() % 6) as u8).collect();
+    let w2c: Vec<u8> = (0..ne * lat * eh / 2).map(|_| rb() as u8).collect();
+    let w2s: Vec<u8> = (0..ne * lat * eh / 32).map(|_| 116 + (rb() % 6) as u8).collect();
+    let x: Vec<f32> = rng.vec(t * lat).iter().map(|v| v * 3.0).collect();
+    let (dids, dx) = (upload(&s, &ids), upload(&s, &x));
+    let (d1c, d1s, d2c, d2s) = (upload(&s, &w1c), upload(&s, &w1s), upload(&s, &w2c), upload(&s, &w2s));
+    let plan = zeroed(m5::PLAN_LEN * 4);
+    let (pt, po) = (zeroed(t * ke * 4), zeroed(t * ke * 4));
+    m5::moe_plan(&s, dids.addr(), t, plan.addr(), pt.addr(), po.addr()).unwrap();
+    let pairs = t * ke;
+    let (ha, hb) = (zeroed(pairs * eh * 4), zeroed(pairs * eh * 4));
+    let (ya, yb) = (zeroed(pairs * lat * 4), zeroed(pairs * lat * 4));
+    m5::expert_gemv(&s, true, dx.addr(), lat, pt.addr(), plan.addr(), pairs, d1c.addr(), d1s.addr(), eh, lat, 16.0, ha.addr(), eh).unwrap();
+    m5::expert_gemm(&s, true, dx.addr(), lat, pt.addr(), plan.addr(), d1c.addr(), d1s.addr(), eh, lat, 16.0, hb.addr(), eh).unwrap();
+    let a = s.download::<u32>(ha.addr(), pairs * eh).unwrap();
+    let b = s.download::<u32>(hb.addr(), pairs * eh).unwrap();
+    assert_eq!((0..a.len()).filter(|&i| a[i] != b[i]).count(), 0, "fc1 bits");
+    m5::expert_gemv(&s, false, ha.addr(), eh, 0, plan.addr(), pairs, d2c.addr(), d2s.addr(), lat, eh, 16.0, ya.addr(), lat).unwrap();
+    m5::expert_gemm(&s, false, ha.addr(), eh, 0, plan.addr(), d2c.addr(), d2s.addr(), lat, eh, 16.0, yb.addr(), lat).unwrap();
+    let a = s.download::<u32>(ya.addr(), pairs * lat).unwrap();
+    let b = s.download::<u32>(yb.addr(), pairs * lat).unwrap();
+    assert_eq!((0..a.len()).filter(|&i| a[i] != b[i]).count(), 0, "fc2 bits");
+    assert!(a.iter().any(|&v| v != 0));
+}
+
+/// Prefill expert GEMM timing: 2048 tokens (one canonical chunk), uniform random experts.
+#[test]
+#[ignore]
+fn expert_gemm_bench() {
+    quench6k_cuda::set_device(0).unwrap();
+    let s = Stream::new().unwrap();
+    let t = 2048usize;
+    let (lat, eh, ne, ke) = (m5::LAT, m5::EH, m5::NE, m5::KE);
+    let mut st = 0x1357_9bdfu32;
+    let mut ids = vec![0i32; t * ke];
+    for tt in 0..t {
+        let mut picked: Vec<i32> = Vec::new();
+        while picked.len() < ke {
+            st ^= st << 13;
+            st ^= st >> 17;
+            st ^= st << 5;
+            let e = (st % ne as u32) as i32;
+            if !picked.contains(&e) {
+                picked.push(e);
+            }
+        }
+        ids[tt * ke..(tt + 1) * ke].copy_from_slice(&picked);
+    }
+    let dids = upload(&s, &ids);
+    let (w1c, w1s, w2c, w2s) = (zeroed(ne * eh * lat / 2), zeroed(ne * eh * lat / 32), zeroed(ne * lat * eh / 2), zeroed(ne * lat * eh / 32));
+    let x = zeroed(t * lat * 4);
+    let pairs = t * ke;
+    let (h, y) = (zeroed(pairs * eh * 4), zeroed(pairs * lat * 4));
+    let plan = zeroed(m5::PLAN_LEN * 4);
+    let (pt, po) = (zeroed(pairs * 4), zeroed(pairs * 4));
+    m5::moe_plan(&s, dids.addr(), t, plan.addr(), pt.addr(), po.addr()).unwrap();
+    for round in 0..2 {
+        let mut tm = [0f64; 2];
+        for _ in 0..5 {
+            s.synchronize().unwrap();
+            let t0 = std::time::Instant::now();
+            m5::expert_gemm(&s, true, x.addr(), lat, pt.addr(), plan.addr(), w1c.addr(), w1s.addr(), eh, lat, 16.0, h.addr(), eh).unwrap();
+            s.synchronize().unwrap();
+            let t1 = std::time::Instant::now();
+            m5::expert_gemm(&s, false, h.addr(), eh, 0, plan.addr(), w2c.addr(), w2s.addr(), lat, eh, 16.0, y.addr(), lat).unwrap();
+            s.synchronize().unwrap();
+            tm[0] += (t1 - t0).as_secs_f64() / 5.0;
+            tm[1] += t1.elapsed().as_secs_f64() / 5.0;
+        }
+        if round == 1 {
+            let fl = 2.0 * pairs as f64 * eh as f64 * lat as f64;
+            println!("T {t}: fc1 {:.2} ms ({:.1} TFLOPS), fc2 {:.2} ms ({:.1} TFLOPS)", tm[0] * 1e3, fl / tm[0] / 1e12, tm[1] * 1e3, fl / tm[1] / 1e12);
+        }
+    }
+}
+
+/// The shared prefill GEMM's MXFP8 format (codes [n, k], UE8M0 bytes [n, k / 32]) gives the bits of its BF16
+/// format on the BF16 matrix the codes stand for.
+#[test]
+fn gemm_mxfp8_matches_bf16_bitwise() {
+    use quench6k_cuda::kernels::{self as k, WeightFormat};
+    quench6k_cuda::set_device(0).unwrap();
+    let s = Stream::new().unwrap();
+    let mut rng = Rng(0x3c6e_f372_fe94_f82b);
+    for &(m, n, kk) in &[(37usize, 256usize, 3072usize), (300, 768, 4096), (2048, 512, 3072), (8192, 4096, 3072)] {
+        let x: Vec<u16> = (0..m * kk).map(|_| half_bits(rng.next() * (2f32).powi((rng.next() * 8.0) as i32))).collect();
+        let codes: Vec<u8> = (0..n * kk).map(|_| ((rng.next().abs() * 127.0) as u8).min(0x7e) | if rng.next() < 0.0 { 0x80 } else { 0 }).collect();
+        let exps: Vec<u8> = (0..n * kk / 32).map(|_| (113.0 + rng.next().abs() * 10.0) as u8).collect();
+        let w: Vec<u16> = (0..n * kk).map(|i| ((e4m3(codes[i]) * f32::from_bits((exps[i / 32] as u32) << 23)).to_bits() >> 16) as u16).collect();
+        let (dx, dw, dc, de) = (upload(&s, &x), upload(&s, &w), upload(&s, &codes), upload(&s, &exps));
+        let (ya, yb) = (zeroed(m * n * 4), zeroed(m * n * 4));
+        k::gemm_f32(&s, dx.addr(), kk, WeightFormat::Bf16, dw.addr(), kk, 0, ya.addr(), n, m, n, kk, 1.0, false).unwrap();
+        k::gemm_f32(&s, dx.addr(), kk, WeightFormat::Mxfp8, dc.addr(), kk, de.addr(), yb.addr(), n, m, n, kk, 1.0, false).unwrap();
+        let a = s.download::<u32>(ya.addr(), m * n).unwrap();
+        let b = s.download::<u32>(yb.addr(), m * n).unwrap();
+        let bad = (0..m * n).filter(|&i| a[i] != b[i]).count();
+        assert_eq!(bad, 0, "m {m} n {n} k {kk}: {bad} of {} differ", m * n);
     }
 }

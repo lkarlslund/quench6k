@@ -346,38 +346,12 @@ pub fn skinny(s: &Stream, x: u64, ldx: usize, w: u64, n: usize, k: usize, y: u64
     )
 }
 
-/// [`skinny`] with W as MXFP8 packed by [`mxfp8_pack`] (codes `w`, exponents `we`): the same bits as the BF16
-/// matrix the codes stand for, at about half the bytes. n % 8 == 0, k % 128 == 0, m (k + 8) x 4 <= 52 KiB.
+/// [`skinny`] with W as MXFP8 (E4M3 codes `w` [n, k], E8M0 exponents `we` [n, k / 32]: the layout of
+/// `gemm_f32`'s `Mxfp8`): the same bits as the BF16 matrix the codes stand for, at about half the bytes.
+/// n % 8 == 0, k % 128 == 0, m (k + 8) x 4 <= 52 KiB.
 #[allow(clippy::too_many_arguments)]
 pub fn skinny8(s: &Stream, x: u64, ldx: usize, w: u64, we: u64, cols: usize, k: usize, y: u64, ldy: usize, m: usize, split: bool) -> Result<()> {
     go!("m5_skinny8", ffi::quench6k_m5_skinny8(f(x), n(ldx), b(w), b(we), n(cols), n(k), fm(y), n(ldy), n(m), split as c_int, s.raw()))
-}
-
-/// Packs MXFP8 rows for [`skinny8`]: E4M3 `codes` [n, k] and E8M0 exponents `exps` [n, k / 32] to (codes in
-/// fragment order: per row and 64-k block, 4 x 16 B, the t-th holding k = 16 c + {2t, 2t + 1, 8 + 2t, 9 + 2t}
-/// for c = 0..4; exponents [k / 64, n, 2]).
-pub fn mxfp8_pack(codes: &[u8], exps: &[u8], n: usize, k: usize) -> (Vec<u8>, Vec<u8>) {
-    assert!(k.is_multiple_of(64) && codes.len() == n * k && exps.len() * 32 == n * k);
-    let mut w = vec![0u8; n * k];
-    let mut e = vec![0u8; n * k / 32];
-    for r in 0..n {
-        for blk in 0..k / 64 {
-            let src = &codes[r * k + blk * 64..][..64];
-            let dst = &mut w[r * k + blk * 64..][..64];
-            for t in 0..4 {
-                for c in 0..4 {
-                    let o = t * 16 + c * 4;
-                    dst[o] = src[16 * c + 2 * t];
-                    dst[o + 1] = src[16 * c + 2 * t + 1];
-                    dst[o + 2] = src[16 * c + 8 + 2 * t];
-                    dst[o + 3] = src[16 * c + 9 + 2 * t];
-                }
-            }
-            e[(blk * n + r) * 2] = exps[r * (k / 32) + 2 * blk];
-            e[(blk * n + r) * 2 + 1] = exps[r * (k / 32) + 2 * blk + 1];
-        }
-    }
-    (w, e)
 }
 
 /// The decode form of [`expert_gemm`] (the same bits) for `pairs` = T * KE pairs, a grid over the active
