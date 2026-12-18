@@ -81,6 +81,11 @@ pub mod ffi {
         pub fn quench6k_m5_split(x: *const f32, ldx: c_int, rows: c_int, n: c_int, hi: *mut c_void, lo: *mut c_void, ldo: c_int, st: Stream) -> Error;
         pub fn quench6k_m5_skinny(x: *const f32, ldx: c_int, w: *const c_void, n: c_int, k: c_int, y: *mut f32, ldy: c_int, m: c_int, split: c_int, st: Stream) -> Error;
         pub fn quench6k_m5_skinny8(x: *const f32, ldx: c_int, w: *const u8, we: *const u8, n: c_int, k: c_int, y: *mut f32, ldy: c_int, m: c_int, split: c_int, st: Stream) -> Error;
+        pub fn quench6k_m5_write_read(s: *mut f32, t: c_int, ret: *const f32, wr: *const f32, u1: *const f32, u2: *const f32, ldu: c_int, reads: c_int, fa: *const f32, wa: *const f32, outa: *mut f32, fb: *const f32, wb: *const f32, outb: *mut f32, eps: f32, st: Stream) -> Error;
+        pub fn quench6k_m5_router_plan(u: *const f32, ldu: c_int, gate: *const c_void, bias: *const f32, rscale: f32, t: c_int, ids: *mut i32, wts: *mut f32, sk: *mut f32, plan: *mut i32, pair_tok: *mut i32, pair_of: *mut i32, st: Stream) -> Error;
+        pub fn quench6k_m5_combine_norm(y: *const f32, ldy: c_int, pair_of: *const i32, wts: *const f32, t: c_int, w: *const f32, eps: f32, out_f: *mut f32, ldo: c_int, st: Stream) -> Error;
+        pub fn quench6k_m5_skinny_act(x: *const f32, ldx: c_int, w: *const c_void, n: c_int, k: c_int, y: *mut f32, ldy: c_int, m: c_int, split: c_int, act_c: f32, st: Stream) -> Error;
+        pub fn quench6k_m5_skinny8_act(x: *const f32, ldx: c_int, w: *const u8, we: *const u8, n: c_int, k: c_int, y: *mut f32, ldy: c_int, m: c_int, split: c_int, act_c: f32, st: Stream) -> Error;
         pub fn quench6k_m5_mxfp4_decode(wc: *const u8, ws: *const u8, n: c_int, k: c_int, out: *mut f32, st: Stream) -> Error;
     }
 }
@@ -132,6 +137,44 @@ pub fn read(s: &Stream, streams: u64, t: usize, fac: &[f32; 3], w: u64, eps: f32
 /// Wide-residual write: S_i = S_i ret_i + w_i (u1 + u2) (u2 optional), updates FP32 rows of stride `ldu`.
 pub fn write(s: &Stream, streams: u64, t: usize, ret: &[f32; 3], w: &[f32; 3], u1: u64, u2: u64, ldu: usize) -> Result<()> {
     go!("m5_write", ffi::quench6k_m5_write(fm(streams), n(t), ret.as_ptr(), w.as_ptr(), f(u1), f(u2), n(ldu), s.raw()))
+}
+
+/// One input of [`write_read`]: the read's stream factors, its norm weight and its FP32 output rows.
+pub struct ReadTo<'a> {
+    pub fac: &'a [f32; 3],
+    pub norm: u64,
+    pub out_f: u64,
+}
+
+/// [`write`] then up to two [`read`]s of the updated streams (FP32 outputs): the same bits as the separate
+/// kernels, in one launch.
+#[allow(clippy::too_many_arguments)]
+pub fn write_read(s: &Stream, streams: u64, t: usize, ret: &[f32; 3], w: &[f32; 3], u1: u64, u2: u64, ldu: usize, reads: &[ReadTo], eps: f32) -> Result<()> {
+    assert!(reads.len() <= 2);
+    let z = [0f32; 3];
+    let (fa, wa, oa) = reads.first().map_or((&z, 0, 0), |r| (r.fac, r.norm, r.out_f));
+    let (fb, wb, ob) = reads.get(1).map_or((&z, 0, 0), |r| (r.fac, r.norm, r.out_f));
+    go!(
+        "m5_write_read",
+        ffi::quench6k_m5_write_read(
+            fm(streams),
+            n(t),
+            ret.as_ptr(),
+            w.as_ptr(),
+            f(u1),
+            f(u2),
+            n(ldu),
+            n(reads.len()),
+            fa.as_ptr(),
+            f(wa),
+            fm(oa),
+            fb.as_ptr(),
+            f(wb),
+            fm(ob),
+            eps,
+            s.raw()
+        )
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -283,6 +326,16 @@ pub fn moe_plan(s: &Stream, ids: u64, t: usize, offsets: u64, pair_tok: u64, pai
     go!("m5_moe_plan", ffi::quench6k_m5_moe_plan(i(ids), n(t), im(offsets), im(pair_tok), im(pair_of), s.raw()))
 }
 
+/// [`router`] then [`moe_plan`]: the same ids, weights and plan; up to 16 tokens take one fused kernel after
+/// the logits.
+#[allow(clippy::too_many_arguments)]
+pub fn router_plan(s: &Stream, u: u64, ldu: usize, gate: u64, bias: u64, rscale: f32, t: usize, ids: u64, wts: u64, sk: u64, offsets: u64, pair_tok: u64, pair_of: u64) -> Result<()> {
+    go!(
+        "m5_router_plan",
+        ffi::quench6k_m5_router_plan(f(u), n(ldu), p(gate), f(bias), rscale, n(t), im(ids), fm(wts), fm(sk), im(offsets), im(pair_tok), im(pair_of), s.raw())
+    )
+}
+
 /// Length (i32) of the plan buffer [`moe_plan`] writes for up to `t` tokens.
 pub fn plan_len(t: usize) -> usize {
     unsafe { ffi::quench6k_m5_plan_len(n(t)) as usize }
@@ -332,6 +385,12 @@ pub fn moe_combine(s: &Stream, y: u64, ldy: usize, pair_of: u64, wts: u64, t: us
     go!("m5_moe_combine", ffi::quench6k_m5_moe_combine(f(y), n(ldy), i(pair_of), f(wts), n(t), fm(acc), n(lda), s.raw()))
 }
 
+/// [`moe_combine`] then [`rmsnorm`] over the LAT columns (FP32 out): the same bits, in one launch.
+#[allow(clippy::too_many_arguments)]
+pub fn combine_norm(s: &Stream, y: u64, ldy: usize, pair_of: u64, wts: u64, t: usize, w: u64, eps: f32, out_f: u64, ldo: usize) -> Result<()> {
+    go!("m5_combine_norm", ffi::quench6k_m5_combine_norm(f(y), n(ldy), i(pair_of), f(wts), n(t), f(w), eps, fm(out_f), n(ldo), s.raw()))
+}
+
 /// FP32 rows -> BF16 hi (and lo = BF16(x - hi) when non-zero).
 #[allow(clippy::too_many_arguments)]
 pub fn split(s: &Stream, x: u64, ldx: usize, rows: usize, cols: usize, hi: u64, lo: u64, ldo: usize) -> Result<()> {
@@ -357,6 +416,28 @@ pub fn skinny(s: &Stream, x: u64, ldx: usize, w: u64, n: usize, k: usize, y: u64
 #[allow(clippy::too_many_arguments)]
 pub fn skinny8(s: &Stream, x: u64, ldx: usize, w: u64, we: u64, cols: usize, k: usize, y: u64, ldy: usize, m: usize, split: bool) -> Result<()> {
     go!("m5_skinny8", ffi::quench6k_m5_skinny8(f(x), n(ldx), b(w), b(we), n(cols), n(k), fm(y), n(ldy), n(m), split as c_int, s.raw()))
+}
+
+/// [`skinny`] with the dense FFN activation relu(c tanh(y / c))^2 applied to Y (the bits of [`act`] after it).
+#[allow(clippy::too_many_arguments)]
+pub fn skinny_act(s: &Stream, x: u64, ldx: usize, w: u64, cols: usize, k: usize, y: u64, ldy: usize, m: usize, split: bool, act_c: f32) -> Result<()> {
+    go!("m5_skinny_act", ffi::quench6k_m5_skinny_act(f(x), n(ldx), p(w), n(cols), n(k), fm(y), n(ldy), n(m), split as c_int, act_c, s.raw()))
+}
+
+/// [`skinny8`] with the activation of [`skinny_act`].
+#[allow(clippy::too_many_arguments)]
+pub fn skinny8_act(s: &Stream, x: u64, ldx: usize, w: u64, we: u64, cols: usize, k: usize, y: u64, ldy: usize, m: usize, split: bool, act_c: f32) -> Result<()> {
+    go!("m5_skinny8_act", ffi::quench6k_m5_skinny8_act(f(x), n(ldx), b(w), b(we), n(cols), n(k), fm(y), n(ldy), n(m), split as c_int, act_c, s.raw()))
+}
+
+/// fc1 [`expert_gemv`] with [`mxfp8_rows`] of its input rows (on load) and of its output rows (in the
+/// epilogue): the bits of mxfp8_rows -> expert_gemv -> mxfp8_rows.
+#[allow(clippy::too_many_arguments)]
+pub fn expert_gemv_fc1_mx(s: &Stream, x: u64, ldx: usize, pair_tok: u64, plan: u64, pairs: usize, wc: u64, ws: u64, rows: usize, k: usize, clamp_c: f32, y: u64, ldy: usize) -> Result<()> {
+    go!(
+        "m5_expert_gemv",
+        ffi::quench6k_m5_expert_gemv(2, f(x), n(ldx), i(pair_tok), i(plan), n(pairs), b(wc), b(ws), n(rows), n(k), clamp_c, fm(y), n(ldy), s.raw())
+    )
 }
 
 /// The decode form of [`expert_gemm`] (the same bits) for `pairs` = T * KE pairs, a grid over the active

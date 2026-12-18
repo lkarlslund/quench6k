@@ -435,7 +435,7 @@ fn half_bits(v: f32) -> u16 {
 fn skinny_bench() {
     quench6k_cuda::set_device(0).unwrap();
     let s = Stream::new().unwrap();
-    let shapes = [(262144usize, 3072usize), (18528, 3072), (3072, 1536), (768, 3072), (3072, 4096), (4096, 3072), (3072, 12288), (18528, 3072)];
+    let shapes = [(18528usize, 3072usize), (3072, 1536), (768, 3072), (3072, 768), (3072, 4096), (4096, 3072), (3072, 12288), (12288, 3072)];
     for &(n, kk) in &shapes {
         // At least 600 MB of rotated copies (4 x L2) unless one copy is that big.
         let copies = (600usize << 20).div_ceil(n * kk * 2).max(1);
@@ -1029,5 +1029,144 @@ fn dsa_decode_bench() {
                 );
             }
         }
+    }
+}
+
+/// The fused decode kernels give the bits of the separate ones: write + reads, router + plan, combine + norm,
+/// the activation epilogue of the skinny GEMMs and the MXFP8 fc1 expert kernel.
+#[test]
+fn fused_kernels_match_separate() {
+    quench6k_cuda::set_device(0).unwrap();
+    let s = Stream::new().unwrap();
+    let mut rng = Rng(0xf00d_f00d_1234_5678);
+    let d = 3072usize;
+    let dl = |b: &DeviceBuffer, n: usize| s.download::<u32>(b.addr(), n).unwrap();
+
+    // write + up to two reads.
+    for &(t, reads) in &[(1usize, 1usize), (3, 2), (5, 1)] {
+        let streams: Vec<f32> = rng.vec(t * 3 * d).iter().map(|v| v * 4.0).collect();
+        let (u1, u2) = (rng.vec(t * d), rng.vec(t * d));
+        let (na, nb) = (rng.vec(d), rng.vec(d));
+        let (ret, wr, fa, fb) = ([0.9f32, 1.1, 0.7], [0.3f32, -0.2, 0.5], [0.5f32, 0.25, -1.5], [1.25f32, -0.5, 0.75]);
+        let (sa, sb) = (upload(&s, &streams), upload(&s, &streams));
+        let (du1, du2, dna, dnb) = (upload(&s, &u1), upload(&s, &u2), upload(&s, &na), upload(&s, &nb));
+        let (oa, ob, pa, pb) = (zeroed(t * d * 4), zeroed(t * d * 4), zeroed(t * d * 4), zeroed(t * d * 4));
+        m5::write(&s, sa.addr(), t, &ret, &wr, du1.addr(), du2.addr(), d).unwrap();
+        m5::read(&s, sa.addr(), t, &fa, dna.addr(), 1e-5, 0, oa.addr()).unwrap();
+        if reads > 1 {
+            m5::read(&s, sa.addr(), t, &fb, dnb.addr(), 1e-5, 0, ob.addr()).unwrap();
+        }
+        let mut rt = vec![m5::ReadTo { fac: &fa, norm: dna.addr(), out_f: pa.addr() }];
+        if reads > 1 {
+            rt.push(m5::ReadTo { fac: &fb, norm: dnb.addr(), out_f: pb.addr() });
+        }
+        m5::write_read(&s, sb.addr(), t, &ret, &wr, du1.addr(), du2.addr(), d, &rt, 1e-5).unwrap();
+        assert_eq!(dl(&sa, t * 3 * d), dl(&sb, t * 3 * d), "streams t {t}");
+        assert_eq!(dl(&oa, t * d), dl(&pa, t * d), "read a t {t}");
+        assert_eq!(dl(&ob, t * d), dl(&pb, t * d), "read b t {t}");
+    }
+
+    // Router + plan (fused for up to 16 tokens; 20 takes the separate kernels).
+    let (ne, ke) = (m5::NE, m5::KE);
+    let gate: Vec<u16> = (0..ne * d).map(|_| half_bits(rng.next() * 0.05)).collect();
+    let bias: Vec<f32> = rng.vec(ne).iter().map(|x| x * 0.01).collect();
+    let (dg, db) = (upload(&s, &gate), upload(&s, &bias));
+    for &t in &[1usize, 2, 7, 16, 20] {
+        let u = rng.vec(t * d);
+        let du = upload(&s, &u);
+        let pl = m5::plan_len(t);
+        let run = |fused: bool| {
+            let (ids, wts, sk) = (zeroed(t * ke * 4), zeroed(t * ke * 4), zeroed(m5::router_scratch_bytes(t)));
+            let (plan, pt, po) = (zeroed(pl * 4), zeroed(t * ke * 4), zeroed(t * ke * 4));
+            if fused {
+                m5::router_plan(&s, du.addr(), d, dg.addr(), db.addr(), 2.5, t, ids.addr(), wts.addr(), sk.addr(), plan.addr(), pt.addr(), po.addr()).unwrap();
+            } else {
+                m5::router(&s, du.addr(), d, dg.addr(), db.addr(), 2.5, t, ids.addr(), wts.addr(), sk.addr()).unwrap();
+                m5::moe_plan(&s, ids.addr(), t, plan.addr(), pt.addr(), po.addr()).unwrap();
+            }
+            (dl(&ids, t * ke), dl(&wts, t * ke), dl(&plan, pl), dl(&pt, t * ke), dl(&po, t * ke))
+        };
+        let (a, b) = (run(false), run(true));
+        assert_eq!(a.0, b.0, "ids t {t}");
+        assert_eq!(a.1, b.1, "weights t {t}");
+        assert_eq!(a.2, b.2, "plan t {t}");
+        assert_eq!(a.3, b.3, "pair_tok t {t}");
+        assert_eq!(a.4, b.4, "pair_of t {t}");
+    }
+
+    // Combine + norm.
+    let lat = m5::LAT;
+    for &t in &[1usize, 4] {
+        let pairs = t * ke;
+        let y: Vec<f32> = rng.vec(pairs * lat).iter().map(|v| v * 3.0).collect();
+        let mut po: Vec<i32> = (0..pairs as i32).collect();
+        po.reverse();
+        let wts: Vec<f32> = rng.vec(pairs).iter().map(|v| v.abs()).collect();
+        let nw = rng.vec(lat);
+        let (dy, dpo, dw, dn) = (upload(&s, &y), upload(&s, &po), upload(&s, &wts), upload(&s, &nw));
+        let (acc, oa, ob) = (zeroed(t * lat * 4), zeroed(t * lat * 4), zeroed(t * lat * 4));
+        m5::moe_combine(&s, dy.addr(), lat, dpo.addr(), dw.addr(), t, acc.addr(), lat).unwrap();
+        m5::rmsnorm(&s, acc.addr(), lat, t, lat, dn.addr(), 1e-5, 0, lat, oa.addr()).unwrap();
+        m5::combine_norm(&s, dy.addr(), lat, dpo.addr(), dw.addr(), t, dn.addr(), 1e-5, ob.addr(), lat).unwrap();
+        assert_eq!(dl(&oa, t * lat), dl(&ob, t * lat), "combine_norm t {t}");
+    }
+
+    // Skinny GEMMs with the activation epilogue (BF16 and MXFP8 weights).
+    let (n, kk) = (4096usize, 3072usize);
+    let w: Vec<u16> = (0..n * kk).map(|_| half_bits(rng.next() * 0.05)).collect();
+    let w8: Vec<u8> = (0..n * kk).map(|_| (rng.next() * 100.0) as i8 as u8 & 0x77).collect();
+    let e8: Vec<u8> = (0..n * kk / 32).map(|_| 118 + (rng.next().abs() * 6.0) as u8).collect();
+    let (dw, dw8, de8) = (upload(&s, &w), upload(&s, &w8), upload(&s, &e8));
+    for &m in &[1usize, 3] {
+        let x: Vec<f32> = rng.vec(m * kk).iter().map(|v| v * 2.0).collect();
+        let dx = upload(&s, &x);
+        let (ya, yb) = (zeroed(m * n * 4), zeroed(m * n * 4));
+        m5::skinny(&s, dx.addr(), kk, dw.addr(), n, kk, ya.addr(), n, m, true).unwrap();
+        m5::act(&s, ya.addr(), n, m, n, 16.0, 0, n, ya.addr()).unwrap();
+        m5::skinny_act(&s, dx.addr(), kk, dw.addr(), n, kk, yb.addr(), n, m, true, 16.0).unwrap();
+        assert_eq!(dl(&ya, m * n), dl(&yb, m * n), "skinny_act m {m}");
+        m5::skinny8(&s, dx.addr(), kk, dw8.addr(), de8.addr(), n, kk, ya.addr(), n, m, true).unwrap();
+        m5::act(&s, ya.addr(), n, m, n, 16.0, 0, n, ya.addr()).unwrap();
+        m5::skinny8_act(&s, dx.addr(), kk, dw8.addr(), de8.addr(), n, kk, yb.addr(), n, m, true, 16.0).unwrap();
+        let a = dl(&ya, m * n);
+        assert_eq!(a, dl(&yb, m * n), "skinny8_act m {m}");
+        assert!(a.iter().any(|&v| v != 0));
+    }
+
+    // fc1 with MXFP8 of input and output rows vs mxfp8_rows -> expert_gemv -> mxfp8_rows.
+    let eh = m5::EH;
+    let mut bits = 0x1357_9bdfu32;
+    let mut rb = || {
+        bits ^= bits << 13;
+        bits ^= bits >> 17;
+        bits ^= bits << 5;
+        bits
+    };
+    let w1c: Vec<u8> = (0..ne * eh * lat / 2).map(|_| rb() as u8).collect();
+    let w1s: Vec<u8> = (0..ne * eh * lat / 32).map(|_| 118 + (rb() % 6) as u8).collect();
+    let (d1c, d1s) = (upload(&s, &w1c), upload(&s, &w1s));
+    for &t in &[1usize, 3] {
+        let mut ids = Vec::new();
+        for tt in 0..t {
+            for j in 0..ke {
+                ids.push(((tt * 7 + j * 37) % ne) as i32);
+            }
+        }
+        let x: Vec<f32> = rng.vec(t * lat).iter().map(|v| v * 3.0).collect();
+        let (dids, dx, dx2) = (upload(&s, &ids), upload(&s, &x), upload(&s, &x));
+        let plan = zeroed(m5::plan_len(t) * 4);
+        let (pt, po) = (zeroed(t * ke * 4), zeroed(t * ke * 4));
+        m5::moe_plan(&s, dids.addr(), t, plan.addr(), pt.addr(), po.addr()).unwrap();
+        let pairs = t * ke;
+        let (ha, hb) = (zeroed(pairs * eh * 4), zeroed(pairs * eh * 4));
+        m5::mxfp8_rows(&s, dx.addr(), lat, t, lat, dx.addr(), lat).unwrap();
+        m5::expert_gemv(&s, true, dx.addr(), lat, pt.addr(), plan.addr(), pairs, d1c.addr(), d1s.addr(), eh, lat, 16.0, ha.addr(), eh).unwrap();
+        m5::mxfp8_rows(&s, ha.addr(), eh, pairs, eh, ha.addr(), eh).unwrap();
+        m5::expert_gemv_fc1_mx(&s, dx2.addr(), lat, pt.addr(), plan.addr(), pairs, d1c.addr(), d1s.addr(), eh, lat, 16.0, hb.addr(), eh).unwrap();
+        let a = dl(&ha, pairs * eh);
+        assert_eq!(a, dl(&hb, pairs * eh), "fc1 mx t {t}");
+        assert!(a.iter().any(|&v| v != 0));
+        // The input rows are left as they were.
+        assert_eq!(dl(&dx2, t * lat), x.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
     }
 }

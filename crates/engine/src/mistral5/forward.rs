@@ -13,7 +13,7 @@
 use anyhow::{Result, ensure};
 use quench6k_cuda::kernels::{self as k, WeightFormat};
 use quench6k_cuda::mistral5 as m5;
-use quench6k_cuda::{DeviceBuffer, Graph, Stream};
+use quench6k_cuda::{DeviceBuffer, Event, Graph, Stream};
 
 use super::{F8Map, Ffn, Mixer, MixerKind, Model};
 
@@ -218,6 +218,12 @@ pub struct Workspace {
     pub dump: Option<std::path::PathBuf>,
     /// Captured small steps by (rows, key-count bucket, state).
     graphs: std::cell::RefCell<std::collections::HashMap<(usize, usize, u64), Graph>>,
+    /// The shared expert runs on this side stream beside the routed experts (forked from and joined into
+    /// the step's stream).
+    side: Stream,
+    fork: Event,
+    join: Event,
+
     _buffers: Vec<DeviceBuffer>,
 }
 
@@ -294,6 +300,10 @@ impl Workspace {
             argmax_out: alloc(head_rows * 4)?,
             dump: None,
             graphs: Default::default(),
+            side: Stream::new()?,
+            fork: Event::new()?,
+            join: Event::new()?,
+
             _buffers: buffers,
         })
     }
@@ -316,6 +326,35 @@ const MAX_GRAPHS: usize = 64;
 fn graphs_on(ws: &Workspace) -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("QUENCH6K_M5_GRAPHS").map_or(true, |v| v != "0")) && !prof::on() && ws.dump.is_none()
+}
+
+/// Fused small kernels (write + read, router + plan, combine + norm, activation and MXFP8 in the GEMM
+/// epilogues): the same bits as the separate kernels. QUENCH6K_M5_FUSE=0 runs the separate ones (A/B).
+/// The shared expert on the side stream (QUENCH6K_M5_OVERLAP=0: in line); never while profiling per op.
+fn overlap_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("QUENCH6K_M5_OVERLAP").map_or(true, |v| v != "0")) && !prof::on()
+}
+
+fn fuse_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("QUENCH6K_M5_FUSE").map_or(true, |v| v != "0"))
+}
+
+/// [`lin`] then the dense FFN activation in place (FP32): fused into the skinny GEMM's epilogue for few rows.
+#[allow(clippy::too_many_arguments)]
+fn lin_act(f8: &F8Map, s: &Stream, ws: &Workspace, x: u64, ldx: usize, w: u64, y: u64, ldy: usize, m: usize, n: usize, kk: usize, c: f32) -> Result<()> {
+    if fuse_on() && m <= SKINNY_ROWS && kk.is_multiple_of(64) {
+        if let Some(&e) = f8.get(&w) {
+            if kk.is_multiple_of(128) && m * (kk + 8) * 4 <= 52 * 1024 {
+                return m5::skinny8_act(s, x, ldx, w, e, n, kk, y, ldy, m, ws.split, c);
+            }
+        } else {
+            return m5::skinny_act(s, x, ldx, w, n, kk, y, ldy, m, ws.split, c);
+        }
+    }
+    lin(f8, s, ws, x, ldx, w, y, ldy, m, n, kk)?;
+    m5::act(s, y, ldy, m, n, c, 0, ldy, y)
 }
 
 /// Y [m, n] (FP32) = X [m, kk] (FP32) . W [n, kk]^T (BF16): X split into hi + lo BF16 (two GEMMs, about 16
@@ -393,6 +432,7 @@ impl Model {
         let d = m5::D;
         let eps = cfg.eps;
         let dpos = ws.tok;
+        let fuse = fuse_on();
         op!(s, "embed", m5::embed(s, ws.tok + 4, t, self.embed, ws.streams))?;
         if images {
             let img = st.images.as_ref().expect("image rows prepared");
@@ -403,13 +443,27 @@ impl Model {
                 Some((_, _, Ffn::Moe(m))) => Some(m.as_ref()),
                 _ => None,
             };
-            op!(s, "read", {
+            // Fused: the previous write ran this block's reads.
+            if !fuse || bi == 0 { op!(s, "read", {
                 m5::read(s, ws.streams, t, &b.att_read.fac, b.att_read.norm, eps, 0, ws.a_f)?;
                 if let Some(m) = moe {
                     m5::read(s, ws.streams, t, &m.shortcut.fac, m.shortcut.norm, eps, 0, ws.u_f)?;
                 }
                 Ok::<(), anyhow::Error>(())
-            })?;
+            })?; }
+            // The reads after block bi's last write: the next block's inputs, or the readout.
+            let next_reads = |bi: usize| -> Vec<m5::ReadTo> {
+                match self.blocks.get(bi + 1) {
+                    Some(nb) => {
+                        let mut v = vec![m5::ReadTo { fac: &nb.att_read.fac, norm: nb.att_read.norm, out_f: ws.a_f }];
+                        if let Some((_, _, Ffn::Moe(m))) = &nb.ffn {
+                            v.push(m5::ReadTo { fac: &m.shortcut.fac, norm: m.shortcut.norm, out_f: ws.u_f });
+                        }
+                        v
+                    }
+                    None => vec![m5::ReadTo { fac: &self.readout.fac, norm: self.readout.norm, out_f: ws.hf }],
+                }
+            };
 
             match &b.mixer {
                 Mixer::Gdp(g) => {
@@ -468,37 +522,78 @@ impl Model {
                     op!(s, "dsa.wo", lin(&self.f8, s, ws, ws.att, aw, a.wo, ws.y, d, t, d, aw))?;
                 }
             }
-            op!(s, "write", m5::write(s, ws.streams, t, &b.att_write.ret, &b.att_write.w, ws.y, 0, d))?;
+            if fuse {
+                let reads = match &b.ffn {
+                    Some((rd, _, _)) => vec![m5::ReadTo { fac: &rd.fac, norm: rd.norm, out_f: ws.f_f }],
+                    None => next_reads(bi),
+                };
+                op!(s, "write", m5::write_read(s, ws.streams, t, &b.att_write.ret, &b.att_write.w, ws.y, 0, d, &reads, eps))?;
+            } else {
+                op!(s, "write", m5::write(s, ws.streams, t, &b.att_write.ret, &b.att_write.w, ws.y, 0, d))?;
+            }
             if let Some((rd, wr, ffn)) = &b.ffn {
-                op!(s, "read", m5::read(s, ws.streams, t, &rd.fac, rd.norm, eps, 0, ws.f_f))?;
+                if !fuse {
+                    op!(s, "read", m5::read(s, ws.streams, t, &rd.fac, rd.norm, eps, 0, ws.f_f))?;
+                }
                 match ffn {
                     Ffn::Dense(dn) => {
                         let h = cfg.hidden;
                         op!(s, "dense", {
-                            lin(&self.f8, s, ws, ws.f_f, d, dn.w1, ws.h, h, t, h, d)?;
-                            m5::act(s, ws.h, h, t, h, cfg.clamp, 0, h, ws.h)?;
+                            lin_act(&self.f8, s, ws, ws.f_f, d, dn.w1, ws.h, h, t, h, d, cfg.clamp)?;
                             lin(&self.f8, s, ws, ws.h, h, dn.w2, ws.y, d, t, d, h)
                         })?;
-                        op!(s, "write", m5::write(s, ws.streams, t, &wr.ret, &wr.w, ws.y, 0, d))?;
+                        if fuse {
+                            op!(s, "write", m5::write_read(s, ws.streams, t, &wr.ret, &wr.w, ws.y, 0, d, &next_reads(bi), eps))?;
+                        } else {
+                            op!(s, "write", m5::write(s, ws.streams, t, &wr.ret, &wr.w, ws.y, 0, d))?;
+                        }
                     }
                     Ffn::Moe(m) => {
                         let (lat, eh, ke) = (m5::LAT, m5::EH, m5::KE);
-                        op!(s, "moe.router", m5::router(s, ws.u_f, d, m.gate, m.bias, cfg.routed_scale, t, ws.ids, ws.wts, ws.router_sk))?;
+                        // The shared expert (on the FFN read) beside the routed path.
+                        // Only while every GEMM of both paths is a skinny one: the others share the split scratch.
+                        let skinny_fits = |kk: usize| t <= SKINNY_ROWS && t * (kk + 8) * 4 <= 52 * 1024;
+                        let overlap = overlap_on() && skinny_fits(d) && skinny_fits(eh) && skinny_fits(lat);
+                        let shared = |s: &Stream| -> Result<()> {
+                            op!(s, "moe.shared", {
+                                lin_act(&self.f8, s, ws, ws.f_f, d, m.sh1, ws.h, eh, t, eh, d, cfg.clamp)?;
+                                lin(&self.f8, s, ws, ws.h, eh, m.sh2, ws.y2, d, t, d, eh)
+                            })
+                        };
+                        if overlap {
+                            ws.fork.record(s)?;
+                            ws.side.wait(&ws.fork)?;
+                            shared(&ws.side)?;
+                            ws.join.record(&ws.side)?;
+                        }
                         // The plan before the down projection: the expert kernels read it before their PDL wait.
-                        op!(s, "moe.plan", m5::moe_plan(s, ws.ids, t, ws.offsets, ws.pair_tok, ws.pair_of))?;
+                        // (Not on a side stream: a captured PDL launch turns every incoming edge, the join's
+                        // too, into a programmatic one, and fc1 reads the plan before its wait.)
+                        if fuse {
+                            op!(s, "moe.router", m5::router_plan(s, ws.u_f, d, m.gate, m.bias, cfg.routed_scale, t, ws.ids, ws.wts, ws.router_sk, ws.offsets, ws.pair_tok, ws.pair_of))?;
+                        } else {
+                            op!(s, "moe.router", m5::router(s, ws.u_f, d, m.gate, m.bias, cfg.routed_scale, t, ws.ids, ws.wts, ws.router_sk))?;
+                            op!(s, "moe.plan", m5::moe_plan(s, ws.ids, t, ws.offsets, ws.pair_tok, ws.pair_of))?;
+                        }
+                        // Few tokens: the kernels over the active experts only (the same bits). Fused, the fc1
+                        // kernel quantizes its input and output rows (MXFP8) itself.
+                        let gemv = t <= SKINNY_ROWS;
+                        let mx_fused = fuse && gemv;
                         op!(s, "moe.down", {
                             lin(&self.f8, s, ws, ws.u_f, d, m.down, ws.lat, lat, t, lat, d)?;
-                            m5::mxfp8_rows(s, ws.lat, lat, t, lat, ws.lat, lat)
+                            if mx_fused { Ok(()) } else { m5::mxfp8_rows(s, ws.lat, lat, t, lat, ws.lat, lat) }
                         })?;
-                        // Few tokens: the kernels over the active experts only (the same bits).
-                        let gemv = t <= SKINNY_ROWS;
-                        op!(s, "moe.fc1", if gemv {
+                        op!(s, "moe.fc1", if mx_fused {
+                            m5::expert_gemv_fc1_mx(s, ws.lat, lat, ws.pair_tok, ws.offsets, t * ke, m.w1c, m.w1s, eh, lat, cfg.clamp, ws.eh, eh)
+                        } else if gemv {
                             m5::expert_gemv(s, true, ws.lat, lat, ws.pair_tok, ws.offsets, t * ke, m.w1c, m.w1s, eh, lat, cfg.clamp, ws.eh, eh)
                         } else {
                             m5::expert_gemm(s, true, ws.lat, lat, ws.pair_tok, ws.offsets, t * ke, m.w1c, m.w1s, eh, lat, cfg.clamp, ws.eh, eh)
                         })?;
                         op!(s, "moe.fc2", {
-                            m5::mxfp8_rows(s, ws.eh, eh, t * ke, eh, ws.eh, eh)?;
+                            if !mx_fused {
+                                m5::mxfp8_rows(s, ws.eh, eh, t * ke, eh, ws.eh, eh)?;
+                            }
                             if gemv {
                                 m5::expert_gemv(s, false, ws.eh, eh, 0, ws.offsets, t * ke, m.w2c, m.w2s, lat, eh, cfg.clamp, ws.ey, lat)
                             } else {
@@ -506,17 +601,26 @@ impl Model {
                             }
                         })?;
                         op!(s, "moe.up", {
-                            m5::moe_combine(s, ws.ey, lat, ws.pair_of, ws.wts, t, ws.acc, lat)?;
-                            m5::rmsnorm(s, ws.acc, lat, t, lat, m.norm, eps, 0, lat, ws.acc_f)?;
+                            if fuse {
+                                m5::combine_norm(s, ws.ey, lat, ws.pair_of, ws.wts, t, m.norm, eps, ws.acc_f, lat)?;
+                            } else {
+                                m5::moe_combine(s, ws.ey, lat, ws.pair_of, ws.wts, t, ws.acc, lat)?;
+                                m5::rmsnorm(s, ws.acc, lat, t, lat, m.norm, eps, 0, lat, ws.acc_f)?;
+                            }
                             lin(&self.f8, s, ws, ws.acc_f, lat, m.up, ws.y, d, t, d, lat)
                         })?;
-                        // Shared expert on the FFN read.
-                        op!(s, "moe.shared", {
-                            lin(&self.f8, s, ws, ws.f_f, d, m.sh1, ws.h, eh, t, eh, d)?;
-                            m5::act(s, ws.h, eh, t, eh, cfg.clamp, 0, eh, ws.h)?;
-                            lin(&self.f8, s, ws, ws.h, eh, m.sh2, ws.y2, d, t, d, eh)
-                        })?;
-                        op!(s, "write", m5::write(s, ws.streams, t, &wr.ret, &wr.w, ws.y, ws.y2, d))?;
+                        // Safe with PDL: the join edge becomes programmatic in the capture, and the write
+                        // reads y2 only after its wait (which covers every programmatic predecessor).
+                        if overlap {
+                            s.wait(&ws.join)?;
+                        } else {
+                            shared(s)?;
+                        }
+                        if fuse {
+                            op!(s, "write", m5::write_read(s, ws.streams, t, &wr.ret, &wr.w, ws.y, ws.y2, d, &next_reads(bi), eps))?;
+                        } else {
+                            op!(s, "write", m5::write(s, ws.streams, t, &wr.ret, &wr.w, ws.y, ws.y2, d))?;
+                        }
                     }
                 }
             }
@@ -524,7 +628,9 @@ impl Model {
                 dump_streams(s, ws, t, dir, bi)?;
             }
         }
-        op!(s, "read", m5::read(s, ws.streams, t, &self.readout.fac, self.readout.norm, eps, 0, ws.hf))?;
+        if !fuse {
+            op!(s, "read", m5::read(s, ws.streams, t, &self.readout.fac, self.readout.norm, eps, 0, ws.hf))?;
+        }
         Ok(())
     }
 
