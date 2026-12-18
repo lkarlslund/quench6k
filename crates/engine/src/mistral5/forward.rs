@@ -29,6 +29,8 @@ pub struct State {
     /// Per block: (KV codes [cap, KV_ROW], KV scales [cap, 4], indexer key codes [cap, ID], indexer key scales [cap]).
     kv: Vec<Option<(u64, u64, u64, u64)>>,
     gdp_bytes: Vec<(u64, usize)>,
+    /// Image embeddings for the sequence's `[IMG]` tokens (spliced in after the token embedding).
+    pub images: Option<super::vision::ImageRows>,
     _buffers: Vec<DeviceBuffer>,
 }
 
@@ -68,7 +70,7 @@ impl State {
             }
         }
         s.synchronize()?;
-        Ok(Self { pos: 0, cap, gdp, kv, gdp_bytes, _buffers: buffers })
+        Ok(Self { pos: 0, cap, gdp, kv, gdp_bytes, images: None, _buffers: buffers })
     }
 
     /// Back to an empty sequence.
@@ -249,6 +251,9 @@ impl Model {
         let pos = st.pos;
         s.upload_to(ws.tok, tokens)?;
         m5::embed(s, ws.tok, t, self.embed, ws.streams)?;
+        if let Some(img) = &st.images {
+            img.splice(s, ws.streams, pos, t)?;
+        }
         for (bi, b) in self.blocks.iter().enumerate() {
             let moe = match &b.ffn {
                 Some((_, _, Ffn::Moe(m))) => Some(m.as_ref()),
