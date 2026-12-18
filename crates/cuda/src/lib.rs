@@ -1259,6 +1259,7 @@ pub mod flint;
 pub mod hy4;
 pub mod inkling;
 pub mod kernels;
+pub mod mistral5;
 pub mod nemotron;
 
 /// Runtime kernel variants (dev/KBENCH.md): tuning keys that kernel launchers read when they launch

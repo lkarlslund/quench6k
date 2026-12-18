@@ -13,6 +13,7 @@ pub mod hy4;
 pub mod inkling;
 pub mod inspect;
 pub mod loader;
+pub mod mistral5;
 pub mod model;
 pub mod nemotron;
 pub mod oracle;

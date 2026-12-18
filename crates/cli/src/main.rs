@@ -5,6 +5,7 @@ mod flint;
 mod hy4;
 mod inkling;
 mod inkling_batch;
+mod mistral5;
 mod nemotron;
 mod gpumon;
 mod kbench;
@@ -564,6 +565,9 @@ enum Command {
     /// Inkling 2 (inkling2_loop) commands.
     #[command(subcommand)]
     Inkling(inkling::InklingCmd),
+    /// Mistral 5 Nano (consolidated NemoChonk checkpoint) commands.
+    #[command(subcommand)]
+    Mistral5(mistral5::Mistral5Cmd),
     /// Nemotron-H (nemotron_h: Nemotron 3 Super, Munin 2.0) commands.
     #[command(subcommand)]
     Nemotron(nemotron::NemotronCmd),
@@ -994,6 +998,7 @@ fn main() -> Result<()> {
         Command::Flint(cmd) => flint::run(cmd)?,
         Command::Hy4(cmd) => hy4::run(cmd)?,
         Command::Inkling(cmd) => inkling::run(cmd)?,
+        Command::Mistral5(cmd) => mistral5::run(cmd)?,
         Command::Nemotron(cmd) => nemotron::run(cmd)?,
         Command::LongctxCheck { model, context, seqs, steps, positions } => longctx::run(&model, context, &seqs, steps, &positions)?,
         Command::Gate {

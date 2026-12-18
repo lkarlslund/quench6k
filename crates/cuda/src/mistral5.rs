@@ -1,0 +1,305 @@
+//! Launchers for the Mistral 5 Nano kernels (`kernels/mistral5.cu`): the wide residual, the gated DeltaProduct
+//! mixer (exact sequential recurrence), the sparse MQA attention with its indexer and exact top-k selection, the
+//! latent MoE (FP32 router, MXFP4 experts with MXFP8 activations) and helpers. Pointers are raw device
+//! addresses (0 for an absent optional input or output); every launch is asynchronous on the given stream.
+//!
+//! Every result row depends only on its own inputs and its sequence's state, never on the other rows of the
+//! launch, and every sum runs in a fixed order: results are deterministic and independent of the chunking.
+
+use std::ffi::{c_int, c_long, c_void};
+
+use anyhow::Result;
+
+use crate::{Stream, check};
+
+/// Model width.
+pub const D: usize = 3072;
+/// GDP: heads, q/k head dim, v head dim, Householder steps, conv taps.
+pub const GH: usize = 24;
+pub const GK: usize = 128;
+pub const GV: usize = 64;
+pub const GNH: usize = 3;
+pub const GTAPS: usize = 4;
+/// GDP widths: q, k (all Householder steps), v, the convolved [q | k | v], the gate z.
+pub const GQ: usize = GH * GK;
+pub const GKW: usize = GH * GNH * GK;
+pub const GVW: usize = GH * GNH * GV;
+pub const GCONV: usize = GQ + GKW + GVW;
+pub const GZ: usize = GH * GV;
+/// GDP fused projection [q | k | v | z | decay | beta] and its column offsets.
+pub const G_Z_COL: usize = GCONV;
+pub const G_DECAY_COL: usize = G_Z_COL + GZ;
+pub const G_BETA_COL: usize = G_DECAY_COL + GH;
+pub const G_PROJ: usize = G_BETA_COL + GH * GNH;
+/// Sparse MQA: query heads, head dim; the indexer's heads and head dim; keys per query.
+pub const AH: usize = 16;
+pub const AD: usize = 256;
+pub const IH: usize = 4;
+pub const ID: usize = 128;
+/// DSA fused projection [q | k | v | indexer k | indexer weights] and its column offsets.
+pub const A_K_COL: usize = AH * AD;
+pub const A_V_COL: usize = A_K_COL + AD;
+pub const A_IK_COL: usize = A_V_COL + AD;
+pub const A_IW_COL: usize = A_IK_COL + ID;
+pub const A_PROJ: usize = A_IW_COL + IH;
+/// KV cache row: K then V E4M3 codes (2 x 256 bytes), with 4 FP32 scales (one per 128 values).
+pub const KV_ROW: usize = 2 * AD;
+pub const KV_SCALES: usize = 4;
+/// MoE: experts, experts per token, latent width, expert hidden width.
+pub const NE: usize = 512;
+pub const KE: usize = 10;
+pub const LAT: usize = 768;
+pub const EH: usize = 4096;
+
+pub mod ffi {
+    use super::*;
+    use crate::ffi::{Error, Stream};
+
+    unsafe extern "C" {
+        pub fn quench6k_m5_embed(tokens: *const i32, t: c_int, table: *const c_void, s: *mut f32, st: Stream) -> Error;
+        pub fn quench6k_m5_read(s: *const f32, t: c_int, fac: *const f32, w: *const f32, eps: f32, out: *mut c_void, out_f: *mut f32, st: Stream) -> Error;
+        pub fn quench6k_m5_write(s: *mut f32, t: c_int, ret: *const f32, wr: *const f32, u1: *const f32, u2: *const f32, ldu: c_int, st: Stream) -> Error;
+        pub fn quench6k_m5_rmsnorm(x: *const f32, ldx: c_int, rows: c_int, n: c_int, w: *const f32, eps: f32, out: *mut c_void, ldo: c_int, out_f: *mut f32, st: Stream) -> Error;
+        pub fn quench6k_m5_layernorm(x: *const f32, ldx: c_int, rows: c_int, n: c_int, w: *const f32, b: *const f32, eps: f32, out: *mut c_void, ldo: c_int, out_f: *mut f32, st: Stream) -> Error;
+        pub fn quench6k_m5_act(x: *const f32, ldx: c_int, rows: c_int, n: c_int, c: f32, out: *mut c_void, ldo: c_int, out_f: *mut f32, st: Stream) -> Error;
+        pub fn quench6k_m5_mxfp8_rows(x: *const f32, ldx: c_int, rows: c_int, n: c_int, out: *mut f32, ldo: c_int, st: Stream) -> Error;
+        pub fn quench6k_m5_fp8_group(x: *const f32, ldx: c_int, rows: c_int, n: c_int, codes: *mut u8, ldc: c_int, scales: *mut f32, lds: c_int, st: Stream) -> Error;
+        pub fn quench6k_m5_gdp_conv(proj: *const f32, ld: c_int, t: c_int, w: *const f32, state: *mut f32, out: *mut f32, st: Stream) -> Error;
+        pub fn quench6k_m5_gdp_scan(conv: *const f32, proj: *const f32, ld: c_int, dcol: c_int, bcol: c_int, a_log: *const f32, dt_bias: *const f32, state: *mut f32, t: c_int, out: *mut f32, ldo: c_int, st: Stream) -> Error;
+        pub fn quench6k_m5_gdp_gated_norm(o: *const f32, ldo: c_int, z: *const f32, ldz: c_int, w: *const f32, eps: f32, t: c_int, out: *mut c_void, out_f: *mut f32, st: Stream) -> Error;
+        pub fn quench6k_m5_index_scores(qc: *const u8, qs: *const f32, proj: *const f32, ld: c_int, wcol: c_int, kc: *const u8, ks: *const f32, pos0: c_int, t: c_int, topk: c_int, scores: *mut f32, lds: c_long, st: Stream) -> Error;
+        pub fn quench6k_m5_select(scores: *const f32, lds: c_long, pos0: c_int, t: c_int, k: c_int, sel: *mut i32, count: *mut i32, st: Stream) -> Error;
+        pub fn quench6k_m5_attention(proj: *const f32, ld: c_int, qcol: c_int, kv: *const u8, kvs: *const f32, sel: *const i32, count: *const i32, k: c_int, t: c_int, out: *mut f32, ldo: c_int, st: Stream) -> Error;
+        pub fn quench6k_m5_router(u: *const f32, ldu: c_int, gate: *const c_void, bias: *const f32, rscale: f32, t: c_int, ids: *mut i32, wts: *mut f32, st: Stream) -> Error;
+        pub fn quench6k_m5_moe_plan(ids: *const i32, t: c_int, offsets: *mut i32, pair_tok: *mut i32, pair_of: *mut i32, st: Stream) -> Error;
+        pub fn quench6k_m5_expert_gemm(mode: c_int, x: *const f32, ldx: c_int, pair_tok: *const i32, offsets: *const i32, wc: *const u8, ws: *const u8, n: c_int, k: c_int, clamp_c: f32, y: *mut f32, ldy: c_int, st: Stream) -> Error;
+        pub fn quench6k_m5_moe_combine(y: *const f32, ldy: c_int, pair_of: *const i32, wts: *const f32, t: c_int, acc: *mut f32, lda: c_int, st: Stream) -> Error;
+        pub fn quench6k_m5_split(x: *const f32, ldx: c_int, rows: c_int, n: c_int, hi: *mut c_void, lo: *mut c_void, ldo: c_int, st: Stream) -> Error;
+        pub fn quench6k_m5_mxfp4_decode(wc: *const u8, ws: *const u8, n: c_int, k: c_int, out: *mut f32, st: Stream) -> Error;
+    }
+}
+
+fn p(a: u64) -> *const c_void {
+    a as *const c_void
+}
+fn pm(a: u64) -> *mut c_void {
+    a as *mut c_void
+}
+fn f(a: u64) -> *const f32 {
+    a as *const f32
+}
+fn fm(a: u64) -> *mut f32 {
+    a as *mut f32
+}
+fn i(a: u64) -> *const i32 {
+    a as *const i32
+}
+fn im(a: u64) -> *mut i32 {
+    a as *mut i32
+}
+fn b(a: u64) -> *const u8 {
+    a as *const u8
+}
+fn bm(a: u64) -> *mut u8 {
+    a as *mut u8
+}
+fn n(v: usize) -> c_int {
+    v as c_int
+}
+
+macro_rules! go {
+    ($name:literal, $call:expr) => {
+        check(unsafe { $call }, $name)
+    };
+}
+
+/// Streams S [t, 3, D] (FP32) = the embedding rows of `tokens` (device i32 [t]; table BF16 [vocab, D]).
+pub fn embed(s: &Stream, tokens: u64, t: usize, table: u64, streams: u64) -> Result<()> {
+    go!("m5_embed", ffi::quench6k_m5_embed(i(tokens), n(t), p(table), fm(streams), s.raw()))
+}
+
+/// Wide-residual read: RMSNorm(sum_i fac_i S_i) * w -> BF16 `out` [t, D] (and FP32 `out_f` when non-zero).
+pub fn read(s: &Stream, streams: u64, t: usize, fac: &[f32; 3], w: u64, eps: f32, out: u64, out_f: u64) -> Result<()> {
+    go!("m5_read", ffi::quench6k_m5_read(f(streams), n(t), fac.as_ptr(), f(w), eps, pm(out), fm(out_f), s.raw()))
+}
+
+/// Wide-residual write: S_i = S_i ret_i + w_i (u1 + u2) (u2 optional), updates FP32 rows of stride `ldu`.
+pub fn write(s: &Stream, streams: u64, t: usize, ret: &[f32; 3], w: &[f32; 3], u1: u64, u2: u64, ldu: usize) -> Result<()> {
+    go!("m5_write", ffi::quench6k_m5_write(fm(streams), n(t), ret.as_ptr(), w.as_ptr(), f(u1), f(u2), n(ldu), s.raw()))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn rmsnorm(s: &Stream, x: u64, ldx: usize, rows: usize, cols: usize, w: u64, eps: f32, out: u64, ldo: usize, out_f: u64) -> Result<()> {
+    go!("m5_rmsnorm", ffi::quench6k_m5_rmsnorm(f(x), n(ldx), n(rows), n(cols), f(w), eps, pm(out), n(ldo), fm(out_f), s.raw()))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn layernorm(s: &Stream, x: u64, ldx: usize, rows: usize, cols: usize, w: u64, bias: u64, eps: f32, out: u64, ldo: usize, out_f: u64) -> Result<()> {
+    go!(
+        "m5_layernorm",
+        ffi::quench6k_m5_layernorm(f(x), n(ldx), n(rows), n(cols), f(w), f(bias), eps, pm(out), n(ldo), fm(out_f), s.raw())
+    )
+}
+
+/// relu(c tanh(x / c))^2 (FP32) -> BF16 `out` and / or FP32 `out_f` (which may be x).
+#[allow(clippy::too_many_arguments)]
+pub fn act(s: &Stream, x: u64, ldx: usize, rows: usize, cols: usize, c: f32, out: u64, ldo: usize, out_f: u64) -> Result<()> {
+    go!("m5_act", ffi::quench6k_m5_act(f(x), n(ldx), n(rows), n(cols), c, pm(out), n(ldo), fm(out_f), s.raw()))
+}
+
+/// Dynamic MXFP8 (power-of-two scale per 32, rounded up; E4M3 RTNE), dequantized to FP32 (in place allowed).
+pub fn mxfp8_rows(s: &Stream, x: u64, ldx: usize, rows: usize, cols: usize, out: u64, ldo: usize) -> Result<()> {
+    go!("m5_mxfp8_rows", ffi::quench6k_m5_mxfp8_rows(f(x), n(ldx), n(rows), n(cols), fm(out), n(ldo), s.raw()))
+}
+
+/// E4M3 codes with one power-of-two scale (rounded up) per 128 values.
+#[allow(clippy::too_many_arguments)]
+pub fn fp8_group(s: &Stream, x: u64, ldx: usize, rows: usize, cols: usize, codes: u64, ldc: usize, scales: u64, lds: usize) -> Result<()> {
+    go!(
+        "m5_fp8_group",
+        ffi::quench6k_m5_fp8_group(f(x), n(ldx), n(rows), n(cols), bm(codes), n(ldc), fm(scales), n(lds), s.raw())
+    )
+}
+
+/// GDP causal conv + SiLU over [q | k | v] (columns 0 .. GCONV of `proj`); state FP32 [3, GCONV] updated.
+pub fn gdp_conv(s: &Stream, proj: u64, ld: usize, t: usize, w: u64, state: u64, out: u64) -> Result<()> {
+    go!("m5_gdp_conv", ffi::quench6k_m5_gdp_conv(f(proj), n(ld), n(t), f(w), fm(state), fm(out), s.raw()))
+}
+
+/// The exact GDP recurrence over t tokens; state FP32 [GH, GV, GK] updated; out FP32 [t, GH * GV].
+#[allow(clippy::too_many_arguments)]
+pub fn gdp_scan(s: &Stream, conv: u64, proj: u64, ld: usize, a_log: u64, dt_bias: u64, state: u64, t: usize, out: u64, ldo: usize) -> Result<()> {
+    go!(
+        "m5_gdp_scan",
+        ffi::quench6k_m5_gdp_scan(
+            f(conv),
+            f(proj),
+            n(ld),
+            n(G_DECAY_COL),
+            n(G_BETA_COL),
+            f(a_log),
+            f(dt_bias),
+            fm(state),
+            n(t),
+            fm(out),
+            n(ldo),
+            s.raw()
+        )
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn gdp_gated_norm(s: &Stream, o: u64, ldo: usize, z: u64, ldz: usize, w: u64, eps: f32, t: usize, out: u64, out_f: u64) -> Result<()> {
+    go!("m5_gdp_gated_norm", ffi::quench6k_m5_gdp_gated_norm(f(o), n(ldo), f(z), n(ldz), f(w), eps, n(t), pm(out), fm(out_f), s.raw()))
+}
+
+/// Indexer scores of t query rows (positions pos0 ..) over their causal keys; rows with <= topk keys skipped.
+#[allow(clippy::too_many_arguments)]
+pub fn index_scores(
+    s: &Stream,
+    qc: u64,
+    qs: u64,
+    proj: u64,
+    ld: usize,
+    kc: u64,
+    ks: u64,
+    pos0: usize,
+    t: usize,
+    topk: usize,
+    scores: u64,
+    lds: usize,
+) -> Result<()> {
+    go!(
+        "m5_index_scores",
+        ffi::quench6k_m5_index_scores(
+            b(qc),
+            f(qs),
+            f(proj),
+            n(ld),
+            n(A_IW_COL),
+            b(kc),
+            f(ks),
+            n(pos0),
+            n(t),
+            n(topk),
+            fm(scores),
+            lds as c_long,
+            s.raw()
+        )
+    )
+}
+
+/// Per row: the top-k keys by score (ties: lower index) in ascending index order, or all keys when <= k.
+#[allow(clippy::too_many_arguments)]
+pub fn select(s: &Stream, scores: u64, lds: usize, pos0: usize, t: usize, k: usize, sel: u64, count: u64) -> Result<()> {
+    go!("m5_select", ffi::quench6k_m5_select(f(scores), lds as c_long, n(pos0), n(t), n(k), im(sel), im(count), s.raw()))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn attention(s: &Stream, proj: u64, ld: usize, kv: u64, kvs: u64, sel: u64, count: u64, k: usize, t: usize, out: u64, ldo: usize) -> Result<()> {
+    go!(
+        "m5_attention",
+        ffi::quench6k_m5_attention(f(proj), n(ld), 0, b(kv), f(kvs), i(sel), i(count), n(k), n(t), fm(out), n(ldo), s.raw())
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn router(s: &Stream, u: u64, ldu: usize, gate: u64, bias: u64, rscale: f32, t: usize, ids: u64, wts: u64) -> Result<()> {
+    go!("m5_router", ffi::quench6k_m5_router(f(u), n(ldu), p(gate), f(bias), rscale, n(t), im(ids), fm(wts), s.raw()))
+}
+
+pub fn moe_plan(s: &Stream, ids: u64, t: usize, offsets: u64, pair_tok: u64, pair_of: u64) -> Result<()> {
+    go!("m5_moe_plan", ffi::quench6k_m5_moe_plan(i(ids), n(t), im(offsets), im(pair_tok), im(pair_of), s.raw()))
+}
+
+/// Grouped MXFP4 expert GEMM. fc1 (`fc1` true): rows of x by pair_tok, output rounded to BF16 then
+/// relu(c tanh(y / c))^2; fc2: rows of x by pair, plain FP32.
+#[allow(clippy::too_many_arguments)]
+pub fn expert_gemm(
+    s: &Stream,
+    fc1: bool,
+    x: u64,
+    ldx: usize,
+    pair_tok: u64,
+    offsets: u64,
+    wc: u64,
+    ws: u64,
+    rows: usize,
+    k: usize,
+    clamp_c: f32,
+    y: u64,
+    ldy: usize,
+) -> Result<()> {
+    go!(
+        "m5_expert_gemm",
+        ffi::quench6k_m5_expert_gemm(
+            if fc1 { 0 } else { 1 },
+            f(x),
+            n(ldx),
+            i(pair_tok),
+            i(offsets),
+            b(wc),
+            b(ws),
+            n(rows),
+            n(k),
+            clamp_c,
+            fm(y),
+            n(ldy),
+            s.raw()
+        )
+    )
+}
+
+pub fn moe_combine(s: &Stream, y: u64, ldy: usize, pair_of: u64, wts: u64, t: usize, acc: u64, lda: usize) -> Result<()> {
+    go!("m5_moe_combine", ffi::quench6k_m5_moe_combine(f(y), n(ldy), i(pair_of), f(wts), n(t), fm(acc), n(lda), s.raw()))
+}
+
+/// FP32 rows -> BF16 hi (and lo = BF16(x - hi) when non-zero).
+#[allow(clippy::too_many_arguments)]
+pub fn split(s: &Stream, x: u64, ldx: usize, rows: usize, cols: usize, hi: u64, lo: u64, ldo: usize) -> Result<()> {
+    go!("m5_split", ffi::quench6k_m5_split(f(x), n(ldx), n(rows), n(cols), pm(hi), pm(lo), n(ldo), s.raw()))
+}
+
+pub fn mxfp4_decode(s: &Stream, wc: u64, ws: u64, rows: usize, k: usize, out: u64) -> Result<()> {
+    go!("m5_mxfp4_decode", ffi::quench6k_m5_mxfp4_decode(b(wc), b(ws), n(rows), n(k), fm(out), s.raw()))
+}
