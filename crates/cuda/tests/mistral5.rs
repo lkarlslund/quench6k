@@ -1186,3 +1186,150 @@ fn fused_kernels_match_separate() {
         assert_eq!(dl(&dx2, t * lat), x.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
     }
 }
+
+/// The MTP layer's kernels: attention over a BF16 KV cache (the per-row, split and tiled paths give the same
+/// bits, and match an FP64 CPU attention), the GDP state records of a verification step (each the state a
+/// sequence of one-row steps reaches, bit for bit), token / image-row embedding, BF16 row stores and the
+/// three-way add.
+#[test]
+fn mtp_kernels_match_cpu_and_decode() {
+    quench6k_cuda::set_device(0).unwrap();
+    let s = Stream::new().unwrap();
+    let mut rng = Rng(0x2468_ace0_1357_9bdf);
+    let bf = |b: u16| f32::from_bits((b as u32) << 16);
+
+    // BF16 attention.
+    let (ah, ad, k) = (m5::AH, m5::AD, 2048usize);
+    let nkeys = 6000usize;
+    let ld = m5::A_PROJ;
+    let t = 45usize;
+    let counts: Vec<usize> = (0..t).map(|r| [1, 2, 15, 16, 17, 33, 700, 2047, 2048][r % 9]).collect();
+    let proj: Vec<f32> = rng.vec(t * ld).iter().map(|x| x * 4.0).collect();
+    let kv: Vec<u16> = (0..nkeys * 2 * ad).map(|_| half_bits(rng.next() * 3.0)).collect();
+    let mut sel = vec![0i32; t * k];
+    for (r, &c) in counts.iter().enumerate() {
+        let start = (r * 97) % (nkeys - k);
+        for i in 0..c {
+            sel[r * k + i] = (start + (i * 1031) % c) as i32;
+        }
+    }
+    let cnt: Vec<i32> = counts.iter().map(|&c| c as i32).collect();
+    let (dp, dkv, dsel, dcnt) = (upload(&s, &proj), upload(&s, &kv), upload(&s, &sel), upload(&s, &cnt));
+    let part = zeroed(m5::attention_part_bytes(k));
+    let run = |rows: usize, part: u64| -> Vec<u32> {
+        let o = zeroed(rows * ah * ad * 4);
+        m5::attention16(&s, dp.addr(), ld, dkv.addr(), dsel.addr(), dcnt.addr(), k, rows, o.addr(), ah * ad, part).unwrap();
+        s.download::<u32>(o.addr(), rows * ah * ad).unwrap()
+    };
+    let rows_path = run(t, 0);
+    let tiled = run(t, part.addr());
+    assert_eq!(rows_path, tiled, "BF16 attention: tiled vs per-row bits");
+    let few = m5::ATT_PART_ROWS;
+    assert_eq!(&rows_path[..few * ah * ad], &run(few, part.addr())[..], "BF16 attention: split vs per-row bits");
+    let mut worst = 0f64;
+    for r in 0..t {
+        let keys = &sel[r * k..r * k + counts[r]];
+        for h in 0..ah {
+            let q: Vec<f64> = (0..ad).map(|d| proj[r * ld + h * ad + d] as f64 / 16.0).collect();
+            let sc: Vec<f64> = keys.iter().map(|&j| (0..ad).map(|d| q[d] * bf(kv[j as usize * 2 * ad + d]) as f64).sum()).collect();
+            let m = sc.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+            let p: Vec<f64> = sc.iter().map(|x| (x - m).exp()).collect();
+            let l: f64 = p.iter().sum();
+            let o: Vec<f64> =
+                (0..ad).map(|d| keys.iter().zip(&p).map(|(&j, &pp)| pp * bf(kv[j as usize * 2 * ad + ad + d]) as f64).sum::<f64>() / l).collect();
+            let big = o.iter().fold(0f64, |a, v| a.max(v.abs()));
+            for d in 0..ad {
+                worst = worst.max((f32::from_bits(rows_path[r * ah * ad + h * ad + d]) as f64 - o[d]).abs() / big);
+            }
+        }
+    }
+    assert!(worst < 1e-4, "BF16 attention vs CPU: worst error {worst:e} of the largest output");
+
+    // GDP records: a 4-row step from a warmed-up state records the states after rows 0, 1, 2; one-row steps
+    // from the same state reach them.
+    let gl = m5::G_PROJ;
+    let (sb, cb) = (m5::GH * m5::GV * m5::GK, 3 * m5::GCONV);
+    let w: Vec<f32> = rng.vec(m5::GCONV * 4).iter().map(|x| x * 0.8).collect();
+    let a_log: Vec<f32> = rng.vec(m5::GH).iter().map(|x| x * 0.5).collect();
+    let dt_bias: Vec<f32> = rng.vec(m5::GH);
+    let (dw, da, db) = (upload(&s, &w), upload(&s, &a_log), upload(&s, &dt_bias));
+    let warm: Vec<f32> = rng.vec(9 * gl).iter().map(|x| x * 2.0).collect();
+    let step: Vec<f32> = rng.vec(4 * gl).iter().map(|x| x * 2.0).collect();
+    let state = zeroed(sb * 4);
+    let conv_state = zeroed(cb * 4);
+    let conv = zeroed(9 * m5::GCONV * 4);
+    let out = zeroed(9 * m5::GZ * 4);
+    let dwarm = upload(&s, &warm);
+    m5::gdp_conv(&s, dwarm.addr(), gl, 9, dw.addr(), conv_state.addr(), conv.addr()).unwrap();
+    m5::gdp_scan(&s, conv.addr(), dwarm.addr(), gl, da.addr(), db.addr(), state.addr(), 9, out.addr(), m5::GZ).unwrap();
+    let s0 = s.download::<f32>(state.addr(), sb).unwrap();
+    let c0 = s.download::<f32>(conv_state.addr(), cb).unwrap();
+    // The step with records (row stride: one state + one conv state).
+    let rec_ld = sb + cb;
+    let rec = zeroed(3 * rec_ld * 4);
+    let dstep = upload(&s, &step);
+    let (st4, cs4) = (upload(&s, &s0), upload(&s, &c0));
+    m5::gdp_conv_rec(&s, dstep.addr(), gl, 4, dw.addr(), cs4.addr(), conv.addr(), rec.addr() + (sb * 4) as u64, rec_ld).unwrap();
+    m5::gdp_scan_rec(&s, conv.addr(), dstep.addr(), gl, da.addr(), db.addr(), st4.addr(), 4, out.addr(), m5::GZ, rec.addr(), rec_ld).unwrap();
+    let recs = s.download::<u32>(rec.addr(), 3 * rec_ld).unwrap();
+    let out4 = s.download::<u32>(out.addr(), 4 * m5::GZ).unwrap();
+    let final4 = s.download::<u32>(st4.addr(), sb).unwrap();
+    // One row at a time.
+    let (st1, cs1) = (upload(&s, &s0), upload(&s, &c0));
+    let dstep1 = upload(&s, &step);
+    for r in 0..4 {
+        let p = dstep1.addr() + (r * gl * 4) as u64;
+        m5::gdp_conv(&s, p, gl, 1, dw.addr(), cs1.addr(), conv.addr()).unwrap();
+        m5::gdp_scan(&s, conv.addr(), p, gl, da.addr(), db.addr(), st1.addr(), 1, out.addr(), m5::GZ).unwrap();
+        assert_eq!(s.download::<u32>(out.addr(), m5::GZ).unwrap(), &out4[r * m5::GZ..(r + 1) * m5::GZ], "GDP output row {r}");
+        let st = s.download::<u32>(st1.addr(), sb).unwrap();
+        let cs = s.download::<u32>(cs1.addr(), cb).unwrap();
+        if r < 3 {
+            assert_eq!(&recs[r * rec_ld..r * rec_ld + sb], &st[..], "GDP state record {r}");
+            assert_eq!(&recs[r * rec_ld + sb..(r + 1) * rec_ld], &cs[..], "GDP conv record {r}");
+        } else {
+            assert_eq!(st, final4, "GDP state after the step");
+        }
+    }
+
+    // Embedding rows (row 1 and 3 from the image embeddings).
+    let (vocab, d) = (50usize, m5::D);
+    let table: Vec<u16> = (0..vocab * d).map(|_| half_bits(rng.next())).collect();
+    let emb = rng.vec(4 * d);
+    let tokens = [7i32, 10, 49, 10, 0];
+    let img = [-1i32, 2, -1, 0, -1];
+    let (dt, dtab, dimg, demb) = (upload(&s, &tokens), upload(&s, &table), upload(&s, &img), upload(&s, &emb));
+    let e = zeroed(5 * d * 4);
+    m5::embed_rows(&s, dt.addr(), 5, dtab.addr(), dimg.addr(), demb.addr(), e.addr()).unwrap();
+    let got = s.download::<f32>(e.addr(), 5 * d).unwrap();
+    for r in 0..5 {
+        let want: Vec<f32> =
+            if img[r] >= 0 { emb[img[r] as usize * d..(img[r] as usize + 1) * d].to_vec() } else { table[tokens[r] as usize * d..(tokens[r] as usize + 1) * d].iter().map(|&b| bf(b)).collect() };
+        assert_eq!(&got[r * d..(r + 1) * d], &want[..], "embed row {r}");
+    }
+
+    // BF16 rows at a device row offset.
+    let (rows, n, ldx, ldo) = (3usize, 512usize, 600usize, 520usize);
+    let x: Vec<f32> = rng.vec(rows * ldx).iter().map(|v| v * 1e3).collect();
+    let (dx, doff) = (upload(&s, &x), upload(&s, &[5i32]));
+    let o = zeroed((5 + rows) * ldo * 2);
+    m5::bf16_rows(&s, dx.addr(), ldx, rows, n, o.addr(), ldo, doff.addr()).unwrap();
+    let got = s.download::<u16>(o.addr(), (5 + rows) * ldo).unwrap();
+    for r in 0..rows {
+        for c in 0..n {
+            assert_eq!(got[(5 + r) * ldo + c], half_bits(x[r * ldx + c]), "bf16_rows ({r}, {c})");
+        }
+    }
+
+    // (a + b) + c and a + b.
+    let cnt = 10_000usize;
+    let (a, b, c) = (rng.vec(cnt), rng.vec(cnt), rng.vec(cnt));
+    let (da_, db_, dc_) = (upload(&s, &a), upload(&s, &b), upload(&s, &c));
+    let o = zeroed(cnt * 4);
+    m5::add3(&s, da_.addr(), db_.addr(), dc_.addr(), o.addr(), cnt).unwrap();
+    let got = s.download::<f32>(o.addr(), cnt).unwrap();
+    assert!((0..cnt).all(|i| got[i].to_bits() == ((a[i] + b[i]) + c[i]).to_bits()), "add3");
+    m5::add3(&s, da_.addr(), db_.addr(), 0, o.addr(), cnt).unwrap();
+    let got = s.download::<f32>(o.addr(), cnt).unwrap();
+    assert!((0..cnt).all(|i| got[i].to_bits() == (a[i] + b[i]).to_bits()), "add (no c)");
+}

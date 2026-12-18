@@ -577,7 +577,8 @@ fn generate(
     }
     quench6k_engine::mistral5::forward::prof::reset();
     let t1 = Instant::now();
-    let stats = decode(model, &mut st, &ws, s, &mut completion, n, stop, mtp)?;
+    // Drafting stops once the drafts' stated probabilities multiply to under 0.7 (measured best at 2 drafts).
+    let stats = decode_with(model, &mut st, &ws, s, &mut completion, n, stop, mtp, None, 0.7)?;
     let decode = t1.elapsed().as_secs_f64();
     if mtp > 0 {
         eprintln!("{}", stats.line(mtp, completion.len() - 1));
@@ -626,13 +627,6 @@ impl MtpStats {
     }
 }
 
-/// Greedy decode after a prefill whose first token is `completion[0]`, up to `n` tokens or a stop token: plain
-/// steps (`mtp` 0) or verification steps with `mtp` MTP drafts (the same tokens).
-#[allow(clippy::too_many_arguments)]
-fn decode(model: &Model, st: &mut State, ws: &Workspace, s: &quench6k_cuda::Stream, completion: &mut Vec<i32>, n: usize, stop: &[i32], mtp: usize) -> Result<MtpStats> {
-    decode_with(model, st, ws, s, completion, n, stop, mtp, None, 0.0)
-}
-
 /// A token from logits rows `0 .. rows` of `ws.logits`, row r for sequence position `pos0 + r`: greedy, or sampled
 /// at (temperature, seed) from the softmax by inverse CDF in vocabulary order with a uniform that depends only
 /// on (seed, position): the same logits bits give the same token however the steps are grouped.
@@ -666,8 +660,11 @@ fn picks(model: &Model, ws: &Workspace, s: &quench6k_cuda::Stream, rows: usize, 
         .collect())
 }
 
-/// [`decode`], sampled with `sample` = (temperature, seed): drafts are greedy MTP drafts, accepted while the
-/// token sampled for their row equals them (the scheduler's scheme).
+/// Decode after a prefill whose first token is `completion[0]`, up to `n` tokens or a stop token: plain steps
+/// (`mtp` 0) or verification steps with up to `mtp` MTP drafts, drafting stopped once the drafts' stated
+/// probabilities multiply to under `stop_conf`; the tokens are the same. Greedy, or sampled with `sample` =
+/// (temperature, seed): drafts are greedy MTP drafts, accepted while the token sampled for their row equals
+/// them (the scheduler's scheme).
 #[allow(clippy::too_many_arguments)]
 fn decode_with(model: &Model, st: &mut State, ws: &Workspace, s: &quench6k_cuda::Stream, completion: &mut Vec<i32>, n: usize, stop: &[i32], mtp: usize, sample: Option<(f32, u64)>, stop_conf: f32) -> Result<MtpStats> {
     let mut more = |c: &[f32]| c.iter().product::<f32>() >= stop_conf;
