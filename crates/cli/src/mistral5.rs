@@ -86,7 +86,8 @@ pub enum Mistral5Cmd {
         #[arg(long, default_value_t = 1)]
         repeat: usize,
     },
-    /// Greedy generation from token ids (decode the ids with the tokenizer outside).
+    /// Greedy generation from token ids (decode the ids with the tokenizer outside); a fixture's images are
+    /// encoded and spliced in.
     Generate {
         #[arg(long)]
         model: PathBuf,
@@ -137,16 +138,21 @@ pub fn run(cmd: Mistral5Cmd) -> Result<()> {
             vision(model.as_deref(), fixture.as_deref(), &image, &out, preprocess_only, layers, repeat)
         }
         Mistral5Cmd::Generate { model, ids, fixture, n, chunk, stop, out } => {
-            let prompt = match fixture {
+            let prompt = match &fixture {
                 Some(f) => {
-                    let (tokens, pl) = sequence(&f)?;
+                    let (tokens, pl) = sequence(f)?;
                     tokens[..pl].to_vec()
                 }
                 None => ids,
             };
             ensure!(!prompt.is_empty(), "no prompt ids");
             let (m, s) = load(&model)?;
-            generate(&m, &s, &prompt, n, chunk, &stop, out.as_deref())
+            let images = match &fixture {
+                Some(f) => m5v::fixture_images(f)?,
+                None => Vec::new(),
+            };
+            let emb = if images.is_empty() { None } else { Some(Vision::load(&model, &s)?.encode(&s, &images, None)?) };
+            generate(&m, &s, &prompt, emb, n, chunk, &stop, out.as_deref())
         }
     }
 }
@@ -402,10 +408,23 @@ fn score(
     Ok(d)
 }
 
-fn generate(model: &Model, s: &quench6k_cuda::Stream, prompt: &[i32], n: usize, chunk: usize, stop: &[i32], out: Option<&Path>) -> Result<()> {
+#[allow(clippy::too_many_arguments)]
+fn generate(
+    model: &Model,
+    s: &quench6k_cuda::Stream,
+    prompt: &[i32],
+    images: Option<m5v::Embeddings>,
+    n: usize,
+    chunk: usize,
+    stop: &[i32],
+    out: Option<&Path>,
+) -> Result<()> {
     let cap = prompt.len() + n + 8;
     let ws = Workspace::new(model, chunk, 1, cap)?;
     let mut st = State::new(model, cap, s)?;
+    if let Some(e) = images {
+        st.images = Some(ImageRows::new(e, prompt, chunk)?);
+    }
     let t0 = Instant::now();
     let mut at = 0;
     let mut last = 0;
