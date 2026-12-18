@@ -88,6 +88,44 @@ __global__ void embed_kernel(const int* __restrict__ tokens, const __nv_bfloat16
     }
 }
 
+// ---- the MTP layer's small ops ------------------------------------------------------------------------
+
+// out[t] (FP32 [T, D]) = E[tokens[t]], or image embedding row img_rows[t] (FP32 emb [*, D]) where img_rows[t] >= 0.
+__global__ void embed_rows_kernel(const int* __restrict__ tokens, const __nv_bfloat16* __restrict__ table,
+                                  const int* __restrict__ img_rows, const float* __restrict__ emb, float* out) {
+    pdl_wait();
+    pdl_launch_dependents();
+    const int t = blockIdx.x;
+    const int ir = img_rows ? img_rows[t] : -1;
+    float* o = out + (size_t)t * D;
+    if (ir >= 0) {
+        for (int c = threadIdx.x; c < D; c += blockDim.x) o[c] = emb[(size_t)ir * D + c];
+        return;
+    }
+    const __nv_bfloat16* row = table + (size_t)tokens[t] * D;
+    for (int c = threadIdx.x; c < D; c += blockDim.x) o[c] = bf2f(row[c]);
+}
+
+// BF16 (round to nearest even) rows: out [rows, n] at row *rowoff + r (rowoff: device i32, or none).
+__global__ void bf16_rows_kernel(const float* __restrict__ x, int ldx, int n, __nv_bfloat16* out, int ldo, const int* rowoff) {
+    pdl_wait();
+    pdl_launch_dependents();
+    const int r = blockIdx.x;
+    const size_t dst = (size_t)(r + (rowoff ? __ldcg(rowoff) : 0)) * ldo;
+    for (int c = threadIdx.x; c < n; c += blockDim.x) out[dst + c] = f2bf(x[(size_t)r * ldx + c]);
+}
+
+// out = (a + b) + c (c optional), FP32, n values.
+__global__ void add3_kernel(const float* a, const float* b, const float* c, float* out, long n) {
+    pdl_wait();
+    pdl_launch_dependents();
+    const long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float v = a[i] + b[i];
+    if (c) v += c[i];
+    out[i] = v;
+}
+
 struct Factors3 {
     float f[3];
 };
@@ -303,8 +341,9 @@ __global__ void fp8_group_kernel(const float* __restrict__ x, int ldx, int rows,
 
 // Causal depthwise conv (taps: state[0..2] = the three previous raw inputs, then the current one) + SiLU
 // over the GCONV channels at column 0 of proj; updates the conv state to the last three raw inputs.
+// With `rec` (a verification step): the state after each row t < T - 1 also to rec + t * rec_ld (the same layout).
 __global__ void gdp_conv_kernel(const float* __restrict__ proj, int ld, int T, const float* __restrict__ w,
-                                float* state, float* out) {
+                                float* state, float* out, float* rec, long rec_ld) {
     pdl_wait();
     pdl_launch_dependents();
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
@@ -321,6 +360,12 @@ __global__ void gdp_conv_kernel(const float* __restrict__ proj, int ld, int T, c
         x0 = x1;
         x1 = x2;
         x2 = x3;
+        if (rec && t < T - 1) {
+            float* r = rec + t * rec_ld;
+            r[c] = x0;
+            r[GCONV + c] = x1;
+            r[2 * GCONV + c] = x2;
+        }
     }
     state[c] = x0;
     state[GCONV + c] = x1;
@@ -337,7 +382,7 @@ template <int ROWS>
 __global__ void __launch_bounds__(ROWS * 4) gdp_scan_kernel(const float* __restrict__ conv, const float* __restrict__ proj, int ld,
                                                             int dcol, int bcol, const float* __restrict__ a_log,
                                                             const float* __restrict__ dt_bias, float* state, int T, float* out,
-                                                            int ldo) {
+                                                            int ldo, float* rec, long rec_ld) {
     pdl_wait();
     pdl_launch_dependents();
     constexpr int NW = ROWS * 4 / 32;
@@ -411,6 +456,12 @@ __global__ void __launch_bounds__(ROWS * 4) gdp_scan_kernel(const float* __restr
         o += __shfl_xor_sync(0xffffffff, o, 1);
         o += __shfl_xor_sync(0xffffffff, o, 2);
         if (qr == 0) out[(size_t)t * ldo + h * GV + v] = o * scale;
+        // A verification step keeps every row's state but the last (which goes to `state`).
+        if (rec && t < T - 1) {
+            float* r = rec + t * rec_ld + (st - state);
+#pragma unroll
+            for (int i = 0; i < 32; ++i) r[i] = S[i];
+        }
         __syncthreads();
     }
 #pragma unroll
@@ -955,9 +1006,21 @@ __global__ void __launch_bounds__(SC_T) select_cluster_kernel(const float* __res
     if (rank == 0 && tid == 0) count[r] = k;
 }
 
+// BF16 KV rows (the MTP layer's cache, `B16`): [K BF16 256 | V BF16 256], no scales.
+SQ_DEVICE float bf_bits(unsigned short b) { return __uint_as_float((unsigned)b << 16); }
+SQ_DEVICE void bf8_to_f(const uint4& u, float* o) {
+    const unsigned w[4] = {u.x, u.y, u.z, u.w};
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        o[2 * i] = __uint_as_float(w[i] << 16);
+        o[2 * i + 1] = __uint_as_float(w[i] & 0xffff0000u);
+    }
+}
+
 // Sparse MQA over the selected keys: one block per query row, one warp per head (16 warps). KV rows: codes
 // [*, 2 * AD] (K then V, E4M3) with scales [*, 4] (k0, k1, v0, v1; one per 128 values). q FP32 at
 // proj[:, qcol] (16 x 256). out FP32 [T, AH * AD]. Online softmax per warp, keys in ascending index order.
+template <bool B16>
 __global__ void __launch_bounds__(512) attention_kernel(const float* __restrict__ proj, int ld, int qcol,
                                                          const uint8_t* __restrict__ kv, const float* __restrict__ kvs,
                                                          const int* __restrict__ sel, const int* __restrict__ count, int k,
@@ -978,6 +1041,23 @@ __global__ void __launch_bounds__(512) attention_kernel(const float* __restrict_
     const int grp = lane >> 4;
     for (int i = 0; i < n; ++i) {
         const int s = idx[i];
+        if constexpr (B16) {
+            const uint8_t* row = kv + (size_t)s * 4 * AD;
+            float kx[8], vx[8];
+            bf8_to_f(*reinterpret_cast<const uint4*>(row + lane * 16), kx);
+            bf8_to_f(*reinterpret_cast<const uint4*>(row + 2 * AD + lane * 16), vx);
+            float d = 0.0f;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) d = fmaf(q[j], kx[j], d);
+            d = warp_sum_p(d);
+            const float mn = fmaxf(m, d);
+            const float corr = expf(m - mn), p = expf(d - mn);
+            l = l * corr + p;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) acc[j] = fmaf(p, vx[j], acc[j] * corr);
+            m = mn;
+            continue;
+        }
         const uint8_t* row = kv + (size_t)s * 2 * AD;
         const float ksc = kvs[(size_t)s * 4 + grp], vsc = kvs[(size_t)s * 4 + 2 + grp];
         const uint2 kb = *reinterpret_cast<const uint2*>(row + lane * 8);
@@ -1011,6 +1091,7 @@ __global__ void __launch_bounds__(512) attention_kernel(const float* __restrict_
 // Keys per tile and heads per warp (8 x 4: the fastest of 8-32 keys and 2-8 heads).
 constexpr int AT_K = 8, AT_H = 4, AT_THREADS = AH / AT_H * 32;
 
+template <bool B16>
 __global__ void __launch_bounds__(AT_THREADS) attention_tile_kernel(const float* __restrict__ proj, int ld, int qcol,
                                                                      const uint8_t* __restrict__ kv, const float* __restrict__ kvs,
                                                                      const int* __restrict__ sel, const int* __restrict__ count, int k,
@@ -1035,9 +1116,18 @@ __global__ void __launch_bounds__(AT_THREADS) attention_tile_kernel(const float*
     const int lk = tid / PER, lc = (tid % PER) * NB, lg = lc >> 7;
     constexpr int NU = NB / 16;
     uint4 kb[NU], vb[NU];
+    uint4 kb16[NB / 8], vb16[NB / 8];
     float ks, vs;
     auto fetch = [&](int i0) {
         const int s = idx[min(i0 + lk, n - 1)];
+        if constexpr (B16) {
+#pragma unroll
+            for (int u = 0; u < NB / 8; ++u) {
+                kb16[u] = *reinterpret_cast<const uint4*>(kv + (size_t)s * 4 * AD + 2 * lc + 16 * u);
+                vb16[u] = *reinterpret_cast<const uint4*>(kv + (size_t)s * 4 * AD + 2 * AD + 2 * lc + 16 * u);
+            }
+            return;
+        }
 #pragma unroll
         for (int u = 0; u < NU; ++u) {
             kb[u] = *reinterpret_cast<const uint4*>(kv + (size_t)s * 2 * AD + lc + 16 * u);
@@ -1047,6 +1137,19 @@ __global__ void __launch_bounds__(AT_THREADS) attention_tile_kernel(const float*
         vs = kvs[(size_t)s * 4 + 2 + lg];
     };
     auto convert = [&]() {
+        if constexpr (B16) {
+#pragma unroll
+            for (int u = 0; u < NB / 8; ++u) {
+                float a[8], b[8];
+                bf8_to_f(kb16[u], a);
+                bf8_to_f(vb16[u], b);
+                *reinterpret_cast<float4*>(&kf[lk][lc + 8 * u]) = make_float4(a[0], a[1], a[2], a[3]);
+                *reinterpret_cast<float4*>(&kf[lk][lc + 8 * u + 4]) = make_float4(a[4], a[5], a[6], a[7]);
+                *reinterpret_cast<float4*>(&vf[lk][lc + 8 * u]) = make_float4(b[0], b[1], b[2], b[3]);
+                *reinterpret_cast<float4*>(&vf[lk][lc + 8 * u + 4]) = make_float4(b[4], b[5], b[6], b[7]);
+            }
+            return;
+        }
         const uint8_t* kk = reinterpret_cast<const uint8_t*>(&kb);
         const uint8_t* vv = reinterpret_cast<const uint8_t*>(&vb);
 #pragma unroll
@@ -1147,6 +1250,7 @@ __global__ void __launch_bounds__(AT_THREADS) attention_tile_kernel(const float*
 // acc recurrences (one multiply and one FMA per key) stay sequential, one thread per output dim.
 // Part 1: the scores, block (row, 32 keys), one warp per head, lane mapping and butterfly as attention_kernel;
 // to sc [T, AH, k].
+template <bool B16>
 __global__ void __launch_bounds__(512) attention_scores_kernel(const float* __restrict__ proj, int ld, int qcol,
                                                                 const uint8_t* __restrict__ kv, const float* __restrict__ kvs,
                                                                 const int* __restrict__ sel, const int* __restrict__ count, int k,
@@ -1164,6 +1268,29 @@ __global__ void __launch_bounds__(512) attention_scores_kernel(const float* __re
     const int cnt = min(32, n - i0);
     // Lane i fetches key i's index; then every key's 8 bytes of this lane and its scale are loaded at once.
     const int myid = lane < cnt ? sel[(size_t)r * k + i0 + lane] : 0;
+    if constexpr (B16) {
+        uint4 kb16[32];
+#pragma unroll
+        for (int i = 0; i < 32; ++i) {
+            const int s = __shfl_sync(0xffffffff, myid, i);
+            if (i < cnt) kb16[i] = *reinterpret_cast<const uint4*>(kv + (size_t)s * 4 * AD + lane * 16);
+        }
+        float mine = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 32; ++i) {
+            if (i < cnt) {
+                float kx[8];
+                bf8_to_f(kb16[i], kx);
+                float d = 0.0f;
+#pragma unroll
+                for (int j = 0; j < 8; ++j) d = fmaf(q[j], kx[j], d);
+                d = warp_sum_p(d);
+                if (lane == i) mine = d;
+            }
+        }
+        if (lane < cnt) sc[((size_t)r * AH + h) * k + i0 + lane] = mine;
+        return;
+    }
     uint2 kb[32];
     float ksc[32];
 #pragma unroll
@@ -1196,6 +1323,7 @@ constexpr int REC_S = 8, REC_T = 64, REC_KMAX = 2048;
 // Part 2: block (row, head, quarter of the dims) of REC_T threads: prefix max, corrections and probabilities
 // into shared memory, then thread d runs acc[d] = fmaf(p, v[d], acc[d] * corr) over the keys in order; l as in
 // attention_kernel. Every block repeats the per-key part of its head (the same values in any split).
+template <bool B16>
 __global__ void __launch_bounds__(REC_T) attention_rec_kernel(const uint8_t* __restrict__ kv, const float* __restrict__ kvs,
                                                                const int* __restrict__ sel, const int* __restrict__ count, int k,
                                                                const float* __restrict__ sc, float* out, int ldo) {
@@ -1245,9 +1373,10 @@ __global__ void __launch_bounds__(REC_T) attention_rec_kernel(const uint8_t* __r
     __syncthreads();
     // This block's REC_T bytes of the V rows and their scale, 32 keys per tile, through an REC_S-deep cp.async
     // ring: 32 x (REC_T / 16) pieces of 16 B and one scale per key.
-    constexpr int PIECES = 32 * REC_T / 16;
-    uint8_t* vring = reinterpret_cast<uint8_t*>(rec_smem + 3 * k);  // [REC_S][32][REC_T]
-    float* sring = rec_smem + 3 * k + REC_S * 32 * REC_T / 4;         // [REC_S][32]
+    constexpr int EB = B16 ? 2 : 1;                                   // bytes per V value
+    constexpr int PIECES = 32 * REC_T * EB / 16;
+    uint8_t* vring = reinterpret_cast<uint8_t*>(rec_smem + 3 * k);  // [REC_S][32][REC_T * EB]
+    float* sring = rec_smem + 3 * k + REC_S * 32 * REC_T * EB / 4;    // [REC_S][32]
     const int d0 = dq * REC_T;
     const int tiles = (n + 31) / 32;
     auto issue = [&](int tl) {
@@ -1255,12 +1384,12 @@ __global__ void __launch_bounds__(REC_T) attention_rec_kernel(const uint8_t* __r
         const bool ok = tl < tiles;
 #pragma unroll
         for (int j = 0; j < PIECES / REC_T; ++j) {
-            const int piece = tid + REC_T * j, key = piece / (REC_T / 16), part = piece % (REC_T / 16);
+            const int piece = tid + REC_T * j, key = piece / (REC_T * EB / 16), part = piece % (REC_T * EB / 16);
             const int i = min(tl * 32 + key, n - 1);
             const int sidx = ok ? ids[i] : 0;
-            cp_async16(vring + ((size_t)slot * 32 + key) * REC_T + part * 16, kv + (size_t)sidx * 2 * AD + AD + d0 + part * 16, ok);
+            cp_async16(vring + ((size_t)slot * 32 + key) * REC_T * EB + part * 16, kv + ((size_t)sidx * 2 * AD + AD + d0) * EB + part * 16, ok);
         }
-        if (tid < 32) {
+        if (!B16 && tid < 32) {
             const int i = min(tl * 32 + tid, n - 1);
             const int sidx = ok ? ids[i] : 0;
             cp_async4(sring + (size_t)slot * 32 + tid, kvs + (size_t)sidx * 4 + 2 + d0 / 128, ok);
@@ -1275,6 +1404,7 @@ __global__ void __launch_bounds__(REC_T) attention_rec_kernel(const uint8_t* __r
         issue(tl + REC_S - 1);
         const int slot = tl % REC_S, base = tl * 32, cnt = min(32, n - base);
         const uint8_t* vt = vring + (size_t)slot * 32 * REC_T + tid;
+        const unsigned short* vt16 = reinterpret_cast<const unsigned short*>(vring) + (size_t)slot * 32 * REC_T + tid;
         const float* st = sring + (size_t)slot * 32;
         // All loads of the tile first (latency once per tile), then the dependent chain.
         float cr[32], pp[32], vv[32];
@@ -1282,7 +1412,10 @@ __global__ void __launch_bounds__(REC_T) attention_rec_kernel(const uint8_t* __r
         for (int j = 0; j < 32; ++j) {
             cr[j] = cs[base + j];
             pp[j] = ps[base + j];
-            vv[j] = e4m3_value(vt[j * REC_T]) * st[j];
+            if constexpr (B16)
+                vv[j] = bf_bits(vt16[j * REC_T]);
+            else
+                vv[j] = e4m3_value(vt[j * REC_T]) * st[j];
         }
         if (cnt == 32) {
 #pragma unroll
@@ -2307,11 +2440,48 @@ __global__ void mxfp4_decode_kernel(const uint8_t* __restrict__ wc, const uint8_
 
 #define M5_LAUNCH(...) return (__VA_ARGS__)
 
+template <bool B16>
+static cudaError_t attention_launch(const float* proj, int ld, int qcol, const uint8_t* kv, const float* kvs, const int* sel,
+                                    const int* count, int k, int T, float* out, int ldo, float* part, int part_rows, cudaStream_t st) {
+    if (T == 0) return cudaSuccess;
+    // Prefill (engine calls pass part): the tiled per-row kernel (the same bits as attention_kernel).
+    if (part && T > part_rows) M5_LAUNCH(sq_launch(attention_tile_kernel<B16>, T, AT_THREADS, 0, st, proj, ld, qcol, kv, kvs, sel, count, k, out, ldo));
+    if (part && T <= part_rows && k <= REC_KMAX) {
+        static bool attr = false;
+        const size_t ring = REC_S * 32 * (REC_T * (B16 ? 2 : 1) + sizeof(float));
+        const size_t smem = 3 * (size_t)k * sizeof(float) + ring;
+        if (!attr) {
+            const cudaError_t e = cudaFuncSetAttribute(attention_rec_kernel<B16>, cudaFuncAttributeMaxDynamicSharedMemorySize, 3 * REC_KMAX * sizeof(float) + ring);
+            if (e != cudaSuccess) return e;
+            attr = true;
+        }
+        if (const cudaError_t e = sq_launch(attention_scores_kernel<B16>, dim3(T, (k + 31) / 32), 512, 0, st, proj, ld, qcol, kv, kvs, sel, count, k, part); e != cudaSuccess) return e;
+        M5_LAUNCH(sq_launch(attention_rec_kernel<B16>, dim3(T, AH, AD / REC_T), REC_T, smem, st, kv, kvs, sel, count, k, part, out, ldo));
+    }
+    M5_LAUNCH(sq_launch(attention_kernel<B16>, T, 512, 0, st, proj, ld, qcol, kv, kvs, sel, count, k, out, ldo));
+}
+
 extern "C" {
 
 cudaError_t quench6k_m5_embed(const int* tokens, int T, const void* table, float* S, cudaStream_t st) {
     if (T == 0) return cudaSuccess;
     M5_LAUNCH(sq_launch(embed_kernel, T, 256, 0, st, tokens, (const __nv_bfloat16*)table, S));
+}
+
+cudaError_t quench6k_m5_embed_rows(const int* tokens, int T, const void* table, const int* img_rows, const float* emb, float* out,
+                                   cudaStream_t st) {
+    if (T == 0) return cudaSuccess;
+    M5_LAUNCH(sq_launch(embed_rows_kernel, T, 256, 0, st, tokens, (const __nv_bfloat16*)table, img_rows, emb, out));
+}
+
+cudaError_t quench6k_m5_bf16_rows(const float* x, int ldx, int rows, int n, void* out, int ldo, const int* rowoff, cudaStream_t st) {
+    if (rows == 0) return cudaSuccess;
+    M5_LAUNCH(sq_launch(bf16_rows_kernel, rows, 256, 0, st, x, ldx, n, (__nv_bfloat16*)out, ldo, rowoff));
+}
+
+cudaError_t quench6k_m5_add3(const float* a, const float* b, const float* c, float* out, long n, cudaStream_t st) {
+    if (n == 0) return cudaSuccess;
+    M5_LAUNCH(sq_launch(add3_kernel, (unsigned)((n + 255) / 256), 256, 0, st, a, b, c, out, n));
 }
 
 cudaError_t quench6k_m5_read(const float* S, int T, const float* fac, const float* w, float eps, void* out, float* out_f,
@@ -2361,9 +2531,10 @@ cudaError_t quench6k_m5_fp8_group(const float* x, int ldx, int rows, int n, uint
     M5_LAUNCH(sq_launch(fp8_group_kernel, (unsigned)((groups + 7) / 8), 256, 0, st, x, ldx, rows, n, codes, ldc, scales, lds, rowoff));
 }
 
-cudaError_t quench6k_m5_gdp_conv(const float* proj, int ld, int T, const float* w, float* state, float* out, cudaStream_t st) {
+cudaError_t quench6k_m5_gdp_conv(const float* proj, int ld, int T, const float* w, float* state, float* out, float* rec, long rec_ld,
+                                 cudaStream_t st) {
     if (T == 0) return cudaSuccess;
-    M5_LAUNCH(sq_launch(gdp_conv_kernel, (GCONV + 255) / 256, 256, 0, st, proj, ld, T, w, state, out));
+    M5_LAUNCH(sq_launch(gdp_conv_kernel, (GCONV + 255) / 256, 256, 0, st, proj, ld, T, w, state, out, rec, rec_ld));
 }
 
 constexpr int GDP_SPLIT_T = 64;
@@ -2378,13 +2549,17 @@ static bool gdp_seq_on() {
 }
 
 cudaError_t quench6k_m5_gdp_scan(const float* conv, const float* proj, int ld, int dcol, int bcol, const float* a_log,
-                                 const float* dt_bias, float* state, int T, float* out, int ldo, cudaStream_t st) {
+                                 const float* dt_bias, float* state, int T, float* out, int ldo, float* rec, long rec_ld,
+                                 cudaStream_t st) {
     if (T == 0) return cudaSuccess;
     // Few tokens: 16 rows per block (96 blocks); long chunks: 64 (the per-token prologue once per head).
-    if (T <= GDP_SPLIT_T) M5_LAUNCH(sq_launch(gdp_scan_kernel<16>, dim3(GH, GV / 16), 64, 0, st, conv, proj, ld, dcol, bcol, a_log, dt_bias, state, T, out, ldo));
+    if (T <= GDP_SPLIT_T)
+        M5_LAUNCH(sq_launch(gdp_scan_kernel<16>, dim3(GH, GV / 16), 64, 0, st, conv, proj, ld, dcol, bcol, a_log, dt_bias, state, T, out, ldo, rec, rec_ld));
+    if (rec) return cudaErrorInvalidValue;  // records only for verification steps (few rows)
     // Long chunks: the prologue for all tokens in parallel (in place), then the recurrence alone (192 warps).
     if (!gdp_seq_on())
-        M5_LAUNCH(sq_launch(gdp_scan_kernel<64>, dim3(GH, 1), 256, 0, st, conv, proj, ld, dcol, bcol, a_log, dt_bias, state, T, out, ldo));
+        M5_LAUNCH(sq_launch(gdp_scan_kernel<64>, dim3(GH, 1), 256, 0, st, conv, proj, ld, dcol, bcol, a_log, dt_bias, state, T, out, ldo,
+                            (float*)nullptr, 0L));
     SQ_CHECK_LAUNCH(sq_launch(gdp_prep_kernel, dim3(T, GH), 256, 0, st, const_cast<float*>(conv), const_cast<float*>(proj), ld, dcol, bcol, a_log, dt_bias));
     M5_LAUNCH(sq_launch(gdp_scan_seq_kernel, dim3(GH, GV / 8), 32, 0, st, conv, proj, ld, dcol, bcol, state, T, out, ldo));
 }
@@ -2451,24 +2626,11 @@ cudaError_t quench6k_m5_select(const float* scores, long lds, int pos0, const in
     M5_LAUNCH(sq_launch(select_kernel, T, 1024, 0, st, scores, lds, pos0, dpos, k, sel, count));
 }
 
+// b16: BF16 KV rows without scales (the MTP layer's cache), else E4M3 rows with scales.
 cudaError_t quench6k_m5_attention(const float* proj, int ld, int qcol, const uint8_t* kv, const float* kvs, const int* sel,
-                                  const int* count, int k, int T, float* out, int ldo, float* part, int part_rows, cudaStream_t st) {
-    if (T == 0) return cudaSuccess;
-    // Prefill (engine calls pass part): the tiled per-row kernel (the same bits as attention_kernel).
-    if (part && T > part_rows) M5_LAUNCH(sq_launch(attention_tile_kernel, T, AT_THREADS, 0, st, proj, ld, qcol, kv, kvs, sel, count, k, out, ldo));
-    if (part && T <= part_rows && k <= REC_KMAX) {
-        static bool attr = false;
-        const size_t ring = REC_S * 32 * (REC_T + sizeof(float));
-        const size_t smem = 3 * (size_t)k * sizeof(float) + ring;
-        if (!attr) {
-            const cudaError_t e = cudaFuncSetAttribute(attention_rec_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, 3 * REC_KMAX * sizeof(float) + ring);
-            if (e != cudaSuccess) return e;
-            attr = true;
-        }
-        if (const cudaError_t e = sq_launch(attention_scores_kernel, dim3(T, (k + 31) / 32), 512, 0, st, proj, ld, qcol, kv, kvs, sel, count, k, part); e != cudaSuccess) return e;
-        M5_LAUNCH(sq_launch(attention_rec_kernel, dim3(T, AH, AD / REC_T), REC_T, smem, st, kv, kvs, sel, count, k, part, out, ldo));
-    }
-    M5_LAUNCH(sq_launch(attention_kernel, T, 512, 0, st, proj, ld, qcol, kv, kvs, sel, count, k, out, ldo));
+                                  const int* count, int k, int T, float* out, int ldo, float* part, int part_rows, int b16, cudaStream_t st) {
+    return b16 ? attention_launch<true>(proj, ld, qcol, kv, kvs, sel, count, k, T, out, ldo, part, part_rows, st)
+               : attention_launch<false>(proj, ld, qcol, kv, kvs, sel, count, k, T, out, ldo, part, part_rows, st);
 }
 
 cudaError_t quench6k_m5_write_read(float* S, int T, const float* ret, const float* wr, const float* u1, const float* u2, int ldu,

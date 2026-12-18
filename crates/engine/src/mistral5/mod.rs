@@ -13,7 +13,9 @@
 //! - routed experts MXFP4 as stored (E2M1 codes, E8M0 scale per 32), stacked per layer;
 //! - the embedding and the head BF16; norms and other small vectors FP32.
 //!
-//! MTP and vision tensors are counted by [`coverage`] but not loaded (later stages).
+//! The MTP layer (`mtp_*`, when params.json has an `mtp` block) is loaded with the text model: one single-stream
+//! block (sparse MQA with its own indexer and a BF16 KV cache, a shortcut latent MoE) applied up to `mtp.depth`
+//! times in a chain ([`forward`]). Vision tensors are loaded by [`vision`].
 
 pub mod forward;
 pub mod image;
@@ -104,6 +106,10 @@ pub struct Config {
     pub hidden: usize,
     pub fp8_kv: bool,
     pub fp8_indexer: bool,
+    /// The MTP layer's chain depth (0: no MTP layer).
+    pub mtp_depth: usize,
+    /// The MTP indexer's LayerNorm epsilon.
+    pub mtp_ieps: f32,
 }
 
 impl Config {
@@ -154,7 +160,20 @@ impl Config {
             hidden: u(&["hidden_dim"])?,
             fp8_kv: bo(&["dsa", "fp8_kv_cache"]),
             fp8_indexer: bo(&["dsa", "fp8_indexer"]),
+            mtp_depth: if v.get("mtp").is_some_and(|m| !m.is_null()) { u(&["mtp", "depth"])? } else { 0 },
+            mtp_ieps: fl(&["mtp", "dsa", "norm_eps"]).unwrap_or(1e-6),
         };
+        if cfg.mtp_depth > 0 {
+            // The forward implements this MTP form (ML5 mtp.py with params.json's mtp block).
+            ensure!(u(&["mtp", "n_layers"])? == 1, "params.json: mtp.n_layers must be 1");
+            ensure!(bo(&["mtp", "is_moe"]) && bo(&["mtp", "shortcut_moe"]), "params.json: only the shortcut-MoE MTP layer is implemented");
+            ensure!(v["mtp"]["norm_strategy"].as_str() == Some("megatron"), "params.json: mtp.norm_strategy must be megatron");
+            ensure!(v["mtp"]["dspark"].is_null(), "params.json: mtp.dspark is not implemented");
+            ensure!(u(&["mtp", "dsa", "topk"])? == u(&["dsa", "topk"])?, "params.json: mtp.dsa.topk differs from dsa.topk");
+            ensure!(u(&["mtp", "dsa", "n_heads"])? == m5::IH && u(&["mtp", "dsa", "head_dim"])? == m5::ID, "params.json: mtp.dsa indexer shape");
+            ensure!(bo(&["mtp", "dsa", "fp8_indexer"]) && !bo(&["mtp", "dsa", "fp8_kv_cache"]), "params.json: the MTP layer must have an FP8 indexer and a BF16 KV cache");
+            ensure!(v["mtp"]["dsa"]["sharing"].is_null(), "params.json: mtp.dsa.sharing is not implemented");
+        }
         // The kernels are built for these shapes.
         let want: [(&[&str], usize); 15] = [
             (&["dim"], m5::D),
@@ -529,6 +548,21 @@ pub enum Ffn {
     Moe(Box<Moe>),
 }
 
+/// The MTP layer: x = linear([RMSNorm_e(E[token]); RMSNorm_h(h)]); a = x + attn(RMSNorm_att(x)); out =
+/// RMSNorm_out(routed(RMSNorm_sc(x)) + shared(RMSNorm_ffn(a)) + a) (the next step's h; logits from the shared head).
+pub struct Mtp {
+    /// MXFP8 [D, 2 D].
+    pub linear: u64,
+    pub norm_e: u64,
+    pub norm_h: u64,
+    pub att_norm: u64,
+    pub ffn_norm: u64,
+    pub out_norm: u64,
+    pub dsa: Dsa,
+    /// The shortcut norm is `moe.shortcut.norm` (its stream factors are unused).
+    pub moe: Moe,
+}
+
 pub struct Block {
     pub spec: BlockSpec,
     pub att_read: Read,
@@ -548,6 +582,7 @@ pub struct Model {
     pub embed: u64,
     pub head: u64,
     pub readout: Read,
+    pub mtp: Option<Mtp>,
     pub device_bytes: usize,
     /// Device bytes by part, in load order.
     pub parts: Vec<(String, usize)>,
@@ -748,6 +783,50 @@ impl<'a> Loader<'a> {
         Ok(dst)
     }
 
+    /// A sparse-MQA mixer's weights at `at` (`layers.N.attention.`, `mtp_layers.0.attention.`).
+    fn dsa(&mut self, part: &str, at: &str) -> Result<Dsa> {
+        let d = m5::D;
+        let names: Vec<(String, usize)> = vec![
+            (format!("{at}wq"), m5::AH * m5::AD),
+            (format!("{at}wk"), m5::AD),
+            (format!("{at}wv"), m5::AD),
+            (format!("{at}indexer.wk"), m5::ID),
+            (format!("{at}indexer.weights_proj"), m5::IH),
+        ];
+        let refs: Vec<(&str, usize)> = names.iter().map(|(a, b)| (a.as_str(), *b)).collect();
+        let ix = format!("{at}indexer.");
+        Ok(Dsa {
+            proj: self.linear_mx(part, &refs, d)?,
+            wq_b: self.linear_mx(part, &[(&format!("{ix}wq_b"), m5::IH * m5::ID)], d)?,
+            q_norm_w: self.vec_f32("norms", &format!("{ix}q_input_norm.weight"), d)?,
+            q_norm_b: self.vec_f32("norms", &format!("{ix}q_input_norm.bias"), d)?,
+            k_norm_w: self.vec_f32("norms", &format!("{ix}k_norm.weight"), m5::ID)?,
+            k_norm_b: self.vec_f32("norms", &format!("{ix}k_norm.bias"), m5::ID)?,
+            wo: self.linear_mx(part, &[(&format!("{at}wo"), d)], m5::AH * m5::AD)?,
+        })
+    }
+
+    /// A latent MoE's weights at `pre` (`layers.N.`, `mtp_layers.0.`) with its shortcut read.
+    fn moe(&mut self, parts: [&str; 3], pre: &str, shortcut: Read) -> Result<Moe> {
+        let d = m5::D;
+        let [router, experts, shared] = parts;
+        self.info(&format!("{pre}router_biases"), DType::F32, &[m5::NE])?;
+        Ok(Moe {
+            shortcut,
+            gate: self.linear(router, &[(&format!("{pre}gate"), m5::NE)], d)?,
+            bias: self.vec_f32(router, &format!("{pre}router_biases"), m5::NE)?,
+            down: self.linear_mx(router, &[(&format!("{pre}routed_expert_down_proj"), m5::LAT)], d)?,
+            up: self.linear_mx(router, &[(&format!("{pre}routed_expert_up_proj"), d)], m5::LAT)?,
+            norm: self.vec_f32("norms", &format!("{pre}routed_expert_norm.weight"), m5::LAT)?,
+            w1c: self.experts(experts, pre, "w1.weight", m5::EH, m5::LAT / 2)?,
+            w1s: self.experts(experts, pre, "w1.weight_scale", m5::EH, m5::LAT / 32)?,
+            w2c: self.experts(experts, pre, "w2.weight", m5::LAT, m5::EH / 2)?,
+            w2s: self.experts(experts, pre, "w2.weight_scale", m5::LAT, m5::EH / 32)?,
+            sh1: self.linear_mx(shared, &[(&format!("{pre}shared_experts.w1"), m5::EH)], d)?,
+            sh2: self.linear_mx(shared, &[(&format!("{pre}shared_experts.w2"), d)], m5::EH)?,
+        })
+    }
+
     fn read_conn(&mut self, part: &str, logit: &str, norm: &str) -> Result<Read> {
         let r = self.f32s(logit, 3)?;
         Ok(Read {
@@ -821,26 +900,7 @@ impl Model {
                         wo: l.linear("gdp projections", &[(&format!("{at}wo"), d)], m5::GZ)?,
                     })
                 }
-                MixerKind::Dsa => {
-                    let names: Vec<(String, usize)> = vec![
-                        (format!("{at}wq"), m5::AH * m5::AD),
-                        (format!("{at}wk"), m5::AD),
-                        (format!("{at}wv"), m5::AD),
-                        (format!("{at}indexer.wk"), m5::ID),
-                        (format!("{at}indexer.weights_proj"), m5::IH),
-                    ];
-                    let refs: Vec<(&str, usize)> = names.iter().map(|(a, b)| (a.as_str(), *b)).collect();
-                    let ix = format!("{at}indexer.");
-                    Mixer::Dsa(Dsa {
-                        proj: l.linear_mx("dsa projections", &refs, d)?,
-                        wq_b: l.linear_mx("dsa projections", &[(&format!("{ix}wq_b"), m5::IH * m5::ID)], d)?,
-                        q_norm_w: l.vec_f32("norms", &format!("{ix}q_input_norm.weight"), d)?,
-                        q_norm_b: l.vec_f32("norms", &format!("{ix}q_input_norm.bias"), d)?,
-                        k_norm_w: l.vec_f32("norms", &format!("{ix}k_norm.weight"), m5::ID)?,
-                        k_norm_b: l.vec_f32("norms", &format!("{ix}k_norm.bias"), m5::ID)?,
-                        wo: l.linear_mx("dsa projections", &[(&format!("{at}wo"), d)], m5::AH * m5::AD)?,
-                    })
-                }
+                MixerKind::Dsa => Mixer::Dsa(l.dsa("dsa projections", &at)?),
             };
             let ffn = match spec.ffn {
                 None => None,
@@ -858,21 +918,7 @@ impl Model {
                         }
                         FfnKind::Moe => {
                             let shortcut = l.read_conn("norms", &format!("{pre}shortcut_moe_reader.read_logit"), &format!("{pre}shortcut_moe_pre_norm.weight"))?;
-                            l.info(&format!("{pre}router_biases"), DType::F32, &[m5::NE])?;
-                            Ffn::Moe(Box::new(Moe {
-                                shortcut,
-                                gate: l.linear("router + latent", &[(&format!("{pre}gate"), m5::NE)], d)?,
-                                bias: l.vec_f32("router + latent", &format!("{pre}router_biases"), m5::NE)?,
-                                down: l.linear_mx("router + latent", &[(&format!("{pre}routed_expert_down_proj"), m5::LAT)], d)?,
-                                up: l.linear_mx("router + latent", &[(&format!("{pre}routed_expert_up_proj"), d)], m5::LAT)?,
-                                norm: l.vec_f32("norms", &format!("{pre}routed_expert_norm.weight"), m5::LAT)?,
-                                w1c: l.experts("routed experts", &pre, "w1.weight", m5::EH, m5::LAT / 2)?,
-                                w1s: l.experts("routed experts", &pre, "w1.weight_scale", m5::EH, m5::LAT / 32)?,
-                                w2c: l.experts("routed experts", &pre, "w2.weight", m5::LAT, m5::EH / 2)?,
-                                w2s: l.experts("routed experts", &pre, "w2.weight_scale", m5::LAT, m5::EH / 32)?,
-                                sh1: l.linear_mx("shared experts", &[(&format!("{pre}shared_experts.w1"), m5::EH)], d)?,
-                                sh2: l.linear_mx("shared experts", &[(&format!("{pre}shared_experts.w2"), d)], m5::EH)?,
-                            }))
+                            Ffn::Moe(Box::new(l.moe(["router + latent", "routed experts", "shared experts"], &pre, shortcut)?))
                         }
                     };
                     Some((rd, wr, f))
@@ -889,6 +935,23 @@ impl Model {
         let embed = l.big_bf16("embedding", "tok_embeddings.weight", &[cfg.vocab, d])?;
         let head = l.big_bf16("head", "output.weight", &[cfg.vocab, d])?;
         let readout = l.read_conn("norms", "wide_residual_readout.read_logit", "norm.weight")?;
+        // QUENCH6K_M5_MTP=0: without the MTP layer.
+        let mtp = if cfg.mtp_depth > 0 && std::env::var("QUENCH6K_M5_MTP").map_or(true, |v| v != "0") {
+            let pre = "mtp_layers.0.";
+            let shortcut = Read { fac: [1.0, 0.0, 0.0], norm: l.vec_f32("mtp", &format!("{pre}shortcut_moe_pre_norm.weight"), d)? };
+            Some(Mtp {
+                linear: l.linear_mx("mtp", &[("mtp_linear", d)], 2 * d)?,
+                norm_e: l.vec_f32("mtp", "mtp_norm_e.weight", d)?,
+                norm_h: l.vec_f32("mtp", "mtp_norm_h.weight", d)?,
+                att_norm: l.vec_f32("mtp", &format!("{pre}attention_norm.weight"), d)?,
+                ffn_norm: l.vec_f32("mtp", &format!("{pre}ffn_norm.weight"), d)?,
+                out_norm: l.vec_f32("mtp", "mtp_norm.weight", d)?,
+                dsa: l.dsa("mtp", &format!("{pre}attention."))?,
+                moe: l.moe(["mtp", "mtp experts", "mtp"], pre, shortcut)?,
+            })
+        } else {
+            None
+        };
         let device_bytes = l.parts.iter().map(|p| p.1).sum();
         let parts = std::mem::take(&mut l.parts);
         let buffers = std::mem::take(&mut l.buffers);
@@ -898,7 +961,7 @@ impl Model {
         }
         eprintln!("loaded in {:.1}s: {:.2} GiB on the device", t0.elapsed().as_secs_f64(), device_bytes as f64 / (1u64 << 30) as f64);
         let pc = parts.clone();
-        Ok((cov, pc, Some(Model { cfg, f8, blocks, embed, head, readout, device_bytes, parts, _buffers: buffers })))
+        Ok((cov, pc, Some(Model { cfg, f8, blocks, embed, head, readout, mtp, device_bytes, parts, _buffers: buffers })))
     }
 }
 

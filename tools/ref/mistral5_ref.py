@@ -505,12 +505,13 @@ class Reference:
         return h
 
     # -- MTP -------------------------------------------------------------------------------------------------
-    def mtp(self, tokens, h, depth):
+    def mtp(self, tokens, h, depth, img_emb=None):
         """Teacher-forced MTP hidden states: step 1 at position p reads (tok[p+1], h[p]) and predicts tok[p+2];
         step d > 1 reads (tok[p+d], the step d-1 output at p+d-2... ) as a chained draft does. Returns a list of
-        [T - d, D] normed outputs, the step-d output at index p predicting tok[p + d + 1]."""
+        [T - d, D] normed outputs, the step-d output at index p predicting tok[p + d + 1]. Image tokens take
+        their image embeddings (as the fork's drafter: the token at p + 1 is embedded with the image rows)."""
         pre = "mtp_layers.0."
-        E = self.embed(tokens)
+        E = self.embed(tokens, img_emb)
         lin_w = self.w_mx8("mtp_linear")
         outs, hin = [], h
         for d in range(1, depth + 1):
@@ -682,6 +683,23 @@ def run(args):
                 np.save(d / "image-embeds.npy", img_emb.float().cpu().numpy())
                 print(f"{name}: {img_emb.shape[0]} image rows, {len(taps)} taps, {time.time() - t0:.1f}s", flush=True)
                 continue
+            if args.mtp_h:
+                # Another engine's trunk output (FP32 [T, D] raw): only the MTP layer runs here.
+                hf = pathlib.Path(args.mtp_h) / f"{name}{args.mtp_h_suffix}-h.f32"
+                h = torch.from_numpy(np.fromfile(hf, "<f4").reshape(len(toks), -1)).to(ref.dev)
+                img_emb = ref.vision(images) if images else None
+                outs = ref.mtp(toks, h, args.mtp, img_emb)
+                meta = {"engine": "quench6k-mistral5-ref", "format": "oracle.distributions/1", "prompt_len": prompt_len,
+                        "top_k": args.top_k, "precision": args.mode, "hidden": str(hf.name), "device": args.device}
+                for d, hm in enumerate(outs, start=1):
+                    Pd = len(toks) - d - 1
+                    lse, target, ids, vals = ref.head_scores(hm[:Pd], toks, args.top_k, offset=d + 1)
+                    meta2 = dict(meta, positions=Pd, mtp_step=d, mode="teacher_forced_mtp")
+                    write_dist(pathlib.Path(args.out) / f"{name}{args.suffix}-mtp{d}", lse, target, ids, vals, meta2)
+                    acc = (ids[:, 0].long() == toks[d + 1:d + 1 + Pd]).float().mean().item()
+                    print(f"{name}: MTP step {d} on {hf.name}: top-1 {acc:.3f} of {Pd} positions, "
+                          f"{time.time() - t0:.1f}s", flush=True)
+                continue
             img_emb = ref.vision(images) if images else None
             h = ref.forward(toks, img_emb, tag=name)
             if args.dump_dir:
@@ -708,7 +726,7 @@ def run(args):
             print(f"{name}: {P} positions, mean NLL {nll:.4f}, PPL {math.exp(nll):.3f}, {time.time() - t0:.1f}s",
                   flush=True)
             if args.mtp:
-                outs = ref.mtp(toks, h, args.mtp)
+                outs = ref.mtp(toks, h, args.mtp, img_emb)
                 for d, hm in enumerate(outs, start=1):
                     Pd = len(toks) - d - 1
                     lse, target, ids, vals = ref.head_scores(hm[:Pd], toks, args.top_k, offset=d + 1)
@@ -752,6 +770,8 @@ def main():
     ap.add_argument("--mode", choices=("A", "B", "C"), default="A")
     ap.add_argument("--scan", choices=("fp32", "fp64"), default="fp32", help="GDP state and recurrence dtype")
     ap.add_argument("--mtp", type=int, default=0, help="also score the MTP head for this many chained steps")
+    ap.add_argument("--mtp-h", help="only the MTP layer, on another engine's trunk output <dir>/<fixture><suffix>-h.f32")
+    ap.add_argument("--mtp-h-suffix", default="", help="the suffix of the --mtp-h files")
     ap.add_argument("--device", default="cpu")
     ap.add_argument("--threads", type=int, default=0)
     ap.add_argument("--top-k", type=int, default=32)

@@ -362,6 +362,11 @@ impl ImageRows {
         Ok(true)
     }
 
+    /// The row index the last [`ImageRows::prepare`] uploaded (device i32 [t]: the image embedding row, or -1).
+    pub fn rows_addr(&self) -> u64 {
+        self.rows.addr()
+    }
+
     /// Replaces the three residual streams (FP32 [t, 3, D] at `streams`) of the chunk's `[IMG]` tokens with
     /// their image embedding rows, per the row index the last [`ImageRows::prepare`] uploaded.
     pub fn apply(&self, s: &Stream, streams: u64, t: usize) -> Result<()> {

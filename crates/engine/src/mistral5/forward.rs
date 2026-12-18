@@ -90,17 +90,45 @@ macro_rules! op {
     }};
 }
 
-/// Per-sequence state: the GDP recurrent and conv states, the FP8 KV cache and the indexer keys.
+/// Most drafts the MTP layer chains per step ([`Model::commit`]); a verification step feeds the pending token and
+/// up to this many drafts.
+pub const MAX_DRAFTS: usize = 3;
+pub const MAX_VERIFY: usize = MAX_DRAFTS + 1;
+
+/// Bytes of one GDP block's recurrent state (FP32 [GH, GV, GK]) and conv state (FP32 [3, GCONV]).
+const GDP_STATE: usize = m5::GH * m5::GV * m5::GK * F32;
+const GDP_CONV: usize = 3 * m5::GCONV * F32;
+
+/// The MTP layer's caches of a sequence: BF16 KV rows [cap, KV16_ROW], indexer key codes [cap, ID] and scales [cap].
+struct MtpCache {
+    kv: u64,
+    ikc: u64,
+    iks: u64,
+    /// The main model's final hidden state at position pos - 1 (FP32 [D]), while mtp_pos is pos - 1.
+    h_last: u64,
+}
+
+/// Per-sequence state: the GDP recurrent and conv states, the FP8 KV cache and the indexer keys; with the MTP
+/// layer ([`State::enable_mtp`]) its caches too.
 pub struct State {
     pub pos: usize,
     pub cap: usize,
-    /// Per block: (state FP32 [GH, GV, GK], conv FP32 [3, GCONV]) for GDP blocks.
+    /// Per block: (state FP32 [GH, GV, GK], conv FP32 [3, GCONV]) for GDP blocks, inside `gdp_base`.
     gdp: Vec<Option<(u64, u64)>>,
     /// Per block: (KV codes [cap, KV_ROW], KV scales [cap, 4], indexer key codes [cap, ID], indexer key scales [cap]).
     kv: Vec<Option<(u64, u64, u64, u64)>>,
-    gdp_bytes: Vec<(u64, usize)>,
+    /// Every GDP block's state then conv state, block after block (GDP_STATE + GDP_CONV bytes each).
+    gdp_base: u64,
+    gdp_bytes: usize,
     /// Image embeddings for the sequence's `[IMG]` tokens (spliced in after the token embedding).
     pub images: Option<super::vision::ImageRows>,
+    mtp: Option<MtpCache>,
+    mtp_paused: Option<MtpCache>,
+    /// The MTP layer has processed positions < mtp_pos (its row at position q reads the token at q + 1 and the
+    /// main model's hidden state at q): pos - 1 (h_last holds the hidden state at pos - 1) or pos.
+    pub mtp_pos: usize,
+    /// A verification step not committed yet: its first position and tokens.
+    uncommitted: Option<(usize, Vec<i32>)>,
     _buffers: Vec<DeviceBuffer>,
 }
 
@@ -113,19 +141,17 @@ impl State {
             buffers.push(b);
             Ok(a)
         };
+        let n_gdp = model.blocks.iter().filter(|b| b.spec.mixer == MixerKind::Gdp).count();
+        let gdp_bytes = n_gdp * (GDP_STATE + GDP_CONV);
+        let gdp_base = alloc(gdp_bytes)?;
         let mut gdp = Vec::new();
         let mut kv = Vec::new();
-        let mut gdp_bytes = Vec::new();
+        let mut at = gdp_base;
         for b in &model.blocks {
             match b.spec.mixer {
                 MixerKind::Gdp => {
-                    let sb = m5::GH * m5::GV * m5::GK * F32;
-                    let cb = 3 * m5::GCONV * F32;
-                    let st = alloc(sb)?;
-                    let cv = alloc(cb)?;
-                    gdp_bytes.push((st, sb));
-                    gdp_bytes.push((cv, cb));
-                    gdp.push(Some((st, cv)));
+                    gdp.push(Some((at, at + GDP_STATE as u64)));
+                    at += (GDP_STATE + GDP_CONV) as u64;
                     kv.push(None);
                 }
                 MixerKind::Dsa => {
@@ -140,17 +166,91 @@ impl State {
             }
         }
         s.synchronize()?;
-        Ok(Self { pos: 0, cap, gdp, kv, gdp_bytes, images: None, _buffers: buffers })
+        Ok(Self { pos: 0, cap, gdp, kv, gdp_base, gdp_bytes, images: None, mtp: None, mtp_paused: None, mtp_pos: 0, uncommitted: None, _buffers: buffers })
+    }
+
+    /// Allocates the MTP layer's caches (the model must have the layer): [`Model::forward`] then keeps them up
+    /// to date and [`Model::commit`] drafts. Call before the first token.
+    pub fn enable_mtp(&mut self, model: &Model) -> Result<()> {
+        ensure!(model.mtp.is_some(), "the model has no MTP layer");
+        ensure!(self.pos == 0, "MTP enabled on a sequence that has started");
+        if self.mtp.is_some() {
+            return Ok(());
+        }
+        let cap = self.cap;
+        let mut alloc = |bytes: usize| -> Result<u64> {
+            let b = DeviceBuffer::zeroed(bytes.max(16))?;
+            let a = b.addr();
+            self._buffers.push(b);
+            Ok(a)
+        };
+        self.mtp = Some(MtpCache { kv: alloc(cap * m5::KV16_ROW)?, ikc: alloc(cap * m5::ID)?, iks: alloc(cap * F32)?, h_last: alloc(m5::D * F32)? });
+        self.mtp_pos = 0;
+        Ok(())
+    }
+
+    pub fn mtp_on(&self) -> bool {
+        self.mtp.is_some()
+    }
+
+    /// A copy of the sequence's position and recurrent states (for benches and checks that decode several times
+    /// from one prefill: [`State::restore`]; cache rows below the position are not copied, decoding does not
+    /// rewrite them).
+    pub fn save(&self, s: &Stream) -> Result<Saved> {
+        ensure!(self.uncommitted.is_none(), "save with a verification step pending");
+        let extra = if self.mtp.is_some() { m5::D * F32 } else { 0 };
+        let buf = DeviceBuffer::new(self.gdp_bytes + extra)?;
+        s.copy_d2d(buf.addr(), self.gdp_base, self.gdp_bytes)?;
+        if let Some(m) = &self.mtp {
+            s.copy_d2d(buf.addr() + self.gdp_bytes as u64, m.h_last, extra)?;
+        }
+        Ok(Saved { pos: self.pos, mtp_pos: self.mtp_pos, buf })
+    }
+
+    /// Back to a [`State::save`] of this sequence.
+    pub fn restore(&mut self, v: &Saved, s: &Stream) -> Result<()> {
+        s.copy_d2d(self.gdp_base, v.buf.addr(), self.gdp_bytes)?;
+        if let Some(m) = &self.mtp {
+            s.copy_d2d(m.h_last, v.buf.addr() + self.gdp_bytes as u64, m5::D * F32)?;
+        }
+        self.pos = v.pos;
+        self.mtp_pos = v.mtp_pos;
+        self.uncommitted = None;
+        Ok(())
+    }
+
+    /// Turns the MTP layer's upkeep off (plain decoding; the caches stay) or back on ([`State::restore`] a state
+    /// saved with it on before drafting again).
+    pub fn pause_mtp(&mut self, paused: bool) {
+        if paused {
+            self.mtp_paused = self.mtp.take().or(self.mtp_paused.take());
+        } else if self.mtp.is_none() {
+            self.mtp = self.mtp_paused.take();
+        }
     }
 
     /// Back to an empty sequence.
     pub fn reset(&mut self, s: &Stream) -> Result<()> {
-        for &(a, n) in &self.gdp_bytes {
-            s.memset(a, 0, n)?;
-        }
+        s.memset(self.gdp_base, 0, self.gdp_bytes)?;
         self.pos = 0;
+        self.mtp_pos = 0;
+        self.uncommitted = None;
         Ok(())
     }
+}
+
+/// See [`State::save`].
+pub struct Saved {
+    pos: usize,
+    mtp_pos: usize,
+    buf: DeviceBuffer,
+}
+
+/// Drafts of the MTP layer and the probability it states for each.
+#[derive(Clone, Debug, Default)]
+pub struct Drafts {
+    pub tokens: Vec<i32>,
+    pub conf: Vec<f32>,
 }
 
 /// Scratch for chunks of up to `chunk` tokens and `head_rows` logit rows at a time.
@@ -216,13 +316,29 @@ pub struct Workspace {
     pub argmax_scratch: u64,
     pub argmax_out: u64,
     pub dump: Option<std::path::PathBuf>,
-    /// Captured small steps by (rows, key-count bucket, state).
-    graphs: std::cell::RefCell<std::collections::HashMap<(usize, usize, u64), Graph>>,
+    /// Captured small steps by (rows, key-count bucket, state, GDP records).
+    graphs: std::cell::RefCell<std::collections::HashMap<(usize, usize, u64, bool), Graph>>,
     /// The shared expert runs on this side stream beside the routed experts (forked from and joined into
     /// the step's stream).
     side: Stream,
     fork: Event,
     join: Event,
+    /// GDP records of a verification step: per row but the last, every GDP block's state and conv state in the
+    /// state block's layout ([`State`]'s gdp_bytes each).
+    rec: u64,
+    rec_row: usize,
+    /// MTP pass: I32 [1 + chunk] (the first row's position, then the tokens), hidden inputs, embedding rows, the
+    /// layer's input x, x + attention, the outputs (FP32 [chunk, D] each).
+    mtok: u64,
+    mh: u64,
+    memb: u64,
+    mx: u64,
+    mr2: u64,
+    pub mout: u64,
+    /// The last MTP pass's last output row (the next draft's hidden input).
+    mout_last: std::cell::Cell<u64>,
+    /// Captured MTP passes by (rows, key-count bucket, cache, heads).
+    mgraphs: std::cell::RefCell<std::collections::HashMap<(usize, usize, u64, bool), Graph>>,
 
     _buffers: Vec<DeviceBuffer>,
 }
@@ -244,6 +360,10 @@ impl Workspace {
             Ok(a)
         };
         let proj_w = m5::G_PROJ.max(m5::A_PROJ);
+        let n_gdp = model.blocks.iter().filter(|b| b.spec.mixer == MixerKind::Gdp).count();
+        let rec_row = n_gdp * (GDP_STATE + GDP_CONV);
+        let mtp = model.mtp.is_some();
+        let mc = if mtp { c } else { 1 };
         let hidden = cfg.hidden.max(m5::EH);
         let vocab = cfg.vocab;
         Ok(Self {
@@ -303,6 +423,16 @@ impl Workspace {
             side: Stream::new()?,
             fork: Event::new()?,
             join: Event::new()?,
+            rec: alloc(if c >= MAX_VERIFY { MAX_DRAFTS * rec_row } else { 0 })?,
+            rec_row,
+            mtok: alloc((mc + 1) * 4)?,
+            mh: alloc(mc * d * F32)?,
+            memb: alloc(mc * d * F32)?,
+            mx: alloc(mc * d * F32)?,
+            mr2: alloc(mc * d * F32)?,
+            mout: alloc(mc * d * F32)?,
+            mout_last: Default::default(),
+            mgraphs: Default::default(),
 
             _buffers: buffers,
         })
@@ -387,8 +517,211 @@ fn lin(f8: &F8Map, s: &Stream, ws: &Workspace, x: u64, ldx: usize, w: u64, y: u6
 
 impl Model {
     /// Runs `tokens` (the next tokens of the sequence in `st`) through the trunk; leaves the normalized final
-    /// hidden state of every token in `ws.hf` (FP32 [t, D]).
+    /// hidden state of every token in `ws.hf` (FP32 [t, D]). With the MTP layer on ([`State::enable_mtp`]), the
+    /// layer then catches up over the positions whose next token is known.
     pub fn forward(&self, st: &mut State, ws: &Workspace, s: &Stream, tokens: &[i32]) -> Result<()> {
+        ensure!(st.uncommitted.is_none(), "a verification step was not committed");
+        let p0 = st.pos;
+        self.trunk(st, ws, s, tokens, false)?;
+        if st.mtp.is_some() {
+            self.mtp_catch_up(st, ws, s, p0, tokens, tokens.len(), None)?;
+        }
+        Ok(())
+    }
+
+    /// A verification step: the pending token and up to [`MAX_DRAFTS`] drafts through the trunk like
+    /// [`Model::forward`] (every row's bits as in a plain step), keeping each row's GDP states as records until
+    /// [`Model::commit`], which must follow before any other step of the sequence.
+    pub fn verify(&self, st: &mut State, ws: &Workspace, s: &Stream, tokens: &[i32]) -> Result<()> {
+        ensure!(st.uncommitted.is_none(), "a verification step was not committed");
+        ensure!((1..=MAX_VERIFY).contains(&tokens.len()), "{} tokens in a verification step (1 to {MAX_VERIFY})", tokens.len());
+        ensure!(ws.chunk >= MAX_VERIFY, "workspace of {} rows: no room for verification records", ws.chunk);
+        let p0 = st.pos;
+        self.trunk(st, ws, s, tokens, true)?;
+        st.uncommitted = Some((p0, tokens.to_vec()));
+        Ok(())
+    }
+
+    /// Ends a step for drafting. After [`Model::verify`]: keeps the first `keep` fed tokens (1 ..= their count;
+    /// the GDP states of the kept rows are committed, the position is set after them). After a plain step
+    /// (`keep` 0): nothing changes in the trunk. Then, when the next token is known (`next`, chosen after the
+    /// kept rows), the MTP layer runs up to it and drafts up to `want` tokens after it (greedy, each with its
+    /// stated probability). Without the MTP layer: no drafts.
+    pub fn commit(&self, st: &mut State, ws: &Workspace, s: &Stream, keep: usize, next: Option<i32>, want: usize) -> Result<Drafts> {
+        self.commit_with(st, ws, s, keep, next, want, &mut |_| true)
+    }
+
+    /// [`Model::commit`], asking `more` (with the stated probabilities of the drafts so far) before each further
+    /// draft pass: each costs about a one-token step's head, so a policy can stop once more drafts would not pay.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_with(&self, st: &mut State, ws: &Workspace, s: &Stream, keep: usize, next: Option<i32>, want: usize, more: &mut dyn FnMut(&[f32]) -> bool) -> Result<Drafts> {
+        let mut out = Drafts::default();
+        let fed = match st.uncommitted.take() {
+            Some((a, toks)) => {
+                let t = toks.len();
+                ensure!((1..=t).contains(&keep), "commit: keep {keep} of {t} rows");
+                if keep < t {
+                    // The GDP states after the last kept row.
+                    s.copy_d2d(st.gdp_base, ws.rec + ((keep - 1) * ws.rec_row) as u64, st.gdp_bytes)?;
+                }
+                st.pos = a + keep;
+                Some((a, toks))
+            }
+            None => {
+                ensure!(keep == 0, "commit: keep {keep} after a plain step");
+                None
+            }
+        };
+        if st.mtp.is_none() {
+            return Ok(out);
+        }
+        let want = if next.is_some() { want.min(MAX_DRAFTS).min(st.cap.saturating_sub(st.pos + 1)) } else { 0 };
+        let rows = match &fed {
+            Some((a, toks)) => self.mtp_catch_up(st, ws, s, *a, toks, keep, next)?,
+            None if next.is_some() => self.mtp_catch_up(st, ws, s, st.pos, &[], 0, next)?,
+            None => 0,
+        };
+        // The drafting row is the pass's last (none: the layer had drafted after this token already).
+        if want == 0 || next.is_none() || rows == 0 {
+            return Ok(out);
+        }
+        // The pass's last row drafts; each further draft is one row (the previous draft's MTP output as the
+        // hidden input, the draft as the token).
+        let vocab = self.cfg.vocab;
+        let mut pos = st.pos;
+        loop {
+            k::argmax(s, ws.logits, 1, vocab, vocab, ws.argmax_scratch, ws.argmax_out)?;
+            k::row_lse(s, ws.logits, 1, vocab, vocab, ws.argmax_out, ws.lse, ws.target)?;
+            let tok = s.download::<i32>(ws.argmax_out, 1)?[0];
+            let lse = s.download::<f32>(ws.lse, 1)?[0];
+            let tgt = s.download::<f32>(ws.target, 1)?[0];
+            out.tokens.push(tok);
+            out.conf.push((tgt - lse).exp());
+            if out.tokens.len() >= want || !more(&out.conf) {
+                break;
+            }
+            // The draft's row at the next position (its cache row is rewritten by the next catch-up).
+            s.copy_d2d(ws.mh, ws.mout_last.get(), m5::D * F32)?;
+            self.mtp_pass(st, ws, s, pos, &[tok], true, false)?;
+            pos += 1;
+        }
+        Ok(out)
+    }
+
+    /// The MTP layer over the rows from `st.mtp_pos` up to the last one whose next token is known, after a step
+    /// fed `toks` at positions a.. of which the first `kept` are kept (the main model's hidden states of those
+    /// rows in `ws.hf`, `st.pos` after them), and with `next` the token after them (that row drafts: its logits
+    /// in `ws.logits`).
+    fn mtp_catch_up(&self, st: &mut State, ws: &Workspace, s: &Stream, a: usize, toks: &[i32], kept: usize, next: Option<i32>) -> Result<usize> {
+        let d = m5::D;
+        let end = a + kept; // == st.pos
+        ensure!(end == st.pos, "MTP catch-up at {end}, sequence at {}", st.pos);
+        let mtp = st.mtp.as_ref().expect("MTP caches");
+        let start = st.mtp_pos;
+        ensure!(start + 1 >= a && start <= end, "MTP layer at {start}, the step at {a}..{end}");
+        // Rows q = start .. (next ? end : end - 1): token at q + 1, hidden state at q (h_last for a - 1).
+        let mut tokens = Vec::new();
+        let mut rows = 0;
+        let hrow = |q: usize| -> u64 { if q + 1 == a { mtp.h_last } else { ws.hf + ((q - a) * d * F32) as u64 } };
+        let last = if next.is_some() { end } else { end.saturating_sub(1) };
+        let mut q = start;
+        while q < last {
+            tokens.push(if q + 1 < end { toks[q + 1 - a] } else { next.unwrap() });
+            q += 1;
+        }
+        let n = tokens.len();
+        if n > 0 {
+            ensure!(n <= ws.chunk, "MTP pass of {n} rows (workspace {})", ws.chunk);
+            // Hidden inputs: h_last (row a - 1) and the step's rows, contiguous.
+            let mut q = start;
+            while q < last {
+                let src = hrow(q);
+                let run = if q + 1 == a { 1 } else { last - q };
+                s.copy_d2d(ws.mh + (rows * d * F32) as u64, src, run * d * F32)?;
+                rows += run;
+                q += run;
+            }
+        }
+        // h_last: the hidden state at end - 1 once the layer stops one short of the end.
+        let h_new = if next.is_none() && end > 0 { Some(hrow(end - 1)) } else { None };
+        if n > 0 {
+            self.mtp_pass(st, ws, s, start, &tokens, next.is_some(), true)?;
+        }
+        if let Some(src) = h_new.filter(|&src| src != mtp.h_last) {
+            s.copy_d2d(mtp.h_last, src, d * F32)?;
+        }
+        st.mtp_pos = last;
+        Ok(n)
+    }
+
+    /// One MTP pass over `tokens` at positions pos.. with hidden inputs in `ws.mh`: writes the layer's cache rows
+    /// and outputs (`ws.mout`); with `heads`, the last row's logits into `ws.logits`. `images`: splice the
+    /// sequence's image embeddings for `[IMG]` tokens.
+    fn mtp_pass(&self, st: &State, ws: &Workspace, s: &Stream, pos: usize, tokens: &[i32], heads: bool, images: bool) -> Result<()> {
+        let n = tokens.len();
+        ensure!(n > 0 && pos + n <= st.cap && pos + n <= ws.score_cap, "MTP pass of {n} rows at {pos}");
+        let mut up = Vec::with_capacity(n + 1);
+        up.push(pos as i32);
+        up.extend_from_slice(tokens);
+        s.upload_to(ws.mtok, &up)?;
+        let img = match (&st.images, images) {
+            (Some(img), true) if img.prepare(s, pos + 1, n)? => img.rows_addr(),
+            _ => 0,
+        };
+        let cache = st.mtp.as_ref().expect("MTP caches").kv;
+        if img == 0 && n <= GRAPH_ROWS && graphs_on(ws) {
+            let kmax = (pos + n).div_ceil(GRAPH_KEYS) * GRAPH_KEYS;
+            let key = (n, kmax, cache, heads);
+            let mut graphs = ws.mgraphs.borrow_mut();
+            if !graphs.contains_key(&key) {
+                if graphs.len() >= MAX_GRAPHS {
+                    graphs.clear();
+                }
+                let g = Graph::capture(s, |s| self.mtp_body(st, ws, s, n, kmax, heads, 0))?;
+                graphs.insert(key, g);
+            }
+            graphs[&key].launch(s)?;
+        } else {
+            self.mtp_body(st, ws, s, n, pos + n, heads, img)?;
+        }
+        ws.mout_last.set(ws.mout + ((n - 1) * m5::D * F32) as u64);
+        Ok(())
+    }
+
+    /// The MTP layer for `n` rows at the device position `ws.mtok[0]` (see [`Model::mtp_pass`]). Enqueues only.
+    fn mtp_body(&self, st: &State, ws: &Workspace, s: &Stream, n: usize, kmax: usize, heads: bool, img: u64) -> Result<()> {
+        let m = self.mtp.as_ref().expect("MTP layer");
+        let c = st.mtp.as_ref().expect("MTP caches");
+        let cfg = &self.cfg;
+        let d = m5::D;
+        let eps = cfg.eps;
+        let emb = st.images.as_ref().map_or(0, |i| i.emb.addr());
+        op!(s, "mtp", {
+            m5::embed_rows(s, ws.mtok + 4, n, self.embed, img, if img != 0 { emb } else { 0 }, ws.memb)?;
+            m5::rmsnorm(s, ws.memb, d, n, d, m.norm_e, eps, 0, 2 * d, ws.h)?;
+            m5::rmsnorm(s, ws.mh, d, n, d, m.norm_h, eps, 0, 2 * d, ws.h + (d * F32) as u64)?;
+            lin(&self.f8, s, ws, ws.h, 2 * d, m.linear, ws.mx, d, n, d, 2 * d)?;
+            m5::rmsnorm(s, ws.mx, d, n, d, m.att_norm, eps, 0, d, ws.a_f)?;
+            m5::rmsnorm(s, ws.mx, d, n, d, m.moe.shortcut.norm, eps, 0, d, ws.u_f)
+        })?;
+        self.dsa(&m.dsa, (c.kv, 0, c.ikc, c.iks), true, ws, s, n, kmax, ws.mtok, cfg.mtp_ieps)?;
+        op!(s, "mtp", {
+            m5::add3(s, ws.mx, ws.y, 0, ws.mr2, n * d)?;
+            m5::rmsnorm(s, ws.mr2, d, n, d, m.ffn_norm, eps, 0, d, ws.f_f)
+        })?;
+        self.moe(&m.moe, ws, s, n)?;
+        op!(s, "mtp", {
+            m5::add3(s, ws.y, ws.y2, ws.mr2, ws.mx, n * d)?;
+            m5::rmsnorm(s, ws.mx, d, n, d, m.out_norm, eps, 0, d, ws.mout)
+        })?;
+        if heads {
+            self.logits_at(ws, s, ws.mout + ((n - 1) * d * F32) as u64, 1)?;
+        }
+        Ok(())
+    }
+
+    /// The trunk for `tokens` at `st.pos` (a graph for few rows); `rec`: keep GDP records (a verification step).
+    fn trunk(&self, st: &mut State, ws: &Workspace, s: &Stream, tokens: &[i32], rec: bool) -> Result<()> {
         let t = tokens.len();
         ensure!(t > 0 && t <= ws.chunk, "chunk of {t} tokens (workspace {})", ws.chunk);
         ensure!(st.pos + t <= st.cap, "sequence of {} tokens exceeds the state's {}", st.pos + t, st.cap);
@@ -405,29 +738,30 @@ impl Model {
             Some(img) => img.prepare(s, pos, t)?,
             None => false,
         };
+        let rec = rec && t > 1;
         if !images && t <= GRAPH_ROWS && graphs_on(ws) {
             let kmax = (pos + t).div_ceil(GRAPH_KEYS) * GRAPH_KEYS;
-            let key = (t, kmax, st.gdp_bytes.first().map_or(0, |x| x.0));
+            let key = (t, kmax, st.gdp_base, rec);
             let mut graphs = ws.graphs.borrow_mut();
             if !graphs.contains_key(&key) {
                 if graphs.len() >= MAX_GRAPHS {
                     graphs.clear();
                 }
-                let g = Graph::capture(s, |s| self.body(st, ws, s, t, kmax, false))?;
+                let g = Graph::capture(s, |s| self.body(st, ws, s, t, kmax, false, rec))?;
                 graphs.insert(key, g);
             }
             graphs[&key].launch(s)?;
         } else {
-            self.body(st, ws, s, t, pos + t, images)?;
+            self.body(st, ws, s, t, pos + t, images, rec)?;
         }
         st.pos += t;
         Ok(())
     }
 
     /// The trunk for `t` rows at the device position `ws.tok[0]`; `kmax` >= the last row's key count (sizes the
-    /// indexer grid); `images`: splice the image rows [`super::vision::ImageRows::prepare`] uploaded. Enqueues
-    /// only (capturable).
-    fn body(&self, st: &State, ws: &Workspace, s: &Stream, t: usize, kmax: usize, images: bool) -> Result<()> {
+    /// indexer grid); `images`: splice the image rows [`super::vision::ImageRows::prepare`] uploaded; `rec`: GDP
+    /// records of every row but the last into `ws.rec`. Enqueues only (capturable).
+    fn body(&self, st: &State, ws: &Workspace, s: &Stream, t: usize, kmax: usize, images: bool, rec: bool) -> Result<()> {
         let cfg = &self.cfg;
         let d = m5::D;
         let eps = cfg.eps;
@@ -438,6 +772,7 @@ impl Model {
             let img = st.images.as_ref().expect("image rows prepared");
             op!(s, "embed", img.apply(s, ws.streams, t))?;
         }
+        let mut gdp_i = 0;
         for (bi, b) in self.blocks.iter().enumerate() {
             let moe = match &b.ffn {
                 Some((_, _, Ffn::Moe(m))) => Some(m.as_ref()),
@@ -469,58 +804,22 @@ impl Model {
                 Mixer::Gdp(g) => {
                     let (state, conv) = st.gdp[bi].unwrap();
                     let ld = m5::G_PROJ;
+                    // This block's records: row r at ws.rec + r * rec_row + (its offset in the state block).
+                    let (rs, rc) = if rec {
+                        let at = ws.rec + (gdp_i * (GDP_STATE + GDP_CONV)) as u64;
+                        (at, at + GDP_STATE as u64)
+                    } else {
+                        (0, 0)
+                    };
+                    gdp_i += 1;
+                    let rld = ws.rec_row / F32;
                     op!(s, "gdp.proj", lin(&self.f8, s, ws, ws.a_f, d, g.proj, ws.proj, ld, t, ld, d))?;
-                    op!(s, "gdp.conv", m5::gdp_conv(s, ws.proj, ld, t, g.conv, conv, ws.conv))?;
-                    op!(s, "gdp.scan", m5::gdp_scan(s, ws.conv, ws.proj, ld, g.a_log, g.dt_bias, state, t, ws.o, m5::GZ))?;
+                    op!(s, "gdp.conv", m5::gdp_conv_rec(s, ws.proj, ld, t, g.conv, conv, ws.conv, rc, rld))?;
+                    op!(s, "gdp.scan", m5::gdp_scan_rec(s, ws.conv, ws.proj, ld, g.a_log, g.dt_bias, state, t, ws.o, m5::GZ, rs, rld))?;
                     op!(s, "gdp.norm", m5::gdp_gated_norm(s, ws.o, m5::GZ, ws.proj + (m5::G_Z_COL * F32) as u64, ld, g.o_norm, eps, t, 0, ws.x_f))?;
                     op!(s, "gdp.wo", lin(&self.f8, s, ws, ws.x_f, m5::GZ, g.wo, ws.y, d, t, d, m5::GZ))?;
                 }
-                Mixer::Dsa(a) => {
-                    let (kv, kvs, ikc, iks) = st.kv[bi].unwrap();
-                    let ld = m5::A_PROJ;
-                    let col = |c: usize| ws.proj + (c * F32) as u64;
-                    op!(s, "dsa.proj", lin(&self.f8, s, ws, ws.a_f, d, a.proj, ws.proj, ld, t, ld, d))?;
-                    // Append K and V (FP8, a scale per 128) and the indexer keys (LayerNorm, FP8) to the cache.
-                    op!(s, "dsa.kvq", {
-                    // Rows from the device position.
-                    m5::fp8_group(s, col(m5::A_K_COL), ld, t, m5::AD, kv, m5::KV_ROW, kvs, m5::KV_SCALES, dpos)?;
-                    m5::fp8_group(s, col(m5::A_V_COL), ld, t, m5::AD, kv + m5::AD as u64, m5::KV_ROW, kvs + (2 * F32) as u64, m5::KV_SCALES, dpos)?;
-                    m5::layernorm(s, col(m5::A_IK_COL), ld, t, m5::ID, a.k_norm_w, a.k_norm_b, cfg.ieps, 0, m5::ID, ws.ik)?;
-                    m5::fp8_group(s, ws.ik, m5::ID, t, m5::ID, ikc, m5::ID, iks, 1, dpos)?;
-                    // Indexer queries: LayerNorm(a) -> wq_b -> FP8 per head.
-                    let iw = m5::IH * m5::ID;
-                    m5::layernorm(s, ws.a_f, d, t, d, a.q_norm_w, a.q_norm_b, cfg.ieps, 0, d, ws.qin_f)?;
-                    lin(&self.f8, s, ws, ws.qin_f, d, a.wq_b, ws.iq, iw, t, iw, d)?;
-                    m5::fp8_group(s, ws.iq, iw, t, iw, ws.iqc, iw, ws.iqs, m5::IH, 0)?;
-                    Ok::<(), anyhow::Error>(())
-                    })?;
-                    // Top-k keys per query.
-                    let iw = m5::IH * m5::ID;
-                    let lds = ws.score_cap;
-                    for r0 in (0..t).step_by(ws.score_rows) {
-                        let rr = ws.score_rows.min(t - r0);
-                        op!(s, "dsa.score", m5::index_scores(
-                            s,
-                            ws.iqc + (r0 * iw) as u64,
-                            ws.iqs + (r0 * m5::IH * F32) as u64,
-                            ws.proj + (r0 * ld * F32) as u64,
-                            ld,
-                            ikc,
-                            iks,
-                            r0,
-                            dpos,
-                            kmax,
-                            rr,
-                            cfg.topk,
-                            ws.scores,
-                            lds,
-                        ))?;
-                        op!(s, "dsa.select", m5::select(s, ws.scores, lds, r0, dpos, rr, cfg.topk, ws.sel + (r0 * cfg.topk * 4) as u64, ws.cnt + (r0 * 4) as u64))?;
-                    }
-                    let aw = m5::AH * m5::AD;
-                    op!(s, "dsa.attn", m5::attention(s, ws.proj, ld, kv, kvs, ws.sel, ws.cnt, cfg.topk, t, ws.att, aw, ws.att_part))?;
-                    op!(s, "dsa.wo", lin(&self.f8, s, ws, ws.att, aw, a.wo, ws.y, d, t, d, aw))?;
-                }
+                Mixer::Dsa(a) => self.dsa(a, st.kv[bi].unwrap(), false, ws, s, t, kmax, dpos, cfg.ieps)?,
             }
             if fuse {
                 let reads = match &b.ffn {
@@ -549,74 +848,7 @@ impl Model {
                         }
                     }
                     Ffn::Moe(m) => {
-                        let (lat, eh, ke) = (m5::LAT, m5::EH, m5::KE);
-                        // The shared expert (on the FFN read) beside the routed path.
-                        // Only while every GEMM of both paths is a skinny one (MXFP8, k a multiple of 128): the others
-                        // share the split scratch.
-                        let skinny_fits = |kk: usize| t <= SKINNY_ROWS && kk.is_multiple_of(128);
-                        let overlap = overlap_on() && skinny_fits(d) && skinny_fits(eh) && skinny_fits(lat);
-                        let shared = |s: &Stream| -> Result<()> {
-                            op!(s, "moe.shared", {
-                                lin_act(&self.f8, s, ws, ws.f_f, d, m.sh1, ws.h, eh, t, eh, d, cfg.clamp)?;
-                                lin(&self.f8, s, ws, ws.h, eh, m.sh2, ws.y2, d, t, d, eh)
-                            })
-                        };
-                        if overlap {
-                            ws.fork.record(s)?;
-                            ws.side.wait(&ws.fork)?;
-                            shared(&ws.side)?;
-                            ws.join.record(&ws.side)?;
-                        }
-                        // The plan before the down projection: the expert kernels read it before their PDL wait.
-                        // (Not on a side stream: a captured PDL launch turns every incoming edge, the join's
-                        // too, into a programmatic one, and fc1 reads the plan before its wait.)
-                        if fuse {
-                            op!(s, "moe.router", m5::router_plan(s, ws.u_f, d, m.gate, m.bias, cfg.routed_scale, t, ws.ids, ws.wts, ws.router_sk, ws.offsets, ws.pair_tok, ws.pair_of))?;
-                        } else {
-                            op!(s, "moe.router", m5::router(s, ws.u_f, d, m.gate, m.bias, cfg.routed_scale, t, ws.ids, ws.wts, ws.router_sk))?;
-                            op!(s, "moe.plan", m5::moe_plan(s, ws.ids, t, ws.offsets, ws.pair_tok, ws.pair_of))?;
-                        }
-                        // Few tokens: the kernels over the active experts only (the same bits). Fused, the fc1
-                        // kernel quantizes its input and output rows (MXFP8) itself.
-                        let gemv = t <= SKINNY_ROWS;
-                        let mx_fused = fuse && gemv;
-                        op!(s, "moe.down", {
-                            lin(&self.f8, s, ws, ws.u_f, d, m.down, ws.lat, lat, t, lat, d)?;
-                            if mx_fused { Ok(()) } else { m5::mxfp8_rows(s, ws.lat, lat, t, lat, ws.lat, lat) }
-                        })?;
-                        op!(s, "moe.fc1", if mx_fused {
-                            m5::expert_gemv_fc1_mx(s, ws.lat, lat, ws.pair_tok, ws.offsets, t * ke, m.w1c, m.w1s, eh, lat, cfg.clamp, ws.eh, eh)
-                        } else if gemv {
-                            m5::expert_gemv(s, true, ws.lat, lat, ws.pair_tok, ws.offsets, t * ke, m.w1c, m.w1s, eh, lat, cfg.clamp, ws.eh, eh)
-                        } else {
-                            m5::expert_gemm(s, true, ws.lat, lat, ws.pair_tok, ws.offsets, t * ke, m.w1c, m.w1s, eh, lat, cfg.clamp, ws.eh, eh)
-                        })?;
-                        op!(s, "moe.fc2", {
-                            if !mx_fused {
-                                m5::mxfp8_rows(s, ws.eh, eh, t * ke, eh, ws.eh, eh)?;
-                            }
-                            if gemv {
-                                m5::expert_gemv(s, false, ws.eh, eh, 0, ws.offsets, t * ke, m.w2c, m.w2s, lat, eh, cfg.clamp, ws.ey, lat)
-                            } else {
-                                m5::expert_gemm(s, false, ws.eh, eh, 0, ws.offsets, t * ke, m.w2c, m.w2s, lat, eh, cfg.clamp, ws.ey, lat)
-                            }
-                        })?;
-                        op!(s, "moe.up", {
-                            if fuse {
-                                m5::combine_norm(s, ws.ey, lat, ws.pair_of, ws.wts, t, m.norm, eps, ws.acc_f, lat)?;
-                            } else {
-                                m5::moe_combine(s, ws.ey, lat, ws.pair_of, ws.wts, t, ws.acc, lat)?;
-                                m5::rmsnorm(s, ws.acc, lat, t, lat, m.norm, eps, 0, lat, ws.acc_f)?;
-                            }
-                            lin(&self.f8, s, ws, ws.acc_f, lat, m.up, ws.y, d, t, d, lat)
-                        })?;
-                        // Safe with PDL: the join edge becomes programmatic in the capture, and the write
-                        // reads y2 only after its wait (which covers every programmatic predecessor).
-                        if overlap {
-                            s.wait(&ws.join)?;
-                        } else {
-                            shared(s)?;
-                        }
+                        self.moe(m, ws, s, t)?;
                         if fuse {
                             op!(s, "write", m5::write_read(s, ws.streams, t, &wr.ret, &wr.w, ws.y, ws.y2, d, &next_reads(bi), eps))?;
                         } else {
@@ -635,13 +867,156 @@ impl Model {
         Ok(())
     }
 
+    /// A sparse-MQA mixer over `t` rows of `ws.a_f` at the device position `dpos`, its output in `ws.y`; `cache`:
+    /// (KV rows, KV scales, indexer key codes, indexer key scales); `b16`: BF16 KV rows without scales (the MTP
+    /// layer's) instead of E4M3 rows with scales.
+    fn dsa(&self, a: &super::Dsa, cache: (u64, u64, u64, u64), b16: bool, ws: &Workspace, s: &Stream, t: usize, kmax: usize, dpos: u64, ieps: f32) -> Result<()> {
+        let cfg = &self.cfg;
+        let d = m5::D;
+        let (kv, kvs, ikc, iks) = cache;
+        let ld = m5::A_PROJ;
+        let col = |c: usize| ws.proj + (c * F32) as u64;
+        op!(s, "dsa.proj", lin(&self.f8, s, ws, ws.a_f, d, a.proj, ws.proj, ld, t, ld, d))?;
+        // Append K and V (FP8, a scale per 128) and the indexer keys (LayerNorm, FP8) to the cache.
+        op!(s, "dsa.kvq", {
+        // Rows from the device position.
+        if b16 {
+            // K and V side by side in proj: one BF16 row of 2 AD values.
+            m5::bf16_rows(s, col(m5::A_K_COL), ld, t, 2 * m5::AD, kv, 2 * m5::AD, dpos)?;
+        } else {
+            m5::fp8_group(s, col(m5::A_K_COL), ld, t, m5::AD, kv, m5::KV_ROW, kvs, m5::KV_SCALES, dpos)?;
+            m5::fp8_group(s, col(m5::A_V_COL), ld, t, m5::AD, kv + m5::AD as u64, m5::KV_ROW, kvs + (2 * F32) as u64, m5::KV_SCALES, dpos)?;
+        }
+        m5::layernorm(s, col(m5::A_IK_COL), ld, t, m5::ID, a.k_norm_w, a.k_norm_b, ieps, 0, m5::ID, ws.ik)?;
+        m5::fp8_group(s, ws.ik, m5::ID, t, m5::ID, ikc, m5::ID, iks, 1, dpos)?;
+        // Indexer queries: LayerNorm(a) -> wq_b -> FP8 per head.
+        let iw = m5::IH * m5::ID;
+        m5::layernorm(s, ws.a_f, d, t, d, a.q_norm_w, a.q_norm_b, ieps, 0, d, ws.qin_f)?;
+        lin(&self.f8, s, ws, ws.qin_f, d, a.wq_b, ws.iq, iw, t, iw, d)?;
+        m5::fp8_group(s, ws.iq, iw, t, iw, ws.iqc, iw, ws.iqs, m5::IH, 0)?;
+        Ok::<(), anyhow::Error>(())
+        })?;
+        // Top-k keys per query.
+        let iw = m5::IH * m5::ID;
+        let lds = ws.score_cap;
+        for r0 in (0..t).step_by(ws.score_rows) {
+            let rr = ws.score_rows.min(t - r0);
+            op!(s, "dsa.score", m5::index_scores(
+                s,
+                ws.iqc + (r0 * iw) as u64,
+                ws.iqs + (r0 * m5::IH * F32) as u64,
+                ws.proj + (r0 * ld * F32) as u64,
+                ld,
+                ikc,
+                iks,
+                r0,
+                dpos,
+                kmax,
+                rr,
+                cfg.topk,
+                ws.scores,
+                lds,
+            ))?;
+            op!(s, "dsa.select", m5::select(s, ws.scores, lds, r0, dpos, rr, cfg.topk, ws.sel + (r0 * cfg.topk * 4) as u64, ws.cnt + (r0 * 4) as u64))?;
+        }
+        let aw = m5::AH * m5::AD;
+        op!(s, "dsa.attn", if b16 {
+            m5::attention16(s, ws.proj, ld, kv, ws.sel, ws.cnt, cfg.topk, t, ws.att, aw, ws.att_part)
+        } else {
+            m5::attention(s, ws.proj, ld, kv, kvs, ws.sel, ws.cnt, cfg.topk, t, ws.att, aw, ws.att_part)
+        })?;
+        op!(s, "dsa.wo", lin(&self.f8, s, ws, ws.att, aw, a.wo, ws.y, d, t, d, aw))?;
+        Ok(())
+    }
+
+    /// The latent MoE: routed(`ws.u_f`) into `ws.y` and shared(`ws.f_f`) into `ws.y2`, `t` rows.
+    fn moe(&self, m: &super::Moe, ws: &Workspace, s: &Stream, t: usize) -> Result<()> {
+        let cfg = &self.cfg;
+        let d = m5::D;
+        let eps = cfg.eps;
+        let fuse = fuse_on();
+        let (lat, eh, ke) = (m5::LAT, m5::EH, m5::KE);
+        // The shared expert (on the FFN read) beside the routed path.
+        // Only while every GEMM of both paths is a skinny one (MXFP8, k a multiple of 128): the others share the
+        // split scratch.
+        let skinny_fits = |kk: usize| t <= SKINNY_ROWS && kk.is_multiple_of(128);
+        let overlap = overlap_on() && skinny_fits(d) && skinny_fits(eh) && skinny_fits(lat);
+        let shared = |s: &Stream| -> Result<()> {
+            op!(s, "moe.shared", {
+                lin_act(&self.f8, s, ws, ws.f_f, d, m.sh1, ws.h, eh, t, eh, d, cfg.clamp)?;
+                lin(&self.f8, s, ws, ws.h, eh, m.sh2, ws.y2, d, t, d, eh)
+            })
+        };
+        if overlap {
+            ws.fork.record(s)?;
+            ws.side.wait(&ws.fork)?;
+            shared(&ws.side)?;
+            ws.join.record(&ws.side)?;
+        }
+        // The plan before the down projection: the expert kernels read it before their PDL wait.
+        // (Not on a side stream: a captured PDL launch turns every incoming edge, the join's
+        // too, into a programmatic one, and fc1 reads the plan before its wait.)
+        if fuse {
+            op!(s, "moe.router", m5::router_plan(s, ws.u_f, d, m.gate, m.bias, cfg.routed_scale, t, ws.ids, ws.wts, ws.router_sk, ws.offsets, ws.pair_tok, ws.pair_of))?;
+        } else {
+            op!(s, "moe.router", m5::router(s, ws.u_f, d, m.gate, m.bias, cfg.routed_scale, t, ws.ids, ws.wts, ws.router_sk))?;
+            op!(s, "moe.plan", m5::moe_plan(s, ws.ids, t, ws.offsets, ws.pair_tok, ws.pair_of))?;
+        }
+        // Few tokens: the kernels over the active experts only (the same bits). Fused, the fc1
+        // kernel quantizes its input and output rows (MXFP8) itself.
+        let gemv = t <= SKINNY_ROWS;
+        let mx_fused = fuse && gemv;
+        op!(s, "moe.down", {
+            lin(&self.f8, s, ws, ws.u_f, d, m.down, ws.lat, lat, t, lat, d)?;
+            if mx_fused { Ok(()) } else { m5::mxfp8_rows(s, ws.lat, lat, t, lat, ws.lat, lat) }
+        })?;
+        op!(s, "moe.fc1", if mx_fused {
+            m5::expert_gemv_fc1_mx(s, ws.lat, lat, ws.pair_tok, ws.offsets, t * ke, m.w1c, m.w1s, eh, lat, cfg.clamp, ws.eh, eh)
+        } else if gemv {
+            m5::expert_gemv(s, true, ws.lat, lat, ws.pair_tok, ws.offsets, t * ke, m.w1c, m.w1s, eh, lat, cfg.clamp, ws.eh, eh)
+        } else {
+            m5::expert_gemm(s, true, ws.lat, lat, ws.pair_tok, ws.offsets, t * ke, m.w1c, m.w1s, eh, lat, cfg.clamp, ws.eh, eh)
+        })?;
+        op!(s, "moe.fc2", {
+            if !mx_fused {
+                m5::mxfp8_rows(s, ws.eh, eh, t * ke, eh, ws.eh, eh)?;
+            }
+            if gemv {
+                m5::expert_gemv(s, false, ws.eh, eh, 0, ws.offsets, t * ke, m.w2c, m.w2s, lat, eh, cfg.clamp, ws.ey, lat)
+            } else {
+                m5::expert_gemm(s, false, ws.eh, eh, 0, ws.offsets, t * ke, m.w2c, m.w2s, lat, eh, cfg.clamp, ws.ey, lat)
+            }
+        })?;
+        op!(s, "moe.up", {
+            if fuse {
+                m5::combine_norm(s, ws.ey, lat, ws.pair_of, ws.wts, t, m.norm, eps, ws.acc_f, lat)?;
+            } else {
+                m5::moe_combine(s, ws.ey, lat, ws.pair_of, ws.wts, t, ws.acc, lat)?;
+                m5::rmsnorm(s, ws.acc, lat, t, lat, m.norm, eps, 0, lat, ws.acc_f)?;
+            }
+            lin(&self.f8, s, ws, ws.acc_f, lat, m.up, ws.y, d, t, d, lat)
+        })?;
+        // Safe with PDL: the join edge becomes programmatic in the capture, and the write
+        // reads y2 only after its wait (which covers every programmatic predecessor).
+        if overlap {
+            s.wait(&ws.join)?;
+        } else {
+            shared(s)?;
+        }
+        Ok(())
+    }
+
     /// Logits FP32 [rows, vocab] in `ws.logits` for hidden rows `row0 .. row0 + rows` of `ws.hf`:
     /// output . (hi + lo) with hi = BF16(h), lo = BF16(h - hi).
     pub fn logits(&self, ws: &Workspace, s: &Stream, row0: usize, rows: usize) -> Result<()> {
+        self.logits_at(ws, s, ws.hf + (row0 * m5::D * F32) as u64, rows)
+    }
+
+    /// [`Model::logits`] of FP32 hidden rows [rows, D] at `h`.
+    pub fn logits_at(&self, ws: &Workspace, s: &Stream, h: u64, rows: usize) -> Result<()> {
         ensure!(rows <= ws.head_rows, "{rows} logit rows (workspace {})", ws.head_rows);
         let d = m5::D;
         let v = self.cfg.vocab;
-        let h = ws.hf + (row0 * d * F32) as u64;
         let split = std::env::var("QUENCH6K_M5_HEAD").map(|v| v != "bf16").unwrap_or(true);
         if rows <= SKINNY_ROWS {
             return op!(s, "head", m5::skinny(s, h, d, self.head, v, d, ws.logits, v, rows, split));

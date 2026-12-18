@@ -7,7 +7,7 @@ use anyhow::{Context, Result, ensure};
 use clap::Subcommand;
 use quench6k_cuda::kernels as k;
 use quench6k_engine::checkpoint::Checkpoint;
-use quench6k_engine::mistral5::forward::{State, TOP_K, Workspace};
+use quench6k_engine::mistral5::forward::{MAX_DRAFTS, MAX_VERIFY, State, TOP_K, Workspace};
 use quench6k_engine::mistral5::vision::{self as m5v, ImageRows, Vision};
 use quench6k_engine::mistral5::{self as m5e, Config, Model};
 
@@ -64,6 +64,13 @@ pub enum Mistral5Cmd {
         /// vision encoder (for comparisons).
         #[arg(long)]
         image_embeds: Option<PathBuf>,
+        /// Also score the MTP layer's first step (teacher-forced: position p reads token p + 1 and the trunk's
+        /// hidden state at p, scored against token p + 2): <fixture><suffix>-mtp1.{json,bin}.
+        #[arg(long)]
+        mtp: bool,
+        /// Write the trunk's final normed hidden states (FP32 [T, D], raw) to <out>/<fixture><suffix>-h.f32.
+        #[arg(long)]
+        dump_h: bool,
     },
     /// Image embeddings of the vision encoder: from a fixture's preprocessed `image-N.npy`, or from image
     /// files preprocessed here (written as `image-N.npy` to `--out`). Writes `vision-embeds.npy` and, with
@@ -110,22 +117,58 @@ pub enum Mistral5Cmd {
         /// Write {"prompt": [...], "completion": [...]} here.
         #[arg(long)]
         out: Option<PathBuf>,
+        /// Speculative decoding with this many MTP drafts per step (0: plain decode); greedy output is the same.
+        #[arg(long, default_value_t = 0)]
+        mtp: usize,
+    },
+    /// Speculative decoding check: per prompt, plain greedy decode and MTP decode at each width from one prefill;
+    /// the tokens must be identical. Prints acceptance and decode speed.
+    MtpCheck {
+        #[arg(long)]
+        model: PathBuf,
+        /// Fixtures (their sequence.json prompt, images included).
+        #[arg(long, num_args = 0..)]
+        fixture: Vec<PathBuf>,
+        /// Prompt id files (commas or white space).
+        #[arg(long, num_args = 0..)]
+        ids_file: Vec<PathBuf>,
+        #[arg(long, default_value_t = 128)]
+        n: usize,
+        #[arg(long, default_value_t = 2048)]
+        chunk: usize,
+        #[arg(long, value_delimiter = ',', default_values_t = [2])]
+        stop: Vec<i32>,
+        #[arg(long, value_delimiter = ',', default_values_t = [1, 2, 3])]
+        widths: Vec<usize>,
+        /// Decode each configuration this many times (the last is timed: the first captures the graphs).
+        #[arg(long, default_value_t = 2)]
+        reps: usize,
+        /// Sampled decoding at this temperature (0: greedy): each position's token from a uniform of (seed,
+        /// position) on the host, drafts accepted while equal to it. Timings then include the host sampling.
+        #[arg(long, default_value_t = 0.0)]
+        temperature: f32,
+        #[arg(long, default_value_t = 1)]
+        seed: u64,
+        /// Draft another token only while the product of the drafts' stated probabilities is at least this.
+        #[arg(long, default_value_t = 0.0)]
+        stop_conf: f32,
     },
 }
+
 
 pub fn run(cmd: Mistral5Cmd) -> Result<()> {
     match cmd {
         Mistral5Cmd::Plan { model, device_gib, ctx } => plan(&model, device_gib, ctx),
         Mistral5Cmd::CheckWeights { model, out, mxfp8, mxfp4 } => check_weights(&model, &out, &mxfp8, mxfp4.as_deref()),
-        Mistral5Cmd::Score { model, fixture, out, suffix, chunk, limit, dump, repeat, image_embeds } => {
+        Mistral5Cmd::Score { model, fixture, out, suffix, chunk, limit, dump, repeat, image_embeds, mtp, dump_h } => {
             let (m, s) = load(&model)?;
             let vision = if image_embeds.is_none() && fixture.iter().any(|f| f.join("image-0.npy").exists()) { Some(Vision::load(&model, &s)?) } else { None };
             for f in &fixture {
                 let name = f.file_name().context("fixture name")?.to_string_lossy().to_string();
                 let path = out.join(format!("{name}{suffix}"));
-                let first = score(&m, vision.as_ref(), image_embeds.as_deref(), &s, f, &path, chunk, limit, dump.as_deref())?;
+                let first = score(&m, vision.as_ref(), image_embeds.as_deref(), &s, f, &path, chunk, limit, dump.as_deref(), mtp, dump_h)?;
                 for r in 1..repeat {
-                    let again = score(&m, vision.as_ref(), image_embeds.as_deref(), &s, f, &out.join(format!("{name}{suffix}-repeat")), chunk, limit, None)?;
+                    let again = score(&m, vision.as_ref(), image_embeds.as_deref(), &s, f, &out.join(format!("{name}{suffix}-repeat")), chunk, limit, None, false, false)?;
                     let differ: Vec<usize> = (0..first.lse.len())
                         .filter(|&p| {
                             first.lse[p].to_bits() != again.lse[p].to_bits()
@@ -137,10 +180,33 @@ pub fn run(cmd: Mistral5Cmd) -> Result<()> {
             }
             Ok(())
         }
+        Mistral5Cmd::MtpCheck { model, fixture, ids_file, n, chunk, stop, widths, reps, temperature, seed, stop_conf } => {
+            let mut prompts = Vec::new();
+            for f in &fixture {
+                let (tokens, pl) = sequence(f)?;
+                prompts.push((f.file_name().unwrap_or_default().to_string_lossy().to_string(), tokens[..pl].to_vec(), Some(f.clone())));
+            }
+            for p in &ids_file {
+                let ids = std::fs::read_to_string(p)?
+                    .split(|c: char| c == ',' || c.is_whitespace())
+                    .filter(|w| !w.is_empty())
+                    .map(|w| w.parse::<i32>())
+                    .collect::<Result<Vec<_>, _>>()?;
+                prompts.push((p.file_stem().unwrap_or_default().to_string_lossy().to_string(), ids, None));
+            }
+            ensure!(widths.iter().all(|&w| (1..=MAX_DRAFTS).contains(&w)), "widths 1 to {MAX_DRAFTS}");
+            let (m, s) = load(&model)?;
+            let sample = (temperature > 0.0).then_some((temperature, seed));
+            let same = mtp_check(&m, &s, &model, &prompts, n, chunk, &stop, &widths, reps, sample, stop_conf)?;
+            println!("{}", if same { "mtp-check: all identical" } else { "mtp-check: DIFFERENCES" });
+            ensure!(same, "speculative decoding changed the output");
+            Ok(())
+        }
         Mistral5Cmd::Vision { model, fixture, image, out, preprocess_only, layers, repeat } => {
+
             vision(model.as_deref(), fixture.as_deref(), &image, &out, preprocess_only, layers, repeat)
         }
-        Mistral5Cmd::Generate { model, ids, ids_file, fixture, n, chunk, stop, out } => {
+        Mistral5Cmd::Generate { model, ids, ids_file, fixture, n, chunk, stop, out, mtp } => {
             let prompt = match (&fixture, ids_file) {
                 (Some(f), _) => {
                     let (tokens, pl) = sequence(f)?;
@@ -160,7 +226,7 @@ pub fn run(cmd: Mistral5Cmd) -> Result<()> {
                 None => Vec::new(),
             };
             let emb = if images.is_empty() { None } else { Some(Vision::load(&model, &s)?.encode(&s, &images, None)?) };
-            generate(&m, &s, &prompt, emb, n, chunk, &stop, out.as_deref())
+            generate(&m, &s, &prompt, emb, n, chunk, &stop, out.as_deref(), mtp)
         }
     }
 }
@@ -328,6 +394,8 @@ fn score(
     chunk: usize,
     limit: usize,
     dump: Option<&Path>,
+    mtp: bool,
+    dump_h: bool,
 ) -> Result<quench6k_engine::oracle::Distributions> {
     let (mut tokens, prompt_len) = sequence(fixture)?;
     if limit > 0 {
@@ -351,6 +419,9 @@ fn score(
         ws.dump = Some(dir);
     }
     let mut st = State::new(model, cap, s)?;
+    if mtp {
+        st.enable_mtp(model)?;
+    }
     let images = m5v::fixture_images(fixture)?;
     if !images.is_empty() {
         let t0 = Instant::now();
@@ -368,11 +439,35 @@ fn score(
     }
     let p = tokens.len() - 1;
     let (mut lse, mut target, mut top_ids, mut top_logits) = (vec![], vec![], vec![], vec![]);
+    // MTP step 1: positions 0 .. T - 2 (token p + 2 exists).
+    let pm = tokens.len().saturating_sub(2);
+    let mut md = (vec![], vec![], vec![], vec![]);
+    let mut hidden: Vec<f32> = Vec::new();
     let t0 = Instant::now();
     let mut at = 0;
     while at < p {
         let n = chunk.min(tokens.len() - at);
+        let m0 = st.mtp_pos;
         model.forward(&mut st, &ws, s, &tokens[at..at + n])?;
+        if dump_h {
+            hidden.extend(s.download::<f32>(ws.hf, n * model.cfg.dim)?);
+        }
+        if mtp {
+            // The catch-up's rows m0 .. st.mtp_pos are in ws.mout.
+            let rows = st.mtp_pos.min(pm).saturating_sub(m0);
+            for r0 in (0..rows).step_by(head_rows) {
+                let rr = head_rows.min(rows - r0);
+                let q = m0 + r0;
+                model.logits_at(&ws, s, ws.mout + (r0 * model.cfg.dim * 4) as u64, rr)?;
+                s.upload_to(ws.targets, &tokens[q + 2..q + 2 + rr])?;
+                k::row_lse(s, ws.logits, rr, vocab, vocab, ws.targets, ws.lse, ws.target)?;
+                k::topk(s, ws.logits, rr, vocab, vocab, TOP_K, false, ws.top_idx, ws.top_val)?;
+                md.0.extend(s.download::<f32>(ws.lse, rr)?);
+                md.1.extend(s.download::<f32>(ws.target, rr)?);
+                md.2.extend(s.download::<i32>(ws.top_idx, rr * TOP_K)?);
+                md.3.extend(s.download::<f32>(ws.top_val, rr * TOP_K)?);
+            }
+        }
         let rows = n.min(p - at);
         for r0 in (0..rows).step_by(head_rows) {
             let rr = head_rows.min(rows - r0);
@@ -412,6 +507,30 @@ fn score(
         std::fs::create_dir_all(dir)?;
     }
     d.save(out)?;
+    if dump_h {
+        let name = format!("{}-h.f32", out.file_name().unwrap_or_default().to_string_lossy());
+        std::fs::write(out.with_file_name(name), hidden.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>())?;
+    }
+    if mtp {
+        ensure!(md.0.len() == pm, "MTP step 1: {} of {pm} positions", md.0.len());
+        let mut extra = d.meta.extra.clone();
+        extra.insert("mode".into(), "teacher_forced_mtp".into());
+        extra.insert("mtp_step".into(), 1.into());
+        let dm = quench6k_engine::oracle::Distributions {
+            meta: quench6k_engine::oracle::DistributionMeta { positions: pm, extra, ..d.meta.clone() },
+            lse: md.0,
+            target: md.1,
+            top_ids: md.2,
+            top_logits: md.3,
+        };
+        let name = format!("{}-mtp1", out.file_name().unwrap_or_default().to_string_lossy());
+        dm.save(&out.with_file_name(name))?;
+        let top1 = (0..pm).filter(|&q| dm.top_ids[q * TOP_K] == tokens[q + 2]).count() as f64 / pm.max(1) as f64;
+        let nll: f64 = dm.logprob().iter().map(|v| -v).sum::<f64>() / pm.max(1) as f64;
+        let tail = (prompt_len.saturating_sub(1)..pm).collect::<Vec<_>>();
+        let top1c = tail.iter().filter(|&&q| dm.top_ids[q * TOP_K] == tokens[q + 2]).count() as f64 / tail.len().max(1) as f64;
+        println!("{}: MTP step 1: top-1 {top1:.3} (completion {top1c:.3}), mean NLL {nll:.4}", fixture.display());
+    }
     let nll: f64 = d.logprob().iter().map(|v| -v).sum::<f64>() / p as f64;
     println!("{}: {p} positions in {secs:.1}s ({:.0} tok/s), mean NLL {nll:.4}", fixture.display(), tokens.len() as f64 / secs);
     Ok(d)
@@ -427,10 +546,15 @@ fn generate(
     chunk: usize,
     stop: &[i32],
     out: Option<&Path>,
+    mtp: usize,
 ) -> Result<()> {
     let cap = prompt.len() + n + 8;
-    let ws = Workspace::new(model, chunk, 1, cap)?;
+    let ws = Workspace::new(model, chunk, MAX_VERIFY, cap)?;
     let mut st = State::new(model, cap, s)?;
+    ensure!(mtp <= MAX_DRAFTS, "--mtp {mtp}: at most {MAX_DRAFTS} drafts");
+    if mtp > 0 {
+        st.enable_mtp(model)?;
+    }
     if let Some(e) = images {
         st.images = Some(ImageRows::new(e, prompt, chunk)?);
     }
@@ -444,7 +568,7 @@ fn generate(
         last = m - 1;
     }
     model.logits(&ws, s, last, 1)?;
-    let mut next = model.argmax(&ws, s, 1)?[0];
+    let next = model.argmax(&ws, s, 1)?[0];
     s.synchronize()?;
     let prefill = t0.elapsed().as_secs_f64();
     let mut completion = vec![next];
@@ -453,13 +577,11 @@ fn generate(
     }
     quench6k_engine::mistral5::forward::prof::reset();
     let t1 = Instant::now();
-    while completion.len() < n && !stop.contains(&next) {
-        model.forward(&mut st, &ws, s, &[next])?;
-        model.logits(&ws, s, 0, 1)?;
-        next = model.argmax(&ws, s, 1)?[0];
-        completion.push(next);
-    }
+    let stats = decode(model, &mut st, &ws, s, &mut completion, n, stop, mtp)?;
     let decode = t1.elapsed().as_secs_f64();
+    if mtp > 0 {
+        eprintln!("{}", stats.line(mtp, completion.len() - 1));
+    }
     if quench6k_engine::mistral5::forward::prof::on() {
         eprint!("decode {}", quench6k_engine::mistral5::forward::prof::report());
     }
@@ -476,4 +598,196 @@ fn generate(
         std::fs::write(o, serde_json::to_vec(&j)?)?;
     }
     Ok(())
+}
+
+/// Acceptance counts of a speculative decode.
+#[derive(Default)]
+struct MtpStats {
+    steps: usize,
+    fed: usize,
+    accepted: usize,
+    /// Per draft position: drafts judged, drafts accepted.
+    tried: [usize; MAX_DRAFTS],
+    hit: [usize; MAX_DRAFTS],
+}
+
+impl MtpStats {
+    fn line(&self, w: usize, tokens: usize) -> String {
+        let rate: Vec<String> = (0..w).map(|i| format!("{:.2}", self.hit[i] as f64 / self.tried[i].max(1) as f64)).collect();
+        format!(
+            "mtp {w}: {} steps, {} drafts, {} accepted ({:.2}), by position {}; {:.2} tokens per step",
+            self.steps,
+            self.fed,
+            self.accepted,
+            self.accepted as f64 / self.fed.max(1) as f64,
+            rate.join(" / "),
+            tokens as f64 / self.steps.max(1) as f64
+        )
+    }
+}
+
+/// Greedy decode after a prefill whose first token is `completion[0]`, up to `n` tokens or a stop token: plain
+/// steps (`mtp` 0) or verification steps with `mtp` MTP drafts (the same tokens).
+#[allow(clippy::too_many_arguments)]
+fn decode(model: &Model, st: &mut State, ws: &Workspace, s: &quench6k_cuda::Stream, completion: &mut Vec<i32>, n: usize, stop: &[i32], mtp: usize) -> Result<MtpStats> {
+    decode_with(model, st, ws, s, completion, n, stop, mtp, None, 0.0)
+}
+
+/// A token from logits rows `0 .. rows` of `ws.logits`, row r for sequence position `pos0 + r`: greedy, or sampled
+/// at (temperature, seed) from the softmax by inverse CDF in vocabulary order with a uniform that depends only
+/// on (seed, position): the same logits bits give the same token however the steps are grouped.
+fn picks(model: &Model, ws: &Workspace, s: &quench6k_cuda::Stream, rows: usize, pos0: usize, sample: Option<(f32, u64)>) -> Result<Vec<i32>> {
+    let Some((temp, seed)) = sample else {
+        return model.argmax(ws, s, rows);
+    };
+    let v = model.cfg.vocab;
+    let logits = s.download::<f32>(ws.logits, rows * v)?;
+    Ok((0..rows)
+        .map(|r| {
+            let row = &logits[r * v..(r + 1) * v];
+            let mx = row.iter().fold(f32::NEG_INFINITY, |a, &b| a.max(b)) as f64;
+            let w: Vec<f64> = row.iter().map(|&x| ((x as f64 - mx) / temp as f64).exp()).collect();
+            let total: f64 = w.iter().sum();
+            // splitmix64 of (seed, position) -> uniform in [0, 1).
+            let mut z = seed ^ ((pos0 + r) as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^= z >> 31;
+            let u = (z >> 11) as f64 / (1u64 << 53) as f64 * total;
+            let mut acc = 0.0;
+            for (i, &x) in w.iter().enumerate() {
+                acc += x;
+                if acc > u {
+                    return i as i32;
+                }
+            }
+            (v - 1) as i32
+        })
+        .collect())
+}
+
+/// [`decode`], sampled with `sample` = (temperature, seed): drafts are greedy MTP drafts, accepted while the
+/// token sampled for their row equals them (the scheduler's scheme).
+#[allow(clippy::too_many_arguments)]
+fn decode_with(model: &Model, st: &mut State, ws: &Workspace, s: &quench6k_cuda::Stream, completion: &mut Vec<i32>, n: usize, stop: &[i32], mtp: usize, sample: Option<(f32, u64)>, stop_conf: f32) -> Result<MtpStats> {
+    let mut more = |c: &[f32]| c.iter().product::<f32>() >= stop_conf;
+    let mut stats = MtpStats::default();
+    let mut next = *completion.last().context("no first token")?;
+    if mtp == 0 {
+        while completion.len() < n && !stop.contains(&next) {
+            let pos = st.pos;
+            model.forward(st, ws, s, &[next])?;
+            model.logits(ws, s, 0, 1)?;
+            next = picks(model, ws, s, 1, pos, sample)?[0];
+            completion.push(next);
+        }
+        return Ok(stats);
+    }
+    if completion.len() >= n || stop.contains(&next) {
+        return Ok(stats);
+    }
+    let mut drafts = model.commit_with(st, ws, s, 0, Some(next), mtp, &mut more)?.tokens;
+    loop {
+        let mut feed = vec![next];
+        feed.extend_from_slice(&drafts);
+        let pos = st.pos;
+        model.verify(st, ws, s, &feed)?;
+        model.logits(ws, s, 0, feed.len())?;
+        let picks = picks(model, ws, s, feed.len(), pos, sample)?;
+        stats.steps += 1;
+        stats.fed += drafts.len();
+        let mut j = 0;
+        loop {
+            let tok = picks[j];
+            completion.push(tok);
+            next = tok;
+            if completion.len() >= n || stop.contains(&tok) {
+                model.commit(st, ws, s, j + 1, None, 0)?;
+                stats.accepted += j;
+                return Ok(stats);
+            }
+            if j < drafts.len() {
+                stats.tried[j] += 1;
+                if tok == drafts[j] {
+                    stats.hit[j] += 1;
+                    j += 1;
+                    continue;
+                }
+            }
+            break;
+        }
+        stats.accepted += j;
+        drafts = model.commit_with(st, ws, s, j + 1, Some(next), mtp, &mut more)?.tokens;
+    }
+}
+
+/// Plain greedy decode and speculative decode at each width from one prefill per prompt: the tokens must be the
+/// same; prints acceptance and decode speed (each decode `reps` times, the last timed).
+#[allow(clippy::too_many_arguments)]
+fn mtp_check(model: &Model, s: &quench6k_cuda::Stream, dir: &Path, prompts: &[(String, Vec<i32>, Option<PathBuf>)], n: usize, chunk: usize, stop: &[i32], widths: &[usize], reps: usize, sample: Option<(f32, u64)>, stop_conf: f32) -> Result<bool> {
+    let mut all_same = true;
+    let mut vision: Option<Vision> = None;
+    for (name, prompt, fixture) in prompts {
+        let cap = prompt.len() + n + 8;
+        let ws = Workspace::new(model, chunk, MAX_VERIFY, cap)?;
+        let mut st = State::new(model, cap, s)?;
+        st.enable_mtp(model)?;
+        if let Some(f) = fixture {
+            let images = m5v::fixture_images(f)?;
+            if !images.is_empty() {
+                if vision.is_none() {
+                    vision = Some(Vision::load(dir, s)?);
+                }
+                let e = vision.as_ref().unwrap().encode(s, &images, None)?;
+                st.images = Some(ImageRows::new(e, prompt, chunk)?);
+            }
+        }
+        let t0 = Instant::now();
+        let mut at = 0;
+        let mut last = 0;
+        while at < prompt.len() {
+            let m = chunk.min(prompt.len() - at);
+            model.forward(&mut st, &ws, s, &prompt[at..at + m])?;
+            at += m;
+            last = m - 1;
+        }
+        model.logits(&ws, s, last, 1)?;
+        let first = picks(model, &ws, s, 1, prompt.len() - 1, sample)?[0];
+        s.synchronize()?;
+        println!("{name}: prompt {} tokens, prefill {:.1}s", prompt.len(), t0.elapsed().as_secs_f64());
+        let saved = st.save(s)?;
+        let mut plain = Vec::new();
+        for (wi, &w) in std::iter::once(&0).chain(widths).enumerate() {
+            let mut secs = 0.0;
+            let mut out = Vec::new();
+            let mut stats = MtpStats::default();
+            for _ in 0..reps.max(1) {
+                st.restore(&saved, s)?;
+                st.pause_mtp(w == 0);
+                out = vec![first];
+                s.synchronize()?;
+                let t = Instant::now();
+                stats = decode_with(model, &mut st, &ws, s, &mut out, n, stop, w, sample, stop_conf)?;
+                s.synchronize()?;
+                secs = t.elapsed().as_secs_f64();
+                st.pause_mtp(false);
+            }
+            let tps = (out.len() - 1) as f64 / secs.max(1e-9);
+            if wi == 0 {
+                println!("  plain: {} tokens, {tps:.1} tok/s", out.len());
+                plain = out;
+                continue;
+            }
+            let same = out == plain;
+            all_same &= same;
+            let verdict = if same {
+                "identical".to_string()
+            } else {
+                let i = out.iter().zip(&plain).take_while(|(a, b)| a == b).count();
+                format!("DIFFER at {i} ({} vs {} tokens)", out.len(), plain.len())
+            };
+            println!("  {}; {tps:.1} tok/s; {verdict}", stats.line(w, out.len() - 1));
+        }
+    }
+    Ok(all_same)
 }

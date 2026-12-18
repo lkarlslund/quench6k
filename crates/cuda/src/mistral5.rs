@@ -66,12 +66,15 @@ pub mod ffi {
         pub fn quench6k_m5_act(x: *const f32, ldx: c_int, rows: c_int, n: c_int, c: f32, out: *mut c_void, ldo: c_int, out_f: *mut f32, st: Stream) -> Error;
         pub fn quench6k_m5_mxfp8_rows(x: *const f32, ldx: c_int, rows: c_int, n: c_int, out: *mut f32, ldo: c_int, st: Stream) -> Error;
         pub fn quench6k_m5_fp8_group(x: *const f32, ldx: c_int, rows: c_int, n: c_int, codes: *mut u8, ldc: c_int, scales: *mut f32, lds: c_int, rowoff: *const i32, st: Stream) -> Error;
-        pub fn quench6k_m5_gdp_conv(proj: *const f32, ld: c_int, t: c_int, w: *const f32, state: *mut f32, out: *mut f32, st: Stream) -> Error;
-        pub fn quench6k_m5_gdp_scan(conv: *const f32, proj: *const f32, ld: c_int, dcol: c_int, bcol: c_int, a_log: *const f32, dt_bias: *const f32, state: *mut f32, t: c_int, out: *mut f32, ldo: c_int, st: Stream) -> Error;
+        pub fn quench6k_m5_gdp_conv(proj: *const f32, ld: c_int, t: c_int, w: *const f32, state: *mut f32, out: *mut f32, rec: *mut f32, rec_ld: c_long, st: Stream) -> Error;
+        pub fn quench6k_m5_gdp_scan(conv: *const f32, proj: *const f32, ld: c_int, dcol: c_int, bcol: c_int, a_log: *const f32, dt_bias: *const f32, state: *mut f32, t: c_int, out: *mut f32, ldo: c_int, rec: *mut f32, rec_ld: c_long, st: Stream) -> Error;
         pub fn quench6k_m5_gdp_gated_norm(o: *const f32, ldo: c_int, z: *const f32, ldz: c_int, w: *const f32, eps: f32, t: c_int, out: *mut c_void, out_f: *mut f32, st: Stream) -> Error;
         pub fn quench6k_m5_index_scores(qc: *const u8, qs: *const f32, proj: *const f32, ld: c_int, wcol: c_int, kc: *const u8, ks: *const f32, pos0: c_int, dpos: *const i32, nmax: c_int, t: c_int, topk: c_int, scores: *mut f32, lds: c_long, st: Stream) -> Error;
         pub fn quench6k_m5_select(scores: *const f32, lds: c_long, pos0: c_int, dpos: *const i32, t: c_int, k: c_int, sel: *mut i32, count: *mut i32, st: Stream) -> Error;
-        pub fn quench6k_m5_attention(proj: *const f32, ld: c_int, qcol: c_int, kv: *const u8, kvs: *const f32, sel: *const i32, count: *const i32, k: c_int, t: c_int, out: *mut f32, ldo: c_int, part: *mut f32, part_rows: c_int, st: Stream) -> Error;
+        pub fn quench6k_m5_attention(proj: *const f32, ld: c_int, qcol: c_int, kv: *const u8, kvs: *const f32, sel: *const i32, count: *const i32, k: c_int, t: c_int, out: *mut f32, ldo: c_int, part: *mut f32, part_rows: c_int, b16: c_int, st: Stream) -> Error;
+        pub fn quench6k_m5_embed_rows(tokens: *const i32, t: c_int, table: *const c_void, img_rows: *const i32, emb: *const f32, out: *mut f32, st: Stream) -> Error;
+        pub fn quench6k_m5_bf16_rows(x: *const f32, ldx: c_int, rows: c_int, n: c_int, out: *mut c_void, ldo: c_int, rowoff: *const i32, st: Stream) -> Error;
+        pub fn quench6k_m5_add3(a: *const f32, b: *const f32, c: *const f32, out: *mut f32, n: c_long, st: Stream) -> Error;
         pub fn quench6k_m5_router(u: *const f32, ldu: c_int, gate: *const c_void, bias: *const f32, rscale: f32, t: c_int, ids: *mut i32, wts: *mut f32, sk: *mut f32, st: Stream) -> Error;
         pub fn quench6k_m5_moe_plan(ids: *const i32, t: c_int, offsets: *mut i32, pair_tok: *mut i32, pair_of: *mut i32, st: Stream) -> Error;
         pub fn quench6k_m5_plan_len(t: c_int) -> c_int;
@@ -213,12 +216,26 @@ pub fn fp8_group(s: &Stream, x: u64, ldx: usize, rows: usize, cols: usize, codes
 
 /// GDP causal conv + SiLU over [q | k | v] (columns 0 .. GCONV of `proj`); state FP32 [3, GCONV] updated.
 pub fn gdp_conv(s: &Stream, proj: u64, ld: usize, t: usize, w: u64, state: u64, out: u64) -> Result<()> {
-    go!("m5_gdp_conv", ffi::quench6k_m5_gdp_conv(f(proj), n(ld), n(t), f(w), fm(state), fm(out), s.raw()))
+    gdp_conv_rec(s, proj, ld, t, w, state, out, 0, 0)
+}
+
+/// [`gdp_conv`] that also writes the conv state after each row r < t - 1 to `rec` + r * `rec_ld` floats (a
+/// verification step's records; 0: none).
+#[allow(clippy::too_many_arguments)]
+pub fn gdp_conv_rec(s: &Stream, proj: u64, ld: usize, t: usize, w: u64, state: u64, out: u64, rec: u64, rec_ld: usize) -> Result<()> {
+    go!("m5_gdp_conv", ffi::quench6k_m5_gdp_conv(f(proj), n(ld), n(t), f(w), fm(state), fm(out), fm(rec), rec_ld as c_long, s.raw()))
 }
 
 /// The exact GDP recurrence over t tokens; state FP32 [GH, GV, GK] updated; out FP32 [t, GH * GV].
 #[allow(clippy::too_many_arguments)]
 pub fn gdp_scan(s: &Stream, conv: u64, proj: u64, ld: usize, a_log: u64, dt_bias: u64, state: u64, t: usize, out: u64, ldo: usize) -> Result<()> {
+    gdp_scan_rec(s, conv, proj, ld, a_log, dt_bias, state, t, out, ldo, 0, 0)
+}
+
+/// [`gdp_scan`] that also writes the state after each row r < t - 1 to `rec` + r * `rec_ld` floats (a
+/// verification step's records, t <= 64; 0: none).
+#[allow(clippy::too_many_arguments)]
+pub fn gdp_scan_rec(s: &Stream, conv: u64, proj: u64, ld: usize, a_log: u64, dt_bias: u64, state: u64, t: usize, out: u64, ldo: usize, rec: u64, rec_ld: usize) -> Result<()> {
     go!(
         "m5_gdp_scan",
         ffi::quench6k_m5_gdp_scan(
@@ -233,6 +250,8 @@ pub fn gdp_scan(s: &Stream, conv: u64, proj: u64, ld: usize, a_log: u64, dt_bias
             n(t),
             fm(out),
             n(ldo),
+            fm(rec),
+            rec_ld as c_long,
             s.raw()
         )
     )
@@ -304,8 +323,38 @@ pub fn attention_part_bytes(k: usize) -> usize {
 pub fn attention(s: &Stream, proj: u64, ld: usize, kv: u64, kvs: u64, sel: u64, count: u64, k: usize, t: usize, out: u64, ldo: usize, part: u64) -> Result<()> {
     go!(
         "m5_attention",
-        ffi::quench6k_m5_attention(f(proj), n(ld), 0, b(kv), f(kvs), i(sel), i(count), n(k), n(t), fm(out), n(ldo), fm(part), ATT_PART_ROWS as c_int, s.raw())
+        ffi::quench6k_m5_attention(f(proj), n(ld), 0, b(kv), f(kvs), i(sel), i(count), n(k), n(t), fm(out), n(ldo), fm(part), ATT_PART_ROWS as c_int, 0, s.raw())
     )
+}
+
+/// [`attention`] over a BF16 KV cache (the MTP layer's): rows [K BF16 [AD] | V BF16 [AD]] ([`KV16_ROW`] bytes), no
+/// scales.
+#[allow(clippy::too_many_arguments)]
+pub fn attention16(s: &Stream, proj: u64, ld: usize, kv: u64, sel: u64, count: u64, k: usize, t: usize, out: u64, ldo: usize, part: u64) -> Result<()> {
+    go!(
+        "m5_attention16",
+        ffi::quench6k_m5_attention(f(proj), n(ld), 0, b(kv), f(0), i(sel), i(count), n(k), n(t), fm(out), n(ldo), fm(part), ATT_PART_ROWS as c_int, 1, s.raw())
+    )
+}
+
+/// Bytes of a BF16 KV cache row (K then V).
+pub const KV16_ROW: usize = 4 * AD;
+
+/// out (FP32 [t, D]) = the embedding rows of `tokens` (device i32 [t]; table BF16 [vocab, D]), or where
+/// `img_rows` (device i32 [t], 0: none) is >= 0, that row of the image embeddings `emb` (FP32 [*, D]).
+pub fn embed_rows(s: &Stream, tokens: u64, t: usize, table: u64, img_rows: u64, emb: u64, out: u64) -> Result<()> {
+    go!("m5_embed_rows", ffi::quench6k_m5_embed_rows(i(tokens), n(t), p(table), i(img_rows), f(emb), fm(out), s.raw()))
+}
+
+/// BF16 (nearest even) copies of FP32 rows: out [rows, n] (ldo elements) from row *rowoff (device i32; 0: none).
+#[allow(clippy::too_many_arguments)]
+pub fn bf16_rows(s: &Stream, x: u64, ldx: usize, rows: usize, cols: usize, out: u64, ldo: usize, rowoff: u64) -> Result<()> {
+    go!("m5_bf16_rows", ffi::quench6k_m5_bf16_rows(f(x), n(ldx), n(rows), n(cols), pm(out), n(ldo), i(rowoff), s.raw()))
+}
+
+/// out = (a + b) + c (c: 0 for none), `count` FP32 values.
+pub fn add3(s: &Stream, a: u64, b_: u64, c: u64, out: u64, count: usize) -> Result<()> {
+    go!("m5_add3", ffi::quench6k_m5_add3(f(a), f(b_), f(c), fm(out), count as c_long, s.raw()))
 }
 
 #[allow(clippy::too_many_arguments)]
