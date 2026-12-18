@@ -315,6 +315,9 @@ class Reference:
             return x * torch.rsqrt(x.square().sum(-1, keepdim=True) + 1e-6)
 
         qn, kn = l2n(q), l2n(k)
+        if self.A and "qk-fp32" not in self.ablate:
+            # As served: the FLA kernels take the l2-normalized q and k in BF16.
+            qn, kn = qn.to(torch.bfloat16).to(sd), kn.to(torch.bfloat16).to(sd)
         v, beta, g = v.to(sd), beta.to(sd), g.to(sd)
         state = torch.zeros(H, V, K, dtype=sd, device=a.device)
         out = torch.empty(T, H, V, dtype=sd, device=a.device)
@@ -436,6 +439,8 @@ class Reference:
             w1 = mxfp4_weight(self.t(ep + "w1.weight"), self.t(ep + "w1.weight_scale"))
             w2 = mxfp4_weight(self.t(ep + "w2.weight"), self.t(ep + "w2.weight_scale"))
             h = F.linear(x_in[toks], w1)
+            if self.A:  # as served (sm_120 Humming W4A8): the fc1 output is BF16 before the clamp
+                h = h.to(torch.bfloat16).float()
             c = self.clamp
             h = F.relu(c * torch.tanh(h / c)).square()
             if self.A and "moe-a16" not in self.ablate:
@@ -592,14 +597,14 @@ class Reference:
         """(lse, target logit, top ids, top logits) of FP32 logits h @ output^T, position p scored against
         tokens[p + offset]."""
         P = h.shape[0]
-        head = self.ck.raw("output.weight").to(self.dev)
+        head = self.ck.raw("output.weight").to(self.dev).float()
         lse = torch.empty(P, dtype=torch.float64)
         target = torch.full((P,), math.nan, dtype=torch.float64)
         ids = torch.empty(P, top_k, dtype=torch.int32)
         vals = torch.empty(P, top_k, dtype=torch.float64)
         for s in range(0, P, 256):
             e = min(P, s + 256)
-            logits = F.linear(h[s:e].float(), head.float()).double()
+            logits = F.linear(h[s:e].float(), head).double()
             lse[s:e] = torch.logsumexp(logits, -1).cpu()
             tgt_pos = torch.arange(s, e) + offset
             ok = tgt_pos < len(tokens)
@@ -630,6 +635,9 @@ def run(args):
     params = json.loads((root / "params.json").read_text())
     if args.threads:
         torch.set_num_threads(args.threads)
+    # Full FP32 on CUDA too: no TF32 in matmuls or (cuDNN) convolutions.
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
     ck = Checkpoint(root)
     ref = Reference(ck, params, args)
     jobs = []
@@ -645,6 +653,10 @@ def run(args):
         images = [torch.from_numpy(np.load(p)) for p in imgs] if imgs else None
         jobs.append((f, toks, images, seq["prompt_len"]))
     t_all = time.time()
+    if args.replay:
+        with torch.no_grad():
+            replay(ref, jobs[0][1], jobs[0][2], pathlib.Path(args.replay))
+        return
     with torch.no_grad():
         for f, toks, images, prompt_len in jobs:
             t0 = time.time()
@@ -689,6 +701,28 @@ def run(args):
     print(f"total {time.time() - t_all:.1f}s, peak RSS {peak_rss_gib():.1f} GiB", flush=True)
 
 
+def replay(ref, toks, images, d):
+    """Run each block on another engine's dumped input streams (streams-NN.npy: the [T, 3 * D] streams after
+    block NN) and compare the block's output with that engine's next dump: the error of one block alone."""
+    img_emb = ref.vision(images) if images else None
+    S = ref.stream(ref.embed(toks, img_emb)[:, None, :].repeat(1, ref.nS, 1))
+    T = len(toks)
+    for bi, b in enumerate(ref.blocks):
+        f = d / f"streams-{bi:02d}.npy"
+        if not f.exists():
+            break
+        want = torch.from_numpy(np.load(f)).float().to(ref.dev)[:T].view(T, ref.nS, -1)
+        out = ref.block(S, b)
+        err = (out - want).reshape(T, -1)
+        rel = err.norm(dim=1) / want.reshape(T, -1).norm(dim=1).clamp_min(1e-30)
+        # The update this block wrote (output minus input), and how well it matches.
+        du_ref, du_want = (out - S).reshape(T, -1), (want - S).reshape(T, -1)
+        rel_u = (du_ref - du_want).norm(dim=1) / du_want.norm(dim=1).clamp_min(1e-30)
+        print(f"block {bi:2d} ({b[1]}{b[3] or ''}): streams rel L2 mean {rel.mean():.2e} max {rel.max():.2e}; "
+              f"update rel L2 mean {rel_u.mean():.2e} max {rel_u.max():.2e} (pos {int(rel_u.argmax())})", flush=True)
+        S = want
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--model", required=True)
@@ -707,10 +741,11 @@ def main():
     ap.add_argument("--chunk", type=int, default=64, help="query rows per attention chunk")
     ap.add_argument("--dump-blocks", type=int, nargs="*", help="save the streams after these blocks")
     ap.add_argument("--dump-dir")
-    ap.add_argument("--ablate", nargs="*", choices=("hh-major", "beta-reverse", "decay-all", "shortcut-after", "moe-a16"),
+    ap.add_argument("--replay", help="per-block check against another engine's stream dumps in this directory")
+    ap.add_argument("--ablate", nargs="*", choices=("hh-major", "beta-reverse", "decay-all", "shortcut-after", "moe-a16", "qk-fp32"),
                     help="semantic ablations (each should raise the perplexity) and moe-a16: W4A16 routed experts")
     args = ap.parse_args()
-    if args.fixture and not args.out:
+    if args.fixture and not args.out and not args.replay:
         ap.error("--fixture needs --out")
     run(args)
 

@@ -27,6 +27,7 @@ import shutil
 import struct
 import sys
 import time
+import traceback
 
 TOP_K = 32
 GEN_TOP = 20
@@ -34,6 +35,12 @@ GEN_TOP = 20
 
 def log(*a):
     print(*a, file=sys.stderr, flush=True)
+
+
+def image_path(fx, name):
+    """A fixture's image: next to it under images/, or in the shared images/ directory of all fixtures."""
+    p = fx / "images" / name
+    return p if p.exists() else fx.parent / "images" / name
 
 
 def load_messages(fx):
@@ -46,7 +53,7 @@ def load_messages(fx):
             parts = []
             for p in m["content"]:
                 if p.get("type") == "image":
-                    data = base64.b64encode((fx / "images" / p["file"]).read_bytes()).decode()
+                    data = base64.b64encode(image_path(fx, p["file"]).read_bytes()).decode()
                     parts.append({"type": "image_url", "image_url": {"url": f"data:image/png;base64,{data}"}})
                 else:
                     parts.append(p)
@@ -62,7 +69,7 @@ def image_list(req, fx):
         if isinstance(m.get("content"), list):
             for p in m["content"]:
                 if p.get("type") == "image":
-                    out.append(Image.open(io.BytesIO((fx / "images" / p["file"]).read_bytes())).convert("RGB"))
+                    out.append(Image.open(io.BytesIO(image_path(fx, p["file"]).read_bytes())).convert("RGB"))
     return out
 
 
@@ -93,17 +100,43 @@ def write_dist(stem, tokens, plp, prompt_len, meta):
 class StreamDumper:
     """Forward hooks on the decoder blocks that keep the residual streams (output 0) of every call."""
 
-    def __init__(self, llm):
+    def __init__(self, llm, modules=False):
         self.llm = llm
 
         def install(model):
             store = {"on": False, "chunks": {}}
-            inner = model.model
+            # The multimodal wrapper keeps the text model under language_model.
+            lm = getattr(model, "language_model", model)
+            inner = lm.model
+
+            def as_array(x):
+                if hasattr(x, "data") and hasattr(x, "scale") and not isinstance(x, __import__("torch").Tensor):
+                    return x.data.detach().float().cpu()  # MXFP8 codes (the scales are not kept)
+                return x.detach().float().cpu()
+
             for i in range(inner.start_layer, inner.end_layer):
                 def hook(mod, args, out, i=i):
                     if store["on"]:
-                        store["chunks"].setdefault(i, []).append(out[0].detach().float().cpu())
+                        store["chunks"].setdefault(f"streams-{i:02d}", []).append(out[0].detach().float().cpu())
                 inner.layers[i].register_forward_hook(hook)
+                if not modules:
+                    continue
+                # Inputs and outputs of the block's parts, for locating differences inside a block.
+                for name, mod in inner.layers[i].named_modules():
+                    if name.count(".") > 1 or not name:
+                        continue
+
+                    def mhook(mod, args, out, key=f"block-{i:02d}.{name}"):
+                        if not store["on"]:
+                            return
+                        outs = out if isinstance(out, tuple) else (out,)
+                        for j, o in enumerate(outs):
+                            if o is not None and hasattr(o, "detach") or hasattr(o, "scale"):
+                                store["chunks"].setdefault(f"{key}.out{j}", []).append(as_array(o))
+                        for j, a in enumerate(args):
+                            if a is not None and (hasattr(a, "detach") or hasattr(a, "scale")):
+                                store["chunks"].setdefault(f"{key}.in{j}", []).append(as_array(a))
+                    mod.register_forward_hook(mhook)
             model._q6k_dump = store
             return True
 
@@ -116,16 +149,23 @@ class StreamDumper:
                 model._q6k_dump["chunks"] = {}
         self.llm.apply_model(f)
 
-    def save(self, d):
+    def save(self, d, rows):
         import numpy as np
         import torch
 
         def f(model):
-            return {i: torch.cat(c).numpy() for i, c in model._q6k_dump["chunks"].items()}
+            res = {}
+            for k, c in model._q6k_dump["chunks"].items():
+                try:
+                    res[k] = torch.cat(c)[:rows].numpy()
+                except RuntimeError:  # shapes differ between calls: keep the first
+                    res[k] = c[0].numpy()
+            model._q6k_dump["chunks"] = {}
+            return res
         res = self.llm.apply_model(f)[0]
         d.mkdir(parents=True, exist_ok=True)
-        for i, a in sorted(res.items()):
-            np.save(d / f"streams-{i:02d}.npy", a.astype(np.float32))
+        for k, a in sorted(res.items()):
+            np.save(d / f"{k}.npy", a.astype(np.float32))
         return len(res)
 
 
@@ -154,11 +194,17 @@ def main():
     ap.add_argument("--only", nargs="*", help="fixture names (default: all, shortest first)")
     ap.add_argument("--skip", nargs="*", default=[])
     ap.add_argument("--max-model-len", type=int, default=102400)
-    ap.add_argument("--max-batched", type=int, default=8192, help="max_num_batched_tokens (prefill chunk)")
+    ap.add_argument("--max-batched", type=int, default=4096, help="max_num_batched_tokens (prefill chunk)")
     ap.add_argument("--gpu-mem", type=float, default=0.88)
     ap.add_argument("--mtp", action="store_true", help="generate with 3-step MTP speculation, record acceptance")
     ap.add_argument("--no-teacher", action="store_true", help="skip the teacher-forced pass")
     ap.add_argument("--dump", nargs="*", default=[], help="fixtures whose block streams to save (teacher pass)")
+    ap.add_argument("--dump-modules", action="store_true", help="with --dump, also the inputs and outputs of "
+                    "each block's parts (attention, mlp, norms, connections)")
+    ap.add_argument("--reuse-chat", help="take each fixture's chat.json (greedy completion) from this output "
+                    "directory instead of generating, so the teacher-forced pass scores the same sequence")
+    ap.add_argument("--repeats", type=int, default=1, help="teacher-forced passes per fixture (fork.bin, then "
+                    "fork-rep1.bin, ...): the run-to-run spread within one process")
     ap.add_argument("--load-only", action="store_true")
     args = ap.parse_args()
     t_start = time.time()
@@ -170,8 +216,9 @@ def main():
     plen = {n: len(json.loads((fx_root / n / "prompt.json").read_text())["prompt_ids"]) for n in names}
     names.sort(key=lambda n: plen[n])
     suffix = "-mtp" if args.mtp else ""
+    last = "fork.bin" if args.repeats == 1 else f"fork-rep{args.repeats - 1}.bin"
     todo = [n for n in names if not (out_root / n / f"chat{suffix}.json").exists()
-            or (not args.no_teacher and not args.mtp and not (out_root / n / "fork.bin").exists())
+            or (not args.no_teacher and not args.mtp and not (out_root / n / last).exists())
             or (n in args.dump and not (out_root / n / "streams").exists())]
     log(f"{len(todo)} of {len(names)} fixtures to do: {todo}")
     if not todo and not args.load_only:
@@ -186,6 +233,7 @@ def main():
               max_logprobs=TOP_K, limit_mm_per_prompt={"image": 4})
     if args.mtp:
         kw["speculative_config"] = {"method": "mtp", "num_speculative_tokens": 3}
+        kw["disable_log_stats"] = False  # the speculative-decoding counters
     llm = LLM(**kw)
     t_load = time.time() - t_start
     log(f"model loaded in {t_load:.1f}s")
@@ -193,68 +241,105 @@ def main():
                                                             indent=1) + "\n")
     if args.load_only:
         return
-    dumper = StreamDumper(llm) if args.dump else None
+    dumper = None
+    if args.dump:
+        try:
+            dumper = StreamDumper(llm, modules=args.dump_modules)
+        except Exception:
+            log(f"stream dumps unavailable, skipped\n{traceback.format_exc()}")
+            args.dump = []
 
+    failed = []
     for n in todo:
-        fx, od = fx_root / n, out_root / n
-        od.mkdir(parents=True, exist_ok=True)
-        req, msgs = load_messages(fx)
-        want_ids = json.loads((fx / "prompt.json").read_text())["prompt_ids"]
-        chat_path = od / f"chat{suffix}.json"
-        if not chat_path.exists():
-            sp = SamplingParams(temperature=0.0, max_tokens=req.get("max_tokens", 256), logprobs=GEN_TOP)
-            ctk = {"reasoning_effort": req["reasoning_effort"]} if req.get("reasoning_effort") else None
-            m0 = llm.get_metrics() if args.mtp else None
-            t0 = time.time()
-            out = llm.chat(msgs, sp, use_tqdm=False, tools=req.get("tools"), chat_template_kwargs=ctk)[0]
-            secs = time.time() - t0
-            c = out.outputs[0]
-            gen = []
-            for tid, d in zip(c.token_ids, c.logprobs):
-                top = sorted(((t, lp.logprob) for t, lp in d.items() if lp.rank is not None and lp.rank <= GEN_TOP),
-                             key=lambda x: -x[1])
-                gen.append({"id": tid, "logprob": d[tid].logprob, "top": [[t, v] for t, v in top]})
-            rec = {"fixture": n, "prompt_ids": list(out.prompt_token_ids),
-                   "prompt_matches_fixture": list(out.prompt_token_ids) == want_ids,
-                   "completion_ids": list(c.token_ids), "text": c.text, "finish_reason": c.finish_reason,
-                   "seconds": round(secs, 2), "generated": gen}
-            if args.mtp:
-                rec["spec_metrics"] = metrics_delta(m0, llm.get_metrics())
-            chat_path.write_text(json.dumps(rec) + "\n")
-            log(f"{n}: prompt {len(out.prompt_token_ids)} (matches fixture: {rec['prompt_matches_fixture']}), "
-                f"{len(c.token_ids)} generated in {secs:.1f}s, {c.finish_reason}: {c.text[:120]!r}")
-        if args.mtp or args.no_teacher:
-            continue
-        rec = json.loads(chat_path.read_text())
-        tokens = rec["prompt_ids"] + rec["completion_ids"]
-        prompt_len = len(rec["prompt_ids"])
-        (od / "sequence.json").write_text(json.dumps({"prompt_len": prompt_len, "tokens": tokens}) + "\n")
-        for p in sorted(fx.glob("image-*.npy")):
-            shutil.copy(p, od / p.name)
-        need_tf = not (od / "fork.bin").exists()
-        need_dump = n in args.dump and not (od / "streams").exists()
-        if need_tf or need_dump:
-            prompt = TokensPrompt(prompt_token_ids=tokens)
-            imgs = image_list(req, fx)
-            if imgs:
-                prompt["multi_modal_data"] = {"image": imgs}
-            if need_dump:
-                dumper.set(True)
-            t0 = time.time()
+        try:
+            run_fixture(n, args, llm, dumper, fx_root, out_root, suffix)
+        except Exception:  # one fixture failing must not end the run
+            failed.append(n)
+            log(f"{n}: FAILED\n{traceback.format_exc()}")
+    log(f"failed: {failed}" if failed else "all fixtures done")
+    log(f"total {time.time() - t_start:.1f}s")
+
+
+def run_fixture(n, args, llm, dumper, fx_root, out_root, suffix):
+    from vllm import SamplingParams
+    from vllm.inputs import TokensPrompt
+
+    fx, od = fx_root / n, out_root / n
+    od.mkdir(parents=True, exist_ok=True)
+    if args.reuse_chat and not (od / "chat.json").exists():
+        shutil.copy(pathlib.Path(args.reuse_chat) / n / "chat.json", od / "chat.json")
+    req, msgs = load_messages(fx)
+    want_ids = json.loads((fx / "prompt.json").read_text())["prompt_ids"]
+    chat_path = od / f"chat{suffix}.json"
+    if not chat_path.exists():
+        sp = SamplingParams(temperature=0.0, max_tokens=req.get("max_tokens", 256),
+                            logprobs=None if args.mtp else GEN_TOP)
+        ctk = {"reasoning_effort": req["reasoning_effort"]} if req.get("reasoning_effort") else None
+        m0 = llm.get_metrics() if args.mtp else None
+        t0 = time.time()
+        out = llm.chat(msgs, sp, use_tqdm=False, tools=req.get("tools"), chat_template_kwargs=ctk)[0]
+        secs = time.time() - t0
+        c = out.outputs[0]
+        gen = []
+        for tid, d in zip(c.token_ids, c.logprobs or []):
+            top = sorted(((t, lp.logprob) for t, lp in d.items() if lp.rank is not None and lp.rank <= GEN_TOP),
+                         key=lambda x: -x[1])
+            gen.append({"id": tid, "logprob": d[tid].logprob, "top": [[t, v] for t, v in top]})
+        rec = {"fixture": n, "prompt_ids": list(out.prompt_token_ids),
+               "prompt_matches_fixture": list(out.prompt_token_ids) == want_ids,
+               "completion_ids": list(c.token_ids), "text": c.text, "finish_reason": c.finish_reason,
+               "seconds": round(secs, 2), "generated": gen}
+        if args.mtp:
+            rec["spec_metrics"] = metrics_delta(m0, llm.get_metrics())
+        chat_path.write_text(json.dumps(rec) + "\n")
+        log(f"{n}: prompt {len(out.prompt_token_ids)} (matches fixture: {rec['prompt_matches_fixture']}), "
+            f"{len(c.token_ids)} generated in {secs:.1f}s, {c.finish_reason}: {c.text[:120]!r}")
+    if args.mtp or args.no_teacher:
+        return
+    rec = json.loads(chat_path.read_text())
+    tokens = rec["prompt_ids"] + rec["completion_ids"]
+    prompt_len = len(rec["prompt_ids"])
+    (od / "sequence.json").write_text(json.dumps({"prompt_len": prompt_len, "tokens": tokens}) + "\n")
+    for p in sorted(fx.glob("image-*.npy")):
+        shutil.copy(p, od / p.name)
+    need_tf = not (od / "fork.bin").exists()
+    need_dump = n in args.dump and not (od / "streams").exists()
+    if need_tf or need_dump:
+        prompt = TokensPrompt(prompt_token_ids=tokens)
+        imgs = image_list(req, fx)
+        if imgs:
+            prompt["multi_modal_data"] = {"image": imgs}
+        if need_dump:
+            dumper.set(True)
+        t0 = time.time()
+        try:
             o = llm.generate([prompt], SamplingParams(max_tokens=1, temperature=0.0, prompt_logprobs=TOP_K),
                              use_tqdm=False)[0]
-            secs = time.time() - t0
+        finally:
             if need_dump:
                 dumper.set(False)
-                k = dumper.save(od / "streams")
-                log(f"{n}: saved streams of {k} blocks")
-            if list(o.prompt_token_ids) != tokens:
-                log(f"{n}: WARNING the teacher-forced prompt was changed by the renderer "
-                    f"({len(o.prompt_token_ids)} vs {len(tokens)} ids)")
-            write_dist(od / "fork", list(o.prompt_token_ids), o.prompt_logprobs, prompt_len,
-                       {"engine": "vllm-mistral5-fork", "seconds": round(secs, 2)})
-            log(f"{n}: teacher-forced {len(tokens)} tokens in {secs:.1f}s")
-    log(f"total {time.time() - t_start:.1f}s")
+        secs = time.time() - t0
+        if need_dump:
+            k = dumper.save(od / "streams", len(tokens))
+            log(f"{n}: saved streams of {k} blocks")
+        if list(o.prompt_token_ids) != tokens:
+            log(f"{n}: WARNING the teacher-forced prompt was changed by the renderer "
+                f"({len(o.prompt_token_ids)} vs {len(tokens)} ids)")
+        write_dist(od / "fork", list(o.prompt_token_ids), o.prompt_logprobs, prompt_len,
+                   {"engine": "vllm-mistral5-fork", "seconds": round(secs, 2)})
+        log(f"{n}: teacher-forced {len(tokens)} tokens in {secs:.1f}s")
+    for r in range(1, args.repeats):
+        if (od / f"fork-rep{r}.bin").exists():
+            continue
+        prompt = TokensPrompt(prompt_token_ids=tokens)
+        imgs = image_list(req, fx)
+        if imgs:
+            prompt["multi_modal_data"] = {"image": imgs}
+        o = llm.generate([prompt], SamplingParams(max_tokens=1, temperature=0.0, prompt_logprobs=TOP_K),
+                         use_tqdm=False)[0]
+        write_dist(od / f"fork-rep{r}", list(o.prompt_token_ids), o.prompt_logprobs, prompt_len,
+                   {"engine": "vllm-mistral5-fork", "repeat": r})
+        log(f"{n}: teacher-forced repeat {r}")
 
 
 if __name__ == "__main__":

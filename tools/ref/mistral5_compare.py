@@ -52,7 +52,7 @@ def topk_kl(a_ids, a_lp, b_ids, b_lp):
 def compare(a, b, top=5):
     P = min(a["P"], b["P"])
     pl = a["meta"].get("prompt_len") or b["meta"].get("prompt_len") or 0
-    first = None
+    first = first_c = None
     rows = []
     for p in range(P):
         same = a["ids"][p, 0] == b["ids"][p, 0]
@@ -67,6 +67,8 @@ def compare(a, b, top=5):
             near = True
         if not near and first is None:
             first = p
+        if not near and first_c is None and p >= pl - 1:
+            first_c = p
         d = a["tlp"][p] - b["tlp"][p]
         kl = topk_kl(a["ids"][p], a["lp"][p], b["ids"][p], b["lp"][p])
         rows.append((p, same, near, d, kl))
@@ -86,6 +88,7 @@ def compare(a, b, top=5):
                      "nll_a": float(-np.mean([a["tlp"][r[0]] for r in sel])),
                      "nll_b": float(-np.mean([b["tlp"][r[0]] for r in sel]))}
     out["first_divergence"] = first
+    out["first_completion_divergence"] = first_c
     out["worst"] = sorted(rows, key=lambda r: -abs(r[3]))[:top]
     return out
 
@@ -122,7 +125,8 @@ def main():
         o = load(f)
         r = compare(base, o)
         res[o["name"]] = r
-        print(f"{o['name']} vs {base['name']}: first top-1 divergence at {r['first_divergence']}")
+        print(f"{o['name']} vs {base['name']}: first top-1 divergence at {r['first_divergence']}, "
+              f"in the completion at {r['first_completion_divergence']}")
         for part in ("prompt", "completion", "all"):
             if part in r:
                 s = r[part]
