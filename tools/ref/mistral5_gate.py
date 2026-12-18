@@ -14,6 +14,13 @@ Top-1 slack: where the floor is measured on few completion positions (<= --few, 
 fixture is a large step in its top-1 rate, and a single near-tie that flips between runs decides the check. There
 the top-1 checks allow one position (1 / positions) below the floor; longer fixtures get no slack.
 
+Images (--fork-embeds): the fork runs its vision tower in BF16, about 1e-1 relative error from an FP64 tower against
+about 1e-5 for the engine's, so engine vs fork on an image fixture mostly measures the fork's tower (mode B, an FP32
+tower, misses the same floor). For a fixture with an engine run in DIR/<fixture>.{bin,json}, scored with the fork's own
+image embeddings (`quench6k mistral5 score --image-embeds`), the engine-vs-fork checks use that run: they test the
+text path with images against the fork. The engine-vs-B checks and the NLL check always use the engine's own
+embeddings. The tower itself is checked against FP64 by the vision tests, not here.
+
     python -I tools/ref/mistral5_gate.py --engine out/mistral5/engine --ref out/mistral5/ref \
         --fork out/mistral5/oracle/fork --rerun out/mistral5/oracle/fork-rerun capital-short code ...
 """
@@ -41,6 +48,7 @@ def main():
     ap.add_argument("--rerun", help="directory of <fixture>/fork-rep1 or fork (a second fork process)")
     ap.add_argument("--margin", type=float, default=0.1)
     ap.add_argument("--few", type=int, default=256, help="floors on at most this many positions get one position of top-1 slack")
+    ap.add_argument("--fork-embeds", help="directory of <fixture>.{bin,json}: engine runs on the fork's image embeddings")
     ap.add_argument("--json", help="write the per-fixture numbers here")
     args = ap.parse_args()
     out, failed = {}, []
@@ -52,6 +60,9 @@ def main():
         b = load(pathlib.Path(args.ref) / f"{fx}-B")
         fk = load(pathlib.Path(args.fork) / fx / "fork")
         eb, ef, bf = comp(b, eng), comp(fk, eng), comp(fk, b)
+        emb_src = ""
+        if args.fork_embeds and (pathlib.Path(args.fork_embeds) / f"{fx}.bin").exists():
+            ef, emb_src = comp(fk, load(pathlib.Path(args.fork_embeds) / fx)), ", fork embeds"
         floor, floor_src = None, "B-fork"
         if args.rerun:
             for name in ("fork", "fork-rep1"):
@@ -76,9 +87,9 @@ def main():
         print(f"{fx:16s} {eb['positions']:5d} | {eb['top1_agree_ties']:10.4f} {eb['mean_kl']:8.2e} | "
               f"{ef['top1_agree_ties']:13.4f} {ef['mean_kl']:8.2e} | {bf['top1_agree_ties']:11.4f} {bf['mean_kl']:8.2e} | "
               f"{floor['top1_agree_ties']:10.4f} {floor['mean_kl']:8.2e} | {eb['nll_b'] - eb['nll_a']:+7.4f} | "
-              f"{'PASS' if ok else 'FAIL: ' + ', '.join(k for k, v in checks.items() if not v)} ({floor_src})")
+              f"{'PASS' if ok else 'FAIL: ' + ', '.join(k for k, v in checks.items() if not v)} ({floor_src}{emb_src})")
         out[fx] = {"engine_vs_B": eb, "engine_vs_fork": ef, "B_vs_fork": bf, "floor": floor, "floor_source": floor_src,
-                   "top1_slack": slack, "checks": checks, "pass": ok}
+                   "top1_slack": slack, "fork_embeds": bool(emb_src), "checks": checks, "pass": ok}
     if args.json:
         pathlib.Path(args.json).write_text(json.dumps(out, indent=1, default=float) + "\n")
     print(f"{len(args.fixtures) - len(failed)}/{len(args.fixtures)} pass" + (f"; failed: {' '.join(failed)}" if failed else ""))
