@@ -67,6 +67,9 @@ pub enum Mistral5Cmd {
         /// Prompt ids, comma-separated.
         #[arg(long, value_delimiter = ',')]
         ids: Vec<i32>,
+        /// Or prompt ids from a file (separated by commas or white space): long prompts.
+        #[arg(long)]
+        ids_file: Option<PathBuf>,
         /// Or a fixture: its sequence.json prompt (the first prompt_len tokens).
         #[arg(long)]
         fixture: Option<PathBuf>,
@@ -106,13 +109,18 @@ pub fn run(cmd: Mistral5Cmd) -> Result<()> {
             }
             Ok(())
         }
-        Mistral5Cmd::Generate { model, ids, fixture, n, chunk, stop, out } => {
-            let prompt = match fixture {
-                Some(f) => {
+        Mistral5Cmd::Generate { model, ids, ids_file, fixture, n, chunk, stop, out } => {
+            let prompt = match (fixture, ids_file) {
+                (Some(f), _) => {
                     let (tokens, pl) = sequence(&f)?;
                     tokens[..pl].to_vec()
                 }
-                None => ids,
+                (None, Some(p)) => std::fs::read_to_string(&p)?
+                    .split(|c: char| c == ',' || c.is_whitespace())
+                    .filter(|w| !w.is_empty())
+                    .map(|w| w.parse::<i32>())
+                    .collect::<Result<Vec<_>, _>>()?,
+                (None, None) => ids,
             };
             ensure!(!prompt.is_empty(), "no prompt ids");
             let (m, s) = load(&model)?;
