@@ -463,11 +463,12 @@ impl Model {
                     Ffn::Moe(m) => {
                         let (lat, eh, ke) = (m5::LAT, m5::EH, m5::KE);
                         op!(s, "moe.router", m5::router(s, ws.u_f, d, m.gate, m.bias, cfg.routed_scale, t, ws.ids, ws.wts, ws.router_sk))?;
+                        // The plan before the down projection: the expert kernels read it before their PDL wait.
+                        op!(s, "moe.plan", m5::moe_plan(s, ws.ids, t, ws.offsets, ws.pair_tok, ws.pair_of))?;
                         op!(s, "moe.down", {
                             lin(&self.f8, s, ws, ws.u_f, d, m.down, ws.lat, lat, t, lat, d)?;
                             m5::mxfp8_rows(s, ws.lat, lat, t, lat, ws.lat, lat)
                         })?;
-                        op!(s, "moe.plan", m5::moe_plan(s, ws.ids, t, ws.offsets, ws.pair_tok, ws.pair_of))?;
                         // Few tokens: the kernels over the active experts only (the same bits).
                         let gemv = t <= SKINNY_ROWS;
                         op!(s, "moe.fc1", if gemv {
