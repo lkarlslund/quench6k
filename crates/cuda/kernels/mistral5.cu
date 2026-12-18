@@ -74,6 +74,7 @@ SQ_DEVICE float block_sum_p(float v, float* scratch) {
 
 // S[t, i, :] = E[tokens[t]] for the three streams (FP32).
 __global__ void embed_kernel(const int* __restrict__ tokens, const __nv_bfloat16* __restrict__ table, float* S) {
+    pdl_launch_dependents();
     const int t = blockIdx.x;
     const __nv_bfloat16* row = table + (size_t)tokens[t] * D;
     float* out = S + (size_t)t * 3 * D;
@@ -92,6 +93,7 @@ struct Factors3 {
 // mix = sum_i f_i S_i (FP32), then RMSNorm(mix) * w: BF16 out (and FP32 out_f when set).
 __global__ void read_kernel(const float* __restrict__ S, Factors3 fac, const float* __restrict__ w, float eps,
                             __nv_bfloat16* out, float* out_f) {
+    pdl_launch_dependents();
     __shared__ float scratch[32];
     __shared__ float mix[D];
     const int t = blockIdx.x;
@@ -114,6 +116,7 @@ __global__ void read_kernel(const float* __restrict__ S, Factors3 fac, const flo
 // S_i = S_i * ret_i + w_i * (u1 + u2) (u2 optional), FP32.
 __global__ void write_kernel(float* S, Factors3 ret, Factors3 wr, const float* __restrict__ u1, const float* __restrict__ u2,
                              int ldu) {
+    pdl_launch_dependents();
     const int t = blockIdx.x;
     float* s = S + (size_t)t * 3 * D;
     for (int c = threadIdx.x; c < D; c += blockDim.x) {
@@ -127,6 +130,7 @@ __global__ void write_kernel(float* S, Factors3 ret, Factors3 wr, const float* _
 // y = RMSNorm(x) * w over n columns: BF16 out (and FP32 out_f when set). One block per row.
 __global__ void rmsnorm_kernel(const float* __restrict__ x, int ldx, int n, const float* __restrict__ w, float eps,
                                __nv_bfloat16* out, int ldo, float* out_f) {
+    pdl_launch_dependents();
     __shared__ float scratch[32];
     const int r = blockIdx.x;
     const float* xr = x + (size_t)r * ldx;
@@ -144,6 +148,7 @@ __global__ void rmsnorm_kernel(const float* __restrict__ x, int ldx, int n, cons
 // LayerNorm with weight and bias over n columns: BF16 out or FP32 out_f. One block per row.
 __global__ void layernorm_kernel(const float* __restrict__ x, int ldx, int n, const float* __restrict__ w,
                                  const float* __restrict__ b, float eps, __nv_bfloat16* out, int ldo, float* out_f) {
+    pdl_launch_dependents();
     __shared__ float scratch[32];
     const int r = blockIdx.x;
     const float* xr = x + (size_t)r * ldx;
@@ -165,6 +170,7 @@ __global__ void layernorm_kernel(const float* __restrict__ x, int ldx, int n, co
 
 // relu(c tanh(x / c))^2 in FP32 (the dense / shared FFN activation) -> BF16 out and / or FP32 out_f (may be x).
 __global__ void act_kernel(const float* x, int ldx, int n, float c, __nv_bfloat16* out, int ldo, float* out_f) {
+    pdl_launch_dependents();
     const int r = blockIdx.y;
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) {
         const float y = fmaxf(c * tanhf(x[(size_t)r * ldx + i] / c), 0.0f);
@@ -178,6 +184,7 @@ __global__ void act_kernel(const float* x, int ldx, int n, float c, __nv_bfloat1
 // Dynamic MXFP8 of FP32 rows: per 32 consecutive values scale = pow2_ceil(amax / 448), E4M3 RTNE;
 // out = the dequantized values (FP32). One warp per group of 32.
 __global__ void mxfp8_rows_kernel(const float* __restrict__ x, int ldx, int rows, int n, float* out, int ldo) {
+    pdl_launch_dependents();
     const int groups = n / 32;
     const long g = (long)blockIdx.x * (blockDim.x / 32) + (threadIdx.x >> 5);
     if (g >= (long)rows * groups) return;
@@ -193,6 +200,7 @@ __global__ void mxfp8_rows_kernel(const float* __restrict__ x, int ldx, int rows
 // scales [rows, n / group] FP32. One warp per group (4 values per lane).
 __global__ void fp8_group_kernel(const float* __restrict__ x, int ldx, int rows, int n, uint8_t* codes, int ldc,
                                  float* scales, int lds, const int* __restrict__ rowoff) {
+    pdl_launch_dependents();
     const int groups = n / 128;
     if (rowoff) {
         codes += (size_t)*rowoff * ldc;
@@ -222,6 +230,7 @@ __global__ void fp8_group_kernel(const float* __restrict__ x, int ldx, int rows,
 // over the GCONV channels at column 0 of proj; updates the conv state to the last three raw inputs.
 __global__ void gdp_conv_kernel(const float* __restrict__ proj, int ld, int T, const float* __restrict__ w,
                                 float* state, float* out) {
+    pdl_launch_dependents();
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= GCONV) return;
     float x0 = state[c], x1 = state[GCONV + c], x2 = state[2 * GCONV + c];
@@ -253,6 +262,7 @@ __global__ void __launch_bounds__(ROWS * 4) gdp_scan_kernel(const float* __restr
                                                             int dcol, int bcol, const float* __restrict__ a_log,
                                                             const float* __restrict__ dt_bias, float* state, int T, float* out,
                                                             int ldo) {
+    pdl_launch_dependents();
     constexpr int NW = ROWS * 4 / 32;
     const int h = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp0 = tid >> 5;
     const int v = blockIdx.y * ROWS + (tid >> 2), qr = tid & 3;
@@ -333,6 +343,7 @@ __global__ void __launch_bounds__(ROWS * 4) gdp_scan_kernel(const float* __restr
 // y = RMSNorm_64(o * silu(z)) * w per (token, head): BF16 [T, GH * GV]. One warp per (token, head).
 __global__ void gdp_gated_norm_kernel(const float* __restrict__ o, int ldo, const float* __restrict__ z, int ldz,
                                       const float* __restrict__ w, float eps, int T, __nv_bfloat16* out, float* out_f) {
+    pdl_launch_dependents();
     const long g = (long)blockIdx.x * (blockDim.x / 32) + (threadIdx.x >> 5);
     if (g >= (long)T * GH) return;
     const int t = (int)(g / GH), h = (int)(g % GH), lane = threadIdx.x & 31;
@@ -363,6 +374,7 @@ __global__ void gdp_gated_norm_kernel(const float* __restrict__ o, int ldo, cons
 __global__ void index_scores_kernel(const uint8_t* __restrict__ qc, const float* __restrict__ qs, const float* __restrict__ proj,
                                     int ld, int wcol, const uint8_t* __restrict__ kc, const float* __restrict__ ks, int pos0, const int* __restrict__ dpos,
                                     int topk, float* scores, long lds) {
+    pdl_launch_dependents();
     if (dpos) pos0 += *dpos;
     const int r = blockIdx.y;
     const int nkeys = pos0 + r + 1;
@@ -449,6 +461,7 @@ SQ_DEVICE void scan2(int a, int b, int& ea, int& eb, int& ta, int& tb, int* sm) 
 // lower index), in ascending index order; all n indices when n <= k. sel [rows, k], count [rows].
 __global__ void __launch_bounds__(1024) select_kernel(const float* __restrict__ scores, long lds, int pos0, const int* __restrict__ dpos, int k, int* sel,
                                                        int* count) {
+    pdl_launch_dependents();
     if (dpos) pos0 += *dpos;
     const int r = blockIdx.x, tid = threadIdx.x;
     const int n = pos0 + r + 1;
@@ -513,6 +526,7 @@ __global__ void __launch_bounds__(512) attention_kernel(const float* __restrict_
                                                          const uint8_t* __restrict__ kv, const float* __restrict__ kvs,
                                                          const int* __restrict__ sel, const int* __restrict__ count, int k,
                                                          float* out, int ldo) {
+    pdl_launch_dependents();
     const int r = blockIdx.x, h = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const float* qr = proj + (size_t)r * ld + qcol + h * AD;
     float q[8];
@@ -559,6 +573,7 @@ __global__ void __launch_bounds__(512) attention_scores_kernel(const float* __re
                                                                 const uint8_t* __restrict__ kv, const float* __restrict__ kvs,
                                                                 const int* __restrict__ sel, const int* __restrict__ count, int k,
                                                                 float* sc) {
+    pdl_launch_dependents();
     const int r = blockIdx.x, h = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int n = count[r], i0 = blockIdx.y * 32;
     if (i0 >= n) return;
@@ -598,6 +613,7 @@ SQ_DEVICE void cp_async4(void* smem, const void* gmem, bool valid) {
 __global__ void __launch_bounds__(AD) attention_rec_kernel(const uint8_t* __restrict__ kv, const float* __restrict__ kvs,
                                                             const int* __restrict__ sel, const int* __restrict__ count, int k,
                                                             const float* __restrict__ sc, float* out, int ldo) {
+    pdl_launch_dependents();
     extern __shared__ __align__(16) float rec_smem[];  // corr [k], p [k], idx [k], V ring, scale ring
     float* cs = rec_smem;
     float* ps = rec_smem + k;
@@ -678,6 +694,7 @@ __global__ void __launch_bounds__(AD) attention_rec_kernel(const uint8_t* __rest
 // FMA chain, then the butterfly sum); s and s + bias to sk [T, 2, NE]. router_topk_kernel: one warp per token.
 __global__ void __launch_bounds__(256) router_logits_kernel(const float* __restrict__ u, int ldu, const __nv_bfloat16* __restrict__ gate,
                                                             const float* __restrict__ bias, float* sk) {
+    pdl_launch_dependents();
     const int t = blockIdx.y, lane = threadIdx.x & 31, e = blockIdx.x * 8 + (threadIdx.x >> 5);
     const float* x = u + (size_t)t * ldu;
     const __nv_bfloat16* g = gate + (size_t)e * D;
@@ -693,6 +710,7 @@ __global__ void __launch_bounds__(256) router_logits_kernel(const float* __restr
 }
 
 __global__ void __launch_bounds__(32) router_topk_kernel(const float* __restrict__ sk, float rscale, int* ids, float* wts) {
+    pdl_launch_dependents();
     const int t = blockIdx.x, lane = threadIdx.x;
     __shared__ float sc[NE];
     __shared__ float key[NE];
@@ -742,6 +760,7 @@ __global__ void __launch_bounds__(32) router_topk_kernel(const float* __restrict
 // token), pair_of [T * KE] (pair index of (t, slot)). One block of 512 threads.
 __global__ void __launch_bounds__(512) moe_plan_kernel(const int* __restrict__ ids, int T, int* offsets, int* pair_tok,
                                                        int* pair_of) {
+    pdl_launch_dependents();
     __shared__ int cnt[NE];
     const int e = threadIdx.x;
     int c = 0;
@@ -787,6 +806,7 @@ __global__ void __launch_bounds__(256) expert_gemm_kernel(const float* __restric
                                                           const int* __restrict__ offsets, const uint8_t* __restrict__ wc,
                                                           const uint8_t* __restrict__ ws, int N, int K, float clamp_c,
                                                           float* y, int ldy) {
+    pdl_launch_dependents();
     const int e = blockIdx.y, n0 = blockIdx.x * 64;
     const int p0 = offsets[e], np = offsets[e + 1] - p0;
     if (np == 0) return;
@@ -893,6 +913,7 @@ __global__ void __launch_bounds__(EG_ROWS) expert_gemv_kernel(const float* __res
                                                               const int* __restrict__ plan, const uint8_t* __restrict__ wc,
                                                               const uint8_t* __restrict__ ws, int N, int K, float clamp_c, float* y,
                                                               int ldy) {
+    pdl_launch_dependents();
     extern __shared__ __align__(16) uint8_t eg_smem[];
     float* xs = reinterpret_cast<float*>(eg_smem);  // [2][K]
     uint8_t* ring = eg_smem + 2 * K * sizeof(float);  // [EG_S][EG_ROWS][EG_ROW]
@@ -981,6 +1002,7 @@ cudaError_t expert_gemv_launch(const float* x, int ldx, const int* pair_tok, con
 // acc[t, :] = sum over slots (in slot order) of w[t, slot] * y[pair_of[t, slot], :]. One block per token.
 __global__ void moe_combine_kernel(const float* __restrict__ y, int ldy, const int* __restrict__ pair_of,
                                    const float* __restrict__ wts, float* acc, int lda) {
+    pdl_launch_dependents();
     const int t = blockIdx.x;
     for (int c = threadIdx.x; c < LAT; c += blockDim.x) {
         float s = 0.0f;
@@ -992,6 +1014,7 @@ __global__ void moe_combine_kernel(const float* __restrict__ y, int ldy, const i
 
 // x (FP32) = hi + lo with hi = BF16(x), lo = BF16(x - hi): two BF16 GEMMs summed give ~16 mantissa bits.
 __global__ void split_kernel(const float* __restrict__ x, int ldx, int rows, int n, __nv_bfloat16* hi, __nv_bfloat16* lo, int ldo) {
+    pdl_launch_dependents();
     const int r = blockIdx.y;
     for (int c = blockIdx.x * blockDim.x + threadIdx.x; c < n; c += gridDim.x * blockDim.x) {
         const float v = x[(size_t)r * ldx + c];
@@ -1031,22 +1054,16 @@ __host__ __device__ constexpr int skinny_stage(bool xfull, int m) { return xfull
 template <bool SPLIT, bool XFULL, int STAGES, int SK_WARPS>
 __global__ void __launch_bounds__(SK_WARPS * 32) skinny_kernel(const float* __restrict__ X, int ldx, const __nv_bfloat16* __restrict__ W,
                                                               int N, int K, float* __restrict__ Y, int ldy, int M) {
+    pdl_launch_dependents();
     extern __shared__ __align__(128) uint8_t sk_smem[];
+    pdl_launch_dependents();
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     const int xld = K + 8;  // XFULL row stride (floats)
     const int xbytes = XFULL ? M * xld * 4 : 0;
-    if (XFULL) {
-        float4* xs = reinterpret_cast<float4*>(sk_smem);
-        for (int i = threadIdx.x; i < M * (K / 4); i += SK_WARPS * 32) {
-            const int r = i / (K / 4), c = i % (K / 4);
-            xs[r * (xld / 4) + c] = *reinterpret_cast<const float4*>(X + (size_t)r * ldx + 4 * c);
-        }
-        __syncthreads();
-    }
     // Persistent: warp gw takes column groups gw, gw + TW, ... as one stream of (group, k step) jobs.
     const int gw = blockIdx.x * SK_WARPS + warp, tw = gridDim.x * SK_WARPS;
     const int groups = (N + 7) / 8;
-    if (gw >= groups) return;
+    const bool active = gw < groups;
     const int steps = K / SK_KS;
     const int jobs = (groups - gw + tw - 1) / tw * steps;
     const int stage = skinny_stage(XFULL, M);
@@ -1082,8 +1099,26 @@ __global__ void __launch_bounds__(SK_WARPS * 32) skinny_kernel(const float* __re
             pg += tw;
         }
     };
+    // PDL: the weights (never written by a predecessor) start streaming before the wait; X only after it,
+    // read through L2 (no stale L1 lines from before the predecessor's writes).
+    if (XFULL) {
+        if (active)
 #pragma unroll 1
-    for (int i = 0; i < STAGES - 1; ++i) issue();
+            for (int i = 0; i < STAGES - 1; ++i) issue();
+        pdl_wait();
+        float4* xs = reinterpret_cast<float4*>(sk_smem);
+        for (int i = threadIdx.x; i < M * (K / 4); i += SK_WARPS * 32) {
+            const int r = i / (K / 4), c = i % (K / 4);
+            xs[r * (xld / 4) + c] = __ldcg(reinterpret_cast<const float4*>(X + (size_t)r * ldx + 4 * c));
+        }
+        __syncthreads();
+        if (!active) return;
+    } else {
+        pdl_wait();
+        if (!active) return;
+#pragma unroll 1
+        for (int i = 0; i < STAGES - 1; ++i) issue();
+    }
     int cg = gw, cs = 0;
     for (int j = 0; j < jobs; ++j) {
         cp_async_wait<STAGES - 2>();
@@ -1161,8 +1196,8 @@ cudaError_t skinny_launch(const float* x, int ldx, const void* w, int N, int K, 
         resident = sms * max(per, 1);
     }
     const unsigned blocks = (unsigned)min((N + 8 * SK_WARPS - 1) / (8 * SK_WARPS), resident);
-    skinny_kernel<SPLIT, XFULL, STAGES, SK_WARPS><<<blocks, SK_WARPS * 32, smem, st>>>(x, ldx, (const __nv_bfloat16*)w, N, K, y, ldy, M);
-    return cudaGetLastError();
+    return sq_launch(skinny_kernel<SPLIT, XFULL, STAGES, SK_WARPS>, dim3(blocks), dim3(SK_WARPS * 32), smem, st, x, ldx,
+                     (const __nv_bfloat16*)w, N, K, y, ldy, M);
 }
 
 template <bool SPLIT>
@@ -1176,6 +1211,7 @@ cudaError_t skinny_pick(const float* x, int ldx, const void* w, int N, int K, fl
 
 // Decodes MXFP4 rows of one matrix [N, K] to FP32 (checks).
 __global__ void mxfp4_decode_kernel(const uint8_t* __restrict__ wc, const uint8_t* __restrict__ ws, int N, int K, float* out) {
+    pdl_launch_dependents();
     const long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= (long)N * K) return;
     const int n = (int)(i / K), k = (int)(i % K);
