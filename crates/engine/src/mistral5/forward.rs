@@ -31,6 +31,14 @@ pub mod prof {
         static TIMES: RefCell<BTreeMap<&'static str, (f64, u64)>> = const { RefCell::new(BTreeMap::new()) };
     }
 
+    /// QUENCH6K_M5_KNOCKOUT=label[,label..]: skip those op groups (timing studies only: the output is wrong).
+    pub fn knocked_out(label: &str) -> bool {
+        static K: OnceLock<Vec<String>> = OnceLock::new();
+        K.get_or_init(|| std::env::var("QUENCH6K_M5_KNOCKOUT").map(|v| v.split(',').map(str::to_string).collect()).unwrap_or_default())
+            .iter()
+            .any(|k| k == label)
+    }
+
     pub fn on() -> bool {
         static ON: OnceLock<bool> = OnceLock::new();
         *ON.get_or_init(|| std::env::var("QUENCH6K_M5_PROFILE").is_ok_and(|v| v == "1"))
@@ -67,7 +75,9 @@ pub mod prof {
 
 macro_rules! op {
     ($s:expr, $label:expr, $e:expr) => {{
-        if prof::on() {
+        if prof::knocked_out($label) {
+            Ok(())
+        } else if prof::on() {
             $s.synchronize()?;
             let t0 = std::time::Instant::now();
             let r = $e;
