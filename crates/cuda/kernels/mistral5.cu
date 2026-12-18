@@ -764,6 +764,147 @@ __global__ void __launch_bounds__(512) attention_kernel(const float* __restrict_
     for (int j = 0; j < 8; ++j) o[j] = acc[j] * inv;
 }
 
+// Prefill form of attention_kernel with the same bits: block per row, warp per AT_H heads (a lane: the same 8
+// dims of each). Keys go in tiles of AT_K: the tile's K and V are converted once for all heads (attention_kernel's
+// k * scale, v * scale) into shared memory, the next tile's bytes already in registers. A lane's partial dot
+// products of the tile's keys (its 8 dims, attention_kernel's chain, per head) are summed by a transpose-reduce
+// whose additions pair lanes as the butterfly of warp_sum_p (xor 16, 8, 4, 2, 1), leaving key i's score in
+// lane i (mod AT_K). The running max is a prefix max over the tile (exact), corr and p are attention_kernel's
+// expressions, one per lane, and the l and acc chains then run over the tile's keys in order.
+// Keys per tile and heads per warp (8 x 4: the fastest of 8-32 keys and 2-8 heads).
+constexpr int AT_K = 8, AT_H = 4, AT_THREADS = AH / AT_H * 32;
+
+__global__ void __launch_bounds__(AT_THREADS) attention_tile_kernel(const float* __restrict__ proj, int ld, int qcol,
+                                                                     const uint8_t* __restrict__ kv, const float* __restrict__ kvs,
+                                                                     const int* __restrict__ sel, const int* __restrict__ count, int k,
+                                                                     float* out, int ldo) {
+    pdl_wait();
+    pdl_launch_dependents();
+    __shared__ __align__(16) float kf[AT_K][AD];
+    __shared__ __align__(16) float vf[AT_K][AD];
+    __shared__ __align__(16) float2 cps[AH / AT_H][AT_H][AT_K];  // (corr, p) per warp, head, key
+    const int r = blockIdx.x, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    float q[AT_H][8];
+#pragma unroll
+    for (int hh = 0; hh < AT_H; ++hh) {
+        const float* qr = proj + (size_t)r * ld + qcol + (warp * AT_H + hh) * AD;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) q[hh][j] = qr[lane * 8 + j] * (1.0f / 16.0f);
+    }
+    const int n = count[r];
+    const int* idx = sel + (size_t)r * k;
+    // Loader: thread (key, 16 bytes of K and of V).
+    constexpr int PER = AT_THREADS / AT_K, NB = AD / PER;
+    const int lk = tid / PER, lc = (tid % PER) * NB, lg = lc >> 7;
+    constexpr int NU = NB / 16;
+    uint4 kb[NU], vb[NU];
+    float ks, vs;
+    auto fetch = [&](int i0) {
+        const int s = idx[min(i0 + lk, n - 1)];
+#pragma unroll
+        for (int u = 0; u < NU; ++u) {
+            kb[u] = *reinterpret_cast<const uint4*>(kv + (size_t)s * 2 * AD + lc + 16 * u);
+            vb[u] = *reinterpret_cast<const uint4*>(kv + (size_t)s * 2 * AD + AD + lc + 16 * u);
+        }
+        ks = kvs[(size_t)s * 4 + lg];
+        vs = kvs[(size_t)s * 4 + 2 + lg];
+    };
+    auto convert = [&]() {
+        const uint8_t* kk = reinterpret_cast<const uint8_t*>(&kb);
+        const uint8_t* vv = reinterpret_cast<const uint8_t*>(&vb);
+#pragma unroll
+        for (int c = 0; c < NB; c += 4) {
+            *reinterpret_cast<float4*>(&kf[lk][lc + c]) =
+                make_float4(e4m3_value(kk[c]) * ks, e4m3_value(kk[c + 1]) * ks, e4m3_value(kk[c + 2]) * ks, e4m3_value(kk[c + 3]) * ks);
+            *reinterpret_cast<float4*>(&vf[lk][lc + c]) =
+                make_float4(e4m3_value(vv[c]) * vs, e4m3_value(vv[c + 1]) * vs, e4m3_value(vv[c + 2]) * vs, e4m3_value(vv[c + 3]) * vs);
+        }
+    };
+    static_assert(NB % 16 == 0 && NB <= 128, "loader");
+    float m[AT_H], l[AT_H], acc[AT_H][8];
+#pragma unroll
+    for (int hh = 0; hh < AT_H; ++hh) {
+        m[hh] = -INFINITY;
+        l[hh] = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) acc[hh][j] = 0.0f;
+    }
+    const int key = lane & (AT_K - 1);
+    fetch(0);
+    for (int i0 = 0; i0 < n; i0 += AT_K) {
+        __syncthreads();  // the previous tile's reads are done
+        convert();
+        if (i0 + AT_K < n) fetch(i0 + AT_K);
+        __syncthreads();
+        const int cnt = min(AT_K, n - i0);
+        float p[AT_H][AT_K];
+#pragma unroll
+        for (int i = 0; i < AT_K; ++i) {
+            const float4 k0 = *reinterpret_cast<const float4*>(&kf[i][lane * 8]);
+            const float4 k1 = *reinterpret_cast<const float4*>(&kf[i][lane * 8 + 4]);
+            const float kx[8] = {k0.x, k0.y, k0.z, k0.w, k1.x, k1.y, k1.z, k1.w};
+#pragma unroll
+            for (int hh = 0; hh < AT_H; ++hh) {
+                float d = 0.0f;
+#pragma unroll
+                for (int j = 0; j < 8; ++j) d = fmaf(q[hh][j], kx[j], d);
+                p[hh][i] = d;
+            }
+        }
+#pragma unroll
+        for (int hh = 0; hh < AT_H; ++hh) {
+            // Transpose-reduce: xor 16 adds all AT_K values; then each step keeps half (by the lane bit) and adds
+            // the partner's copy of that half. Lane l ends with key l % AT_K.
+#pragma unroll
+            for (int o = 16; o >= AT_K; o >>= 1)
+#pragma unroll
+                for (int i = 0; i < AT_K; ++i) p[hh][i] += __shfl_xor_sync(0xffffffff, p[hh][i], o);
+#pragma unroll
+            for (int o = min(AT_K / 2, 16); o > 0; o >>= 1) {
+                const bool hi = lane & o;
+#pragma unroll
+                for (int i = 0; i < o; ++i) {
+                    const float keep = hi ? p[hh][i + o] : p[hh][i], send = hi ? p[hh][i] : p[hh][i + o];
+                    p[hh][i] = keep + __shfl_xor_sync(0xffffffff, send, o);
+                }
+            }
+            const float d = key < cnt ? p[hh][0] : -INFINITY;
+            float pm = d;
+#pragma unroll
+            for (int o = 1; o < AT_K; o <<= 1) {
+                const float x = __shfl_up_sync(0xffffffff, pm, o, AT_K);
+                if (key >= o) pm = fmaxf(pm, x);
+            }
+            float before = __shfl_up_sync(0xffffffff, pm, 1, AT_K);
+            before = key == 0 ? m[hh] : fmaxf(m[hh], before);
+            const float mn = fmaxf(before, d);
+            if (lane < AT_K) cps[warp][hh][lane] = make_float2(expf(before - mn), expf(d - mn));
+            m[hh] = fmaxf(m[hh], __shfl_sync(0xffffffff, pm, AT_K - 1));
+        }
+        __syncwarp();
+        for (int i = 0; i < cnt; ++i) {
+            const float4 v0 = *reinterpret_cast<const float4*>(&vf[i][lane * 8]);
+            const float4 v1 = *reinterpret_cast<const float4*>(&vf[i][lane * 8 + 4]);
+            const float vx[8] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
+#pragma unroll
+            for (int hh = 0; hh < AT_H; ++hh) {
+                const float2 cp = cps[warp][hh][i];
+                l[hh] = l[hh] * cp.x + cp.y;
+#pragma unroll
+                for (int j = 0; j < 8; ++j) acc[hh][j] = fmaf(cp.y, vx[j], acc[hh][j] * cp.x);
+            }
+        }
+        __syncwarp();
+    }
+#pragma unroll
+    for (int hh = 0; hh < AT_H; ++hh) {
+        const float inv = 1.0f / l[hh];
+        float* o = out + (size_t)r * ldo + (warp * AT_H + hh) * AD + lane * 8;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) o[j] = acc[hh][j] * inv;
+    }
+}
+
 // Decode form of attention_kernel with the same bits: the online softmax's running max is the prefix max of
 // the scores (exact), so every step's correction and probability can be computed in parallel; only the l and
 // acc recurrences (one multiply and one FMA per key) stay sequential, one thread per output dim.
@@ -1853,6 +1994,8 @@ cudaError_t quench6k_m5_select(const float* scores, long lds, int pos0, const in
 cudaError_t quench6k_m5_attention(const float* proj, int ld, int qcol, const uint8_t* kv, const float* kvs, const int* sel,
                                   const int* count, int k, int T, float* out, int ldo, float* part, int part_rows, cudaStream_t st) {
     if (T == 0) return cudaSuccess;
+    // Prefill (engine calls pass part): the tiled per-row kernel (the same bits as attention_kernel).
+    if (part && T > part_rows) M5_LAUNCH(sq_launch(attention_tile_kernel, T, AT_THREADS, 0, st, proj, ld, qcol, kv, kvs, sel, count, k, out, ldo));
     if (part && T <= part_rows && k <= REC_KMAX) {
         static bool attr = false;
         const size_t ring = REC_S * 32 * (REC_T + sizeof(float));

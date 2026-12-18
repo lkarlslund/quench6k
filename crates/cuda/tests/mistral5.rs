@@ -898,7 +898,7 @@ fn index_scores_rows_match_single() {
     assert!(a[8 * lds..].iter().any(|&x| x != 12345.0f32.to_bits()));
 }
 
-/// Prefill attention timing: 2048 rows of 2048 selected keys (the per-row kernel).
+/// Prefill attention timing: 2048 rows of 2048 selected keys, per-row kernel vs the tiled one.
 #[test]
 #[ignore]
 fn attention_prefill_bench() {
@@ -914,14 +914,50 @@ fn attention_prefill_bench() {
     let sel: Vec<i32> = (0..t * k).map(|i| ((i % k) * 3 + (i / k)) as i32 % nkeys as i32).collect();
     let cnt = vec![k as i32; t];
     let (dp, dkv, dks, dsel, dcnt) = (upload(&s, &proj), upload(&s, &kv), upload(&s, &kvs), upload(&s, &sel), upload(&s, &cnt));
+    let part = zeroed(m5::attention_part_bytes(k));
     let o = zeroed(t * ah * ad * 4);
-    for &p in &[0u64, 0] {
+    for &p in &[0u64, part.addr(), 0, part.addr()] {
         s.synchronize().unwrap();
         let t0 = std::time::Instant::now();
         for _ in 0..3 {
             m5::attention(&s, dp.addr(), ld, dkv.addr(), dks.addr(), dsel.addr(), dcnt.addr(), k, t, o.addr(), ah * ad, p).unwrap();
         }
         s.synchronize().unwrap();
-        println!("per-row: {:.2} ms", t0.elapsed().as_secs_f64() * 1e3 / 3.0);
+        println!("{}: {:.2} ms", if p == 0 { "per-row" } else { "tiled" }, t0.elapsed().as_secs_f64() * 1e3 / 3.0);
     }
+}
+
+/// The tiled prefill attention gives the bits of the per-row kernel.
+#[test]
+fn attention_tile_matches_rows() {
+    quench6k_cuda::set_device(0).unwrap();
+    let s = Stream::new().unwrap();
+    let mut rng = Rng(0x1357_2468_9abc_def0);
+    let (ah, ad, k) = (m5::AH, m5::AD, 2048usize);
+    let nkeys = 6000usize;
+    let ld = m5::A_PROJ;
+    let t = 45usize;
+    let counts: Vec<usize> = (0..t).map(|r| [1, 2, 15, 16, 17, 33, 700, 2047, 2048][r % 9]).collect();
+    let proj: Vec<f32> = rng.vec(t * ld).iter().map(|x| x * 4.0).collect();
+    let kv: Vec<u8> = (0..nkeys * 2 * ad).map(|_| ((rng.next().abs() * 126.0) as u8).min(0x7e) | if rng.next() < 0.0 { 0x80 } else { 0 }).collect();
+    let kvs: Vec<f32> = (0..nkeys * 4).map(|_| 2f32.powi((rng.next() * 3.0) as i32 - 5) * (1.0 + rng.next().abs())).collect();
+    let mut sel = vec![0i32; t * k];
+    for (r, &c) in counts.iter().enumerate() {
+        // Distinct keys in a scrambled order (selection order is the chain order).
+        let start = (r * 97) % (nkeys - k);
+        for i in 0..c {
+            sel[r * k + i] = (start + (i * 1031) % c) as i32;
+        }
+    }
+    let cnt: Vec<i32> = counts.iter().map(|&c| c as i32).collect();
+    let (dp, dkv, dks, dsel, dcnt) = (upload(&s, &proj), upload(&s, &kv), upload(&s, &kvs), upload(&s, &sel), upload(&s, &cnt));
+    let part = zeroed(m5::attention_part_bytes(k));
+    let a = zeroed(t * ah * ad * 4);
+    let b = zeroed(t * ah * ad * 4);
+    m5::attention(&s, dp.addr(), ld, dkv.addr(), dks.addr(), dsel.addr(), dcnt.addr(), k, t, a.addr(), ah * ad, 0).unwrap();
+    m5::attention(&s, dp.addr(), ld, dkv.addr(), dks.addr(), dsel.addr(), dcnt.addr(), k, t, b.addr(), ah * ad, part.addr()).unwrap();
+    let ga = s.download::<u32>(a.addr(), t * ah * ad).unwrap();
+    let gb = s.download::<u32>(b.addr(), t * ah * ad).unwrap();
+    let bad = (0..ga.len()).filter(|&i| ga[i] != gb[i]).count();
+    assert_eq!(bad, 0, "{bad} of {} outputs differ", ga.len());
 }
