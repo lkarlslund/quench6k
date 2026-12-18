@@ -25,7 +25,6 @@ hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
 tokio-stream = "0.1"
 axum = "0.8"
 base64 = "0.22"
-ureq = { version = "3", default-features = false, features = ["rustls"] }
 regex = "1"
 regex-syntax = "0.8"
 

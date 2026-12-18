@@ -409,7 +409,7 @@ pub(super) fn anthropic(converted: &Value, raw: &Json) -> Json {
     out
 }
 
-/// The bytes of an image part's URL: a data URL, or http(s) fetched within the server's limits.
+/// The bytes of an image part's URL (a base64 data URL).
 pub(super) type Fetch<'a> = &'a dyn Fn(&str) -> Result<Vec<u8>, String>;
 
 /// A chat request (`body`: as sent, key order kept) rendered into prompt ids exactly as mistral_common

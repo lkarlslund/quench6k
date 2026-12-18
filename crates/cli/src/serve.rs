@@ -1992,34 +1992,16 @@ fn extract_images(
     Ok((out, images, videos))
 }
 
-/// Most bytes of an image fetched from an http(s) URL.
-const FETCH_MAX_BYTES: u64 = 20 << 20;
-/// Longest wait for an image fetch, all of it.
-const FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
-
-/// The bytes of an image URL: a data URL (`data:<type>;base64,...`) or an http(s) URL fetched (at most
-/// [`FETCH_MAX_BYTES`] in [`FETCH_TIMEOUT`], a few redirects).
+/// The bytes of an image URL: only base64 data URLs (`data:<type>;base64,...`), as for the other vision
+/// models; the server fetches nothing.
 fn fetch_image(url: &str) -> Result<Vec<u8>, String> {
     use base64::Engine;
-    if let Some(rest) = url.strip_prefix("data:") {
-        let data = rest.split_once(";base64,").map(|(_, d)| d).ok_or("images must be base64 data URLs (data:<type>;base64,...) or http(s) URLs")?;
-        return base64::engine::general_purpose::STANDARD.decode(data.trim()).map_err(|e| format!("image base64: {e}"));
-    }
-    if !(url.starts_with("http://") || url.starts_with("https://")) {
-        return Err("images must be base64 data URLs (data:<type>;base64,...) or http(s) URLs".into());
-    }
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(FETCH_TIMEOUT))
-        .max_redirects(4)
-        .user_agent("quench6k")
-        .build()
-        .into();
-    let mut resp = agent.get(url).call().map_err(|e| format!("fetching the image: {e}"))?;
-    resp.body_mut()
-        .with_config()
-        .limit(FETCH_MAX_BYTES)
-        .read_to_vec()
-        .map_err(|e| format!("fetching the image: {e}"))
+    let data = url
+        .strip_prefix("data:")
+        .and_then(|rest| rest.split_once(";base64,"))
+        .map(|(_, d)| d)
+        .ok_or("images must be base64 data URLs (data:<type>;base64,...)")?;
+    base64::engine::general_purpose::STANDARD.decode(data.trim()).map_err(|e| format!("image base64: {e}"))
 }
 
 fn parse_output(

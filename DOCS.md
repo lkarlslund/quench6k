@@ -302,8 +302,8 @@ body as sent (object key order kept, so tool schemas and past tool-call argument
 (`enable_thinking: false`, `--no-thinking`) is low, as the model always opens a reasoning block; no
 effort is high. The output's `[THINK]` block is the reasoning content and each `[TOOL_CALLS]name[ARGS]{..}`
 a tool call (OpenAI `tool_calls` with ids, Anthropic `tool_use`), validated against the tools' schemas.
-Images come as `image_url` parts (Anthropic `image` blocks): base64 data URLs, or http(s) URLs the server
-fetches (at most 20 MiB in 15 s); they are scaled down to at most 1540 px a side and split into 28 px
+Images come as `image_url` parts (Anthropic `image` blocks): base64 data URLs (the server fetches
+no URLs); they are scaled down to at most 1540 px a side and split into 28 px
 cells as `mistral_common` does (PNG decodes to the same pixels; other formats may differ slightly in
 decoding), and the vision tower (FP32) encodes each image alone, so an image's embeddings do not depend
 on the request's other images; recent images' embeddings are kept for the next turn.
