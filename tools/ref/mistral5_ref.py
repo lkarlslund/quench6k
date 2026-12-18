@@ -533,8 +533,13 @@ class Reference:
         return outs
 
     # -- vision ----------------------------------------------------------------------------------------------
-    def vision(self, images):
-        """Pixtral: preprocessed CHW images (multiples of 28 px) -> [sum of (H/28)(W/28), D] embeddings."""
+    def vision(self, images, taps=None):
+        """Pixtral: preprocessed CHW images (multiples of 28 px) -> [sum of (H/28)(W/28), D] embeddings.
+        With a dict `taps`, keeps the activations (vision-ln-pre, vision-layer-NN, vision-pre-norm,
+        vision-merged) on the CPU."""
+        def tap(name, t):
+            if taps is not None:
+                taps[name] = t.float().cpu()
         ve = self.P["vision_encoder"]
         Dv, nh, ps, L = ve["hidden_size"], ve["num_attention_heads"], ve["patch_size"], ve["num_hidden_layers"]
         hd = Dv // nh
@@ -548,6 +553,7 @@ class Reference:
             grids.append((gh, gw))
         x = torch.cat(feats)
         x = self.rms(x, self.p("vision_encoder.ln_pre.weight"), 1e-5)
+        tap("vision-ln-pre", x)
         # 2D RoPE: per head, 64 rotation pairs (interleaved elements 2i, 2i+1): the first 32 use the row index
         # with frequencies theta^(-4m/hd), the last 32 the column index with theta^(-(4m+2)/hd).
         base = 1.0 / (ve["rope_theta"] ** (torch.arange(0, hd, 2, dtype=torch.float64) / hd))
@@ -581,7 +587,9 @@ class Reference:
             g1 = self.lin(h, self.w_bf16(lp + "feed_forward.w1"))
             g3 = self.lin(h, self.w_bf16(lp + "feed_forward.w3"))
             x = self.r(x + self.lin(self.r(F.silu(g1) * g3), self.w_bf16(lp + "feed_forward.w2")))
+            tap(f"vision-layer-{li:02d}", x)
         x = self.rms(x, self.p("pre_mm_projector_norm.weight"))
+        tap("vision-pre-norm", x)
         # 2x2 merge: per image, each 2x2 block of the grid becomes one row, channel-major (d * 4 + 2 i + j).
         merged, off = [], 0
         for (gh, gw), n in zip(grids, sizes):
@@ -589,6 +597,7 @@ class Reference:
             merged.append(g)
             off += n
         m = self.lin(torch.cat(merged), self.w_bf16("patch_merger.merging_layer"))
+        tap("vision-merged", m)
         h1 = self.lin(m, self.w_bf16("vision_language_adapter.w_in"))
         h1 = self.r(F.gelu(h1, approximate="tanh"))
         return self.lin(h1, self.w_bf16("vision_language_adapter.w_out"))
@@ -663,6 +672,16 @@ def run(args):
             name = f.name if f is not None else "prompt"
             print(f"{name}: {len(toks)} tokens, mode {args.mode}, scan {args.scan}, device {args.device}, "
                   f"{torch.get_num_threads()} threads", flush=True)
+            if args.vision_only:
+                taps = {}
+                img_emb = ref.vision(images, taps)
+                d = pathlib.Path(args.dump_dir) / name
+                d.mkdir(parents=True, exist_ok=True)
+                for k, v in taps.items():
+                    np.save(d / f"{k}.npy", v.numpy())
+                np.save(d / "image-embeds.npy", img_emb.float().cpu().numpy())
+                print(f"{name}: {img_emb.shape[0]} image rows, {len(taps)} taps, {time.time() - t0:.1f}s", flush=True)
+                continue
             img_emb = ref.vision(images) if images else None
             h = ref.forward(toks, img_emb, tag=name)
             if args.dump_dir:
@@ -741,6 +760,8 @@ def main():
     ap.add_argument("--chunk", type=int, default=64, help="query rows per attention chunk")
     ap.add_argument("--dump-blocks", type=int, nargs="*", help="save the streams after these blocks")
     ap.add_argument("--dump-dir")
+    ap.add_argument("--vision-only", action="store_true", help="only the vision encoder: its activations and "
+                    "embeddings to --dump-dir/<fixture>/vision-*.npy, image-embeds.npy")
     ap.add_argument("--replay", help="per-block check against another engine's stream dumps in this directory")
     ap.add_argument("--ablate", nargs="*", choices=("hh-major", "beta-reverse", "decay-all", "shortcut-after", "moe-a16", "qk-fp32"),
                     help="semantic ablations (each should raise the perplexity) and moe-a16: W4A16 routed experts")

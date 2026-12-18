@@ -13,7 +13,9 @@ Per fixture <out>/<name>/:
 
 Optional: `--mtp` runs generation with the fork's 3-step MTP speculation and records the acceptance counters;
 `--dump <fixture> ...` saves the residual streams after every block of the teacher-forced pass (needs
-VLLM_ENABLE_V1_MULTIPROCESSING=0 so the model lives in this process).
+VLLM_ENABLE_V1_MULTIPROCESSING=0 so the model lives in this process); `--dump-vision <fixture> ...` saves the vision
+encoder's activations of the teacher-forced pass to <out>/<name>/vision/ (vision-layer-NN.npy after every
+transformer layer, image-embeds.npy from the adapter; same requirement).
 
     python -I tools/ref/mistral5_oracle.py --model $M --fixtures out/mistral5/fixtures --out out/mistral5/oracle/fork
 """
@@ -169,6 +171,52 @@ class StreamDumper:
         return len(res)
 
 
+class VisionDumper:
+    """Forward hooks on the vision transformer's layers and the adapter that keep their outputs."""
+
+    def __init__(self, llm):
+        self.llm = llm
+
+        def install(model):
+            store = {"on": False, "chunks": {}}
+
+            def keep(key):
+                def hook(mod, args, out):
+                    if store["on"]:
+                        o = out[0] if isinstance(out, tuple) else out
+                        store["chunks"].setdefault(key, []).append(o.detach().float().reshape(-1, o.shape[-1]).cpu())
+                return hook
+
+            for i, layer in enumerate(model.vision_encoder.transformer.layers):
+                layer.register_forward_hook(keep(f"vision-layer-{i:02d}"))
+            model.vision_language_adapter.register_forward_hook(keep("image-embeds"))
+            model._q6k_vision = store
+            return True
+
+        llm.apply_model(install)
+
+    def set(self, on):
+        def f(model):
+            model._q6k_vision["on"] = on
+            if on:
+                model._q6k_vision["chunks"] = {}
+        self.llm.apply_model(f)
+
+    def save(self, d):
+        import numpy as np
+        import torch
+
+        def f(model):
+            res = {k: torch.cat(c).numpy() for k, c in model._q6k_vision["chunks"].items()}
+            model._q6k_vision["chunks"] = {}
+            return res
+        res = self.llm.apply_model(f)[0]
+        d.mkdir(parents=True, exist_ok=True)
+        for k, a in sorted(res.items()):
+            np.save(d / f"{k}.npy", a.astype(np.float32))
+        return len(res)
+
+
 def metrics_delta(m0, m1):
     """Speculative-decoding counters (names containing 'spec_decode') after minus before."""
     def flat(ms):
@@ -199,6 +247,8 @@ def main():
     ap.add_argument("--mtp", action="store_true", help="generate with 3-step MTP speculation, record acceptance")
     ap.add_argument("--no-teacher", action="store_true", help="skip the teacher-forced pass")
     ap.add_argument("--dump", nargs="*", default=[], help="fixtures whose block streams to save (teacher pass)")
+    ap.add_argument("--dump-vision", nargs="*", default=[], help="fixtures whose vision encoder activations to "
+                    "save (teacher pass)")
     ap.add_argument("--dump-modules", action="store_true", help="with --dump, also the inputs and outputs of "
                     "each block's parts (attention, mlp, norms, connections)")
     ap.add_argument("--reuse-chat", help="take each fixture's chat.json (greedy completion) from this output "
@@ -219,7 +269,8 @@ def main():
     last = "fork.bin" if args.repeats == 1 else f"fork-rep{args.repeats - 1}.bin"
     todo = [n for n in names if not (out_root / n / f"chat{suffix}.json").exists()
             or (not args.no_teacher and not args.mtp and not (out_root / n / last).exists())
-            or (n in args.dump and not (out_root / n / "streams").exists())]
+            or (n in args.dump and not (out_root / n / "streams").exists())
+            or (n in args.dump_vision and not (out_root / n / "vision").exists())]
     log(f"{len(todo)} of {len(names)} fixtures to do: {todo}")
     if not todo and not args.load_only:
         return
@@ -248,6 +299,10 @@ def main():
         except Exception:
             log(f"stream dumps unavailable, skipped\n{traceback.format_exc()}")
             args.dump = []
+    vdumper = None
+    if args.dump_vision:
+        vdumper = VisionDumper(llm)
+    args.vdumper = vdumper
 
     failed = []
     for n in todo:
@@ -304,13 +359,16 @@ def run_fixture(n, args, llm, dumper, fx_root, out_root, suffix):
         shutil.copy(p, od / p.name)
     need_tf = not (od / "fork.bin").exists()
     need_dump = n in args.dump and not (od / "streams").exists()
-    if need_tf or need_dump:
+    need_vis = n in args.dump_vision and not (od / "vision").exists()
+    if need_tf or need_dump or need_vis:
         prompt = TokensPrompt(prompt_token_ids=tokens)
         imgs = image_list(req, fx)
         if imgs:
             prompt["multi_modal_data"] = {"image": imgs}
         if need_dump:
             dumper.set(True)
+        if need_vis:
+            args.vdumper.set(True)
         t0 = time.time()
         try:
             o = llm.generate([prompt], SamplingParams(max_tokens=1, temperature=0.0, prompt_logprobs=TOP_K),
@@ -318,10 +376,15 @@ def run_fixture(n, args, llm, dumper, fx_root, out_root, suffix):
         finally:
             if need_dump:
                 dumper.set(False)
+            if need_vis:
+                args.vdumper.set(False)
         secs = time.time() - t0
         if need_dump:
             k = dumper.save(od / "streams", len(tokens))
             log(f"{n}: saved streams of {k} blocks")
+        if need_vis:
+            k = args.vdumper.save(od / "vision")
+            log(f"{n}: saved {k} vision activations")
         if list(o.prompt_token_ids) != tokens:
             log(f"{n}: WARNING the teacher-forced prompt was changed by the renderer "
                 f"({len(o.prompt_token_ids)} vs {len(tokens)} ids)")

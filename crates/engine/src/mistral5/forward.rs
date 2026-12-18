@@ -99,6 +99,8 @@ pub struct State {
     /// Per block: (KV codes [cap, KV_ROW], KV scales [cap, 4], indexer key codes [cap, ID], indexer key scales [cap]).
     kv: Vec<Option<(u64, u64, u64, u64)>>,
     gdp_bytes: Vec<(u64, usize)>,
+    /// Image embeddings for the sequence's `[IMG]` tokens (spliced in after the token embedding).
+    pub images: Option<super::vision::ImageRows>,
     _buffers: Vec<DeviceBuffer>,
 }
 
@@ -138,7 +140,7 @@ impl State {
             }
         }
         s.synchronize()?;
-        Ok(Self { pos: 0, cap, gdp, kv, gdp_bytes, _buffers: buffers })
+        Ok(Self { pos: 0, cap, gdp, kv, gdp_bytes, images: None, _buffers: buffers })
     }
 
     /// Back to an empty sequence.
@@ -359,7 +361,12 @@ impl Model {
         up.push(pos as i32);
         up.extend_from_slice(tokens);
         s.upload_to(ws.tok, &up)?;
-        if t <= GRAPH_ROWS && graphs_on(ws) {
+        // A chunk holding `[IMG]` tokens needs a host-side row upload before the trunk: it runs eagerly.
+        let images = match &st.images {
+            Some(img) => img.prepare(s, pos, t)?,
+            None => false,
+        };
+        if !images && t <= GRAPH_ROWS && graphs_on(ws) {
             let kmax = (pos + t).div_ceil(GRAPH_KEYS) * GRAPH_KEYS;
             let key = (t, kmax, st.gdp_bytes.first().map_or(0, |x| x.0));
             let mut graphs = ws.graphs.borrow_mut();
@@ -367,25 +374,30 @@ impl Model {
                 if graphs.len() >= MAX_GRAPHS {
                     graphs.clear();
                 }
-                let g = Graph::capture(s, |s| self.body(st, ws, s, t, kmax))?;
+                let g = Graph::capture(s, |s| self.body(st, ws, s, t, kmax, false))?;
                 graphs.insert(key, g);
             }
             graphs[&key].launch(s)?;
         } else {
-            self.body(st, ws, s, t, pos + t)?;
+            self.body(st, ws, s, t, pos + t, images)?;
         }
         st.pos += t;
         Ok(())
     }
 
     /// The trunk for `t` rows at the device position `ws.tok[0]`; `kmax` >= the last row's key count (sizes the
-    /// indexer grid). Enqueues only (capturable).
-    fn body(&self, st: &State, ws: &Workspace, s: &Stream, t: usize, kmax: usize) -> Result<()> {
+    /// indexer grid); `images`: splice the image rows [`super::vision::ImageRows::prepare`] uploaded. Enqueues
+    /// only (capturable).
+    fn body(&self, st: &State, ws: &Workspace, s: &Stream, t: usize, kmax: usize, images: bool) -> Result<()> {
         let cfg = &self.cfg;
         let d = m5::D;
         let eps = cfg.eps;
         let dpos = ws.tok;
         op!(s, "embed", m5::embed(s, ws.tok + 4, t, self.embed, ws.streams))?;
+        if images {
+            let img = st.images.as_ref().expect("image rows prepared");
+            op!(s, "embed", img.apply(s, ws.streams, t))?;
+        }
         for (bi, b) in self.blocks.iter().enumerate() {
             let moe = match &b.ffn {
                 Some((_, _, Ffn::Moe(m))) => Some(m.as_ref()),
