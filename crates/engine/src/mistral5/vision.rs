@@ -3,9 +3,9 @@
 //! GELU (tanh) adapter to the text width, and [`ImageRows`], which puts the embeddings in place of the
 //! `[IMG]` tokens' embeddings.
 //!
-//! Precision: FP32 activations throughout; each projection takes its FP32 input split into hi + lo BF16
-//! parts (about 16 significant bits) against the BF16 weights as stored, with FP32 accumulation; attention
-//! (within each image, bidirectional) and the norms run in FP32. Every row depends only on its own image and
+//! Precision: FP32 activations throughout; each projection takes its FP32 input exactly, split into three BF16
+//! parts, against the BF16 weights as stored, accumulated in FP32 over K slices of 128; attention (within each
+//! image, bidirectional) and the norms run in FP32. Every row depends only on its own image and
 //! every sum runs in a fixed order, so the embeddings are deterministic.
 //!
 //! Images come preprocessed ([`super::image`]): FP32 CHW with sides in whole 28 px cells.
@@ -31,6 +31,8 @@ pub const IMG_END: i32 = 13;
 /// The patch projection's K: 588 values padded to whole GEMM K tiles.
 const PKP: usize = 608;
 const EPS: f32 = 1e-5;
+/// K slice of the projections (see `lin` in [`Vision::encode`]).
+const KSLICE: usize = 128;
 const ROPE_THETA: f64 = 10000.0;
 const F32: usize = 4;
 
@@ -72,6 +74,16 @@ impl Embeddings {
     pub fn addr(&self) -> u64 {
         self.buf.addr()
     }
+    /// From host rows FP32 [rows, D] (e.g. another implementation's embeddings, for comparisons).
+    pub fn from_host(s: &Stream, data: &[f32], per_image: Vec<usize>) -> Result<Self> {
+        ensure!(data.len() % D == 0, "{} values: not whole rows of {D}", data.len());
+        let rows = data.len() / D;
+        ensure!(per_image.iter().sum::<usize>() == rows, "rows per image {per_image:?} do not add up to {rows}");
+        let buf = DeviceBuffer::new((data.len() * F32).max(16))?;
+        s.upload_to(buf.addr(), data)?;
+        Ok(Self { rows, per_image, buf })
+    }
+
     pub fn download(&self, s: &Stream) -> Result<Vec<f32>> {
         s.download::<f32>(self.buf.addr(), self.rows * D)
     }
@@ -208,16 +220,28 @@ impl Vision {
         let wide = alloc(n * 2 * VF * F32)?; // patches, qkv, w1 | w3 outputs, merged rows
         let act = alloc(n * VF * F32)?;
         let hi = alloc(n * VF * 2)?;
+        let mid = alloc(n * VF * 2)?;
         let lo = alloc(n * VF * 2)?;
         let cosv = alloc(n * HD / 2 * F32)?;
         let sinv = alloc(n * HD / 2 * F32)?;
         let out = alloc(nm * D * F32)?;
 
-        // y [m, nn] = x [m, kk] . W^T with x split into hi + lo BF16.
+        // y [m, nn] = x [m, kk] . W^T: x split into three BF16 parts (hi + mid + lo = x exactly), one GEMM per
+        // part and per K slice of KSLICE, every product added into y in FP32 by the GEMM's epilogue. The tensor
+        // cores' own FP32 accumulation loses bits on long K (2.8e-6 relative error on the qkv projection with
+        // K = 2048 in one piece, 2.2e-7 in slices of 128, against an FP64 product).
         let lin = |xa: u64, w: u64, y: u64, m: usize, nn: usize, kk: usize| -> Result<()> {
-            v::split(s, xa, kk, m, kk, hi.addr(), lo.addr(), kk)?;
-            k::gemm_f32(s, hi.addr(), kk, WeightFormat::Bf16, w, kk, 0, y, nn, m, nn, kk, 1.0, false)?;
-            k::gemm_f32(s, lo.addr(), kk, WeightFormat::Bf16, w, kk, 0, y, nn, m, nn, kk, 1.0, true)
+            v::split(s, xa, kk, m, kk, hi.addr(), mid.addr(), lo.addr(), kk)?;
+            let ch = if kk % KSLICE == 0 { KSLICE } else { kk };
+            let mut first = true;
+            for part in [hi.addr(), mid.addr(), lo.addr()] {
+                for k0 in (0..kk).step_by(ch) {
+                    let off = (k0 * 2) as u64;
+                    k::gemm_f32(s, part + off, kk, WeightFormat::Bf16, w + off, kk, 0, y, nn, m, nn, ch, 1.0, !first)?;
+                    first = false;
+                }
+            }
+            Ok(())
         };
         let save = |name: &str, a: u64, rows: usize, cols: usize| -> Result<()> {
             let Some(d) = dump else { return Ok(()) };

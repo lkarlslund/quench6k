@@ -26,7 +26,7 @@ pub mod ffi {
 
     unsafe extern "C" {
         pub fn quench6k_m5v_patchify(img: *const f32, gh: c_int, gw: c_int, out: *mut f32, ldo: c_int, st: Stream) -> Error;
-        pub fn quench6k_m5v_split(x: *const f32, ldx: c_int, rows: c_int, n: c_int, hi: *mut c_void, lo: *mut c_void, ldo: c_int, st: Stream) -> Error;
+        pub fn quench6k_m5v_split(x: *const f32, ldx: c_int, rows: c_int, n: c_int, hi: *mut c_void, mid: *mut c_void, lo: *mut c_void, ldo: c_int, st: Stream) -> Error;
         pub fn quench6k_m5v_rmsnorm(x: *const f32, ldx: c_int, rows: c_int, n: c_int, w: *const f32, eps: f32, out: *mut f32, ldo: c_int, st: Stream) -> Error;
         pub fn quench6k_m5v_rope(qkv: *mut f32, n: c_int, cosv: *const f32, sinv: *const f32, st: Stream) -> Error;
         pub fn quench6k_m5v_attention(qkv: *const f32, n: c_int, out: *mut f32, st: Stream) -> Error;
@@ -60,11 +60,12 @@ pub fn patchify(s: &Stream, img: u64, gh: usize, gw: usize, out: u64, ldo: usize
     go!("m5v_patchify", ffi::quench6k_m5v_patchify(f(img), n(gh), n(gw), fm(out), n(ldo), s.raw()))
 }
 
-/// hi = BF16(x), lo = BF16(x - hi) (lo optional: 0) for `rows` rows of `cols` values.
-pub fn split(s: &Stream, x: u64, ldx: usize, rows: usize, cols: usize, hi: u64, lo: u64, ldo: usize) -> Result<()> {
+/// x = hi + mid + lo in BF16 parts (mid and lo optional: 0) for `rows` rows of `cols` values: hi = BF16(x),
+/// mid = BF16(x - hi), lo = BF16(x - hi - mid).
+pub fn split(s: &Stream, x: u64, ldx: usize, rows: usize, cols: usize, hi: u64, mid: u64, lo: u64, ldo: usize) -> Result<()> {
     go!(
         "m5v_split",
-        ffi::quench6k_m5v_split(f(x), n(ldx), n(rows), n(cols), hi as *mut c_void, lo as *mut c_void, n(ldo), s.raw())
+        ffi::quench6k_m5v_split(f(x), n(ldx), n(rows), n(cols), hi as *mut c_void, mid as *mut c_void, lo as *mut c_void, n(ldo), s.raw())
     )
 }
 

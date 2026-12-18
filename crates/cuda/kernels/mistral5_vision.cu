@@ -1,7 +1,7 @@
 // Mistral 5 Nano vision tower (Pixtral: 30 layers, width 2048, 16 heads of 128, patch 14, 2D RoPE, RMSNorm,
 // SwiGLU 6144), its 2x2 patch merger and adapter, and the splice of the image embeddings into the text
 // model's residual streams. Activations are FP32; the projections run on the dense BF16 GEMM with the FP32
-// activation split into hi + lo BF16 parts (about 16 significant bits), FP32 accumulation.
+// activation split into BF16 parts (split_kernel), FP32 accumulation.
 //
 // Every row's result depends only on its own image, and every sum runs in a fixed order: the embeddings are
 // deterministic and do not depend on the other images of a request.
@@ -32,14 +32,19 @@ __global__ void patchify_kernel(const float* __restrict__ img, int gh, int gw, f
     }
 }
 
-// hi = BF16(x), lo = BF16(x - hi) (lo optional), row stride ldo.
-__global__ void split_kernel(const float* __restrict__ x, int ldx, int n, __nv_bfloat16* hi, __nv_bfloat16* lo, int ldo) {
+// x = hi + mid + lo as BF16 parts (mid, lo optional): hi = BF16(x), mid = BF16(x - hi), lo = BF16(x - hi - mid),
+// each difference exact in FP32. hi + mid carries about 16 significant bits, all three about 24 (FP32).
+__global__ void split_kernel(const float* __restrict__ x, int ldx, int n, __nv_bfloat16* hi, __nv_bfloat16* mid, __nv_bfloat16* lo,
+                             int ldo) {
     const int r = blockIdx.y;
     for (int c = blockIdx.x * blockDim.x + threadIdx.x; c < n; c += gridDim.x * blockDim.x) {
         const float v = x[(size_t)r * ldx + c];
         const __nv_bfloat16 h = f2bf(v);
         hi[(size_t)r * ldo + c] = h;
-        if (lo) lo[(size_t)r * ldo + c] = f2bf(v - bf2f(h));
+        const float r1 = v - bf2f(h);
+        const __nv_bfloat16 m = f2bf(r1);
+        if (mid) mid[(size_t)r * ldo + c] = m;
+        if (lo) lo[(size_t)r * ldo + c] = f2bf(r1 - bf2f(m));
     }
 }
 
@@ -140,33 +145,42 @@ __global__ void __launch_bounds__(AW * 32) attention_kernel(const float* __restr
             }
         }
         const bool valid = k0 + lane < N;
-        float p[AQ];
+        float p[AQ], corr[AQ];
 #pragma unroll
         for (int a = 0; a < AQ; ++a) {
             float mx = valid ? s[a] : -INFINITY;
             for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
             const float mn = fmaxf(m[a], mx);
-            const float corr = expf(m[a] - mn);  // 0 on the first tile (m = -inf)
+            corr[a] = expf(m[a] - mn);  // 0 on the first tile (m = -inf)
             p[a] = valid ? expf(s[a] - mn) : 0.0f;
             float sum = p[a];
             for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
-            l[a] = l[a] * corr + sum;
+            l[a] = l[a] * corr[a] + sum;
             m[a] = mn;
-#pragma unroll
-            for (int e = 0; e < 4; ++e) acc[a][e] *= corr;
         }
+        // The tile's weighted values are summed on their own, then added to the running sum: two short sums
+        // instead of one over all N keys.
+        float t[AQ][4];
+#pragma unroll
+        for (int a = 0; a < AQ; ++a)
+#pragma unroll
+            for (int e = 0; e < 4; ++e) t[a][e] = 0.0f;
         const int kn = min(AK, N - k0);
         for (int j = 0; j < kn; ++j) {
             const float v0 = vs[j][lane], v1 = vs[j][lane + 32], v2 = vs[j][lane + 64], v3 = vs[j][lane + 96];
 #pragma unroll
             for (int a = 0; a < AQ; ++a) {
                 const float pj = __shfl_sync(0xffffffffu, p[a], j);
-                acc[a][0] = fmaf(pj, v0, acc[a][0]);
-                acc[a][1] = fmaf(pj, v1, acc[a][1]);
-                acc[a][2] = fmaf(pj, v2, acc[a][2]);
-                acc[a][3] = fmaf(pj, v3, acc[a][3]);
+                t[a][0] = fmaf(pj, v0, t[a][0]);
+                t[a][1] = fmaf(pj, v1, t[a][1]);
+                t[a][2] = fmaf(pj, v2, t[a][2]);
+                t[a][3] = fmaf(pj, v3, t[a][3]);
             }
         }
+#pragma unroll
+        for (int a = 0; a < AQ; ++a)
+#pragma unroll
+            for (int e = 0; e < 4; ++e) acc[a][e] = fmaf(acc[a][e], corr[a], t[a][e]);
     }
 #pragma unroll
     for (int a = 0; a < AQ; ++a) {
@@ -240,10 +254,10 @@ cudaError_t quench6k_m5v_patchify(const float* img, int gh, int gw, float* out, 
     M5V_LAUNCH(patchify_kernel<<<gh * gw, 256, 0, st>>>(img, gh, gw, out, ldo));
 }
 
-cudaError_t quench6k_m5v_split(const float* x, int ldx, int rows, int n, void* hi, void* lo, int ldo, cudaStream_t st) {
+cudaError_t quench6k_m5v_split(const float* x, int ldx, int rows, int n, void* hi, void* mid, void* lo, int ldo, cudaStream_t st) {
     if (rows == 0) return cudaSuccess;
     dim3 grid((n + 255) / 256, rows);
-    M5V_LAUNCH(split_kernel<<<grid, 256, 0, st>>>(x, ldx, n, (__nv_bfloat16*)hi, (__nv_bfloat16*)lo, ldo));
+    M5V_LAUNCH(split_kernel<<<grid, 256, 0, st>>>(x, ldx, n, (__nv_bfloat16*)hi, (__nv_bfloat16*)mid, (__nv_bfloat16*)lo, ldo));
 }
 
 cudaError_t quench6k_m5v_rmsnorm(const float* x, int ldx, int rows, int n, const float* w, float eps, float* out, int ldo,
