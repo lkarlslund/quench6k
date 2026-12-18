@@ -27,43 +27,63 @@ fn zeroed(bytes: usize) -> DeviceBuffer {
     DeviceBuffer::zeroed(bytes.max(16)).unwrap()
 }
 
+/// One select call (t rows from pos0, row stride ld) checked against a CPU stable sort.
+fn check_select(s: &Stream, scores: &[f32], ld: usize, pos0: usize, t: usize, k: usize, what: &str) {
+    let ds = upload(s, scores);
+    let sel = zeroed(t * k * 4);
+    let cnt = zeroed(t * 4);
+    m5::select(s, ds.addr(), ld, pos0, 0, t, k, sel.addr(), cnt.addr()).unwrap();
+    let got = s.download::<i32>(sel.addr(), t * k).unwrap();
+    let count = s.download::<i32>(cnt.addr(), t).unwrap();
+    for r in 0..t {
+        let n = pos0 + r + 1;
+        if n <= k {
+            assert_eq!(count[r] as usize, n, "{what} row {r}");
+            assert!((0..n).all(|i| got[r * k + i] == i as i32), "{what} row {r}");
+            continue;
+        }
+        let mut idx: Vec<usize> = (0..n).collect();
+        // Higher score first, then the lower index (a stable sort of the negated scores).
+        idx.sort_by(|&a, &b| scores[r * ld + b].partial_cmp(&scores[r * ld + a]).unwrap().then(a.cmp(&b)));
+        let mut want: Vec<i32> = idx[..k].iter().map(|&i| i as i32).collect();
+        want.sort();
+        assert_eq!(count[r] as usize, k, "{what} row {r}");
+        assert_eq!(&got[r * k..(r + 1) * k], &want[..], "{what} row {r}");
+    }
+}
+
+/// Exact top-k with ties at the k-th value, on both select paths (a cluster per row for few rows, a block per
+/// row for many), short and long rows (n just above k, n not a multiple of the cluster, 256K keys).
 #[test]
 fn select_is_exact_with_ties() {
     quench6k_cuda::set_device(0).unwrap();
     let s = Stream::new().unwrap();
     let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
     let k = 2048;
-    let (pos0, t, ld) = (3000usize, 5usize, 9000usize);
-    // Coarse values: many exact ties, including at the k-th value.
-    let mut scores = vec![f32::NAN; t * ld];
-    for r in 0..t {
-        let n = pos0 + r + 1;
-        for c in 0..n {
-            scores[r * ld + c] = (rng.next() * 40.0).round() / 8.0 - if r == 2 { 100.0 } else { 0.0 };
+    for &(pos0, t, ld, coarse) in &[
+        (3000usize, 5usize, 9000usize, 8.0f32),
+        (3000, 40, 9000, 8.0),
+        (2040, 20, 2070, 8.0),
+        (262_140, 3, 262_150, 8.0),
+        (262_140, 3, 262_150, 4096.0),
+        (100_003, 2, 100_010, 1.0),
+    ] {
+        // Coarse values: many exact ties, including at the k-th value; one row shifted negative.
+        let mut scores = vec![f32::NAN; t * ld];
+        for r in 0..t {
+            let n = pos0 + r + 1;
+            for c in 0..n {
+                scores[r * ld + c] = (rng.next() * 5.0 * coarse).round() / coarse - if r == 2 { 100.0 } else { 0.0 };
+            }
         }
-    }
-    let ds = upload(&s, &scores);
-    let sel = zeroed(t * k * 4);
-    let cnt = zeroed(t * 4);
-    m5::select(&s, ds.addr(), ld, pos0, 0, t, k, sel.addr(), cnt.addr()).unwrap();
-    let got = s.download::<i32>(sel.addr(), t * k).unwrap();
-    let count = s.download::<i32>(cnt.addr(), t).unwrap();
-    for r in 0..t {
-        let n = pos0 + r + 1;
-        let mut idx: Vec<usize> = (0..n).collect();
-        // Higher score first, then the lower index (a stable sort of the negated scores).
-        idx.sort_by(|&a, &b| scores[r * ld + b].partial_cmp(&scores[r * ld + a]).unwrap().then(a.cmp(&b)));
-        let mut want: Vec<i32> = idx[..k].iter().map(|&i| i as i32).collect();
-        want.sort();
-        assert_eq!(count[r] as usize, k);
-        assert_eq!(&got[r * k..(r + 1) * k], &want[..], "row {r}");
+        check_select(&s, &scores, ld, pos0, t, k, &format!("pos0 {pos0} t {t} coarse {coarse}"));
     }
     // Rows with at most k keys select all of them.
-    m5::select(&s, ds.addr(), ld, 100, 0, 2, k, sel.addr(), cnt.addr()).unwrap();
-    let got = s.download::<i32>(sel.addr(), 2 * k).unwrap();
-    let count = s.download::<i32>(cnt.addr(), 2).unwrap();
-    assert_eq!(count, vec![101, 102]);
-    assert!((0..101).all(|i| got[i] == i as i32));
+    let scores = vec![1.0f32; 2 * 200];
+    check_select(&s, &scores, 200, 100, 2, k, "short rows");
+    // A row where every key ties.
+    let scores = vec![0.5f32; 70_000];
+    check_select(&s, &scores, 70_000, 69_999, 1, k, "all equal");
 }
 
 /// CPU GDP (conv + recurrence) in FP64 from the fused projection rows; returns o [t, GH * GV].
@@ -960,4 +980,54 @@ fn attention_tile_matches_rows() {
     let gb = s.download::<u32>(b.addr(), t * ah * ad).unwrap();
     let bad = (0..ga.len()).filter(|&i| ga[i] != gb[i]).count();
     assert_eq!(bad, 0, "{bad} of {} outputs differ", ga.len());
+}
+
+/// Decode DSA timing: one query row over n cached keys: indexer scores (key caches rotated, cold) and the top-k
+/// select (scores hot in L2, as in decode where the indexer has just written them).
+#[test]
+#[ignore]
+fn dsa_decode_bench() {
+    quench6k_cuda::set_device(0).unwrap();
+    let s = Stream::new().unwrap();
+    let mut rng = Rng(0xd5a0_dec0_0000_0003);
+    let (iw, ih, id, k) = (m5::IH * m5::ID, m5::IH, m5::ID, 2048usize);
+    let ld = m5::A_PROJ;
+    for &n in &[8192usize, 65536, 262144] {
+        let pos0 = n - 1;
+        let qc: Vec<u8> = (0..iw).map(|_| (rng.next() * 100.0) as i8 as u8 & 0x77).collect();
+        let qs: Vec<f32> = (0..ih).map(|_| 2f32.powi((rng.next() * 4.0) as i32 - 6)).collect();
+        let proj: Vec<f32> = rng.vec(ld);
+        let kc: Vec<u8> = (0..n * id).map(|_| (rng.next() * 100.0) as i8 as u8 & 0x77).collect();
+        let ks: Vec<f32> = (0..n).map(|_| 2f32.powi((rng.next() * 4.0) as i32 - 6)).collect();
+        let copies = (512 << 20) / (n * id) + 1;
+        let caches: Vec<_> = (0..copies).map(|_| upload(&s, &kc)).collect();
+        let (dqc, dqs, dp, dks) = (upload(&s, &qc), upload(&s, &qs), upload(&s, &proj), upload(&s, &ks));
+        let sc = zeroed(n * 4);
+        let (sel, cnt) = (zeroed(k * 4), zeroed(4));
+        let reps = (2_000_000_000 / (n * id)).clamp(200, 5000);
+        for round in 0..3 {
+            s.synchronize().unwrap();
+            let t0 = std::time::Instant::now();
+            for i in 0..reps {
+                m5::index_scores(&s, dqc.addr(), dqs.addr(), dp.addr(), ld, caches[i % copies].addr(), dks.addr(), pos0, 0, n, 1, k, sc.addr(), n)
+                    .unwrap();
+            }
+            s.synchronize().unwrap();
+            let ti = t0.elapsed().as_secs_f64() / reps as f64;
+            let t0 = std::time::Instant::now();
+            for _ in 0..reps {
+                m5::select(&s, sc.addr(), n, pos0, 0, 1, k, sel.addr(), cnt.addr()).unwrap();
+            }
+            s.synchronize().unwrap();
+            let ts = t0.elapsed().as_secs_f64() / reps as f64;
+            if round > 0 {
+                println!(
+                    "n {n:7}: index_scores {:7.1} us ({:.0} GB/s keys), select {:7.1} us",
+                    ti * 1e6,
+                    (n * (id + 4)) as f64 / ti / 1e9,
+                    ts * 1e6
+                );
+            }
+        }
+    }
 }

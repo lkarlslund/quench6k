@@ -7,6 +7,7 @@
 // Conventions: projection outputs are FP32 rows (the GEMM output), activations into GEMMs are BF16;
 // norm weights and other small parameters are FP32 on the device.
 
+#include <cooperative_groups.h>
 #include <cuda_fp8.h>
 
 #include "common.cuh"
@@ -716,6 +717,176 @@ __global__ void __launch_bounds__(1024) select_kernel(const float* __restrict__ 
         eq_base += teq;
     }
     if (tid == 0) count[r] = k;
+}
+
+// select_kernel for few rows (decode): a cluster of SC_CL blocks per row, block q owning the contiguous slice
+// [q per, (q + 1) per) of the row's keys. Radix passes of 11, 11 and 10 bits: each block histograms its slice,
+// the histograms are summed over the cluster through distributed shared memory (block q sums bins
+// [q SC_SLICE, (q + 1) SC_SLICE)), and every block makes the same decision. A pass that takes its whole bin
+// ends the search (no ties left to break: the set is the same as with all 32 bits resolved). The compaction
+// counts the lower blocks' keys above / at the threshold, so the output is select_kernel's exactly. Scores are
+// read from L2 on every pass (__ldcg; the indexer has just written them), so any row length works.
+namespace cg = cooperative_groups;
+constexpr int SC_CL = 8, SC_T = 512, SC_BINS = 2048, SC_SLICE = SC_BINS / SC_CL;
+
+// Inclusive scan of one int over the SC_T threads of the block; `sm` holds >= 32 ints.
+SQ_DEVICE int sc_scan(int v, int* sm) {
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    int x = v;
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) {
+        const int y = __shfl_up_sync(0xffffffff, x, o);
+        if (lane >= o) x += y;
+    }
+    if (lane == 31) sm[warp] = x;
+    __syncthreads();
+    if (warp == 0) {
+        int w = lane < SC_T / 32 ? sm[lane] : 0;
+#pragma unroll
+        for (int o = 1; o < 32; o <<= 1) {
+            const int y = __shfl_up_sync(0xffffffff, w, o);
+            if (lane >= o) w += y;
+        }
+        sm[lane] = w;
+    }
+    __syncthreads();
+    const int res = x + (warp ? sm[warp - 1] : 0);
+    __syncthreads();
+    return res;
+}
+
+__global__ void __launch_bounds__(SC_T) select_cluster_kernel(const float* __restrict__ scores, long lds, int pos0,
+                                                               const int* __restrict__ dpos, int k, int* sel, int* count) {
+    pdl_wait();
+    pdl_launch_dependents();
+    cg::cluster_group cluster = cg::this_cluster();
+    if (dpos) pos0 += __ldcg(dpos);
+    const int rank = (int)cluster.block_rank(), r = blockIdx.x / SC_CL, tid = threadIdx.x;
+    const int n = pos0 + r + 1;
+    int* out = sel + (size_t)r * k;
+    if (n <= k) {  // the whole cluster returns: every key
+        for (int i = rank * SC_T + tid; i < n; i += SC_CL * SC_T) out[i] = i;
+        if (rank == 0 && tid == 0) count[r] = n;
+        return;
+    }
+    const float* x = scores + (size_t)r * lds;
+    const int per = (n + SC_CL - 1) / SC_CL, b0 = min(n, rank * per), m = min(n, b0 + per) - b0;
+    __shared__ int hist[SC_BINS];
+    __shared__ int gsum[SC_SLICE];
+    __shared__ int scratch[32];
+    __shared__ int s_counts[2];
+    __shared__ unsigned s_prefix, s_mask;
+    __shared__ int s_rem;
+    __shared__ bool s_done;
+    const int lane = tid & 31, warp = tid >> 5;
+    constexpr int warps = SC_T / 32;
+    if (tid == 0) {
+        s_prefix = 0;
+        s_mask = 0;
+        s_rem = k;
+        s_done = false;
+    }
+    const int shifts[3] = {21, 10, 0}, widths[3] = {11, 11, 10};
+    for (int pass = 0; pass < 3; ++pass) {
+        const int shift = shifts[pass], bins = 1 << widths[pass];
+        for (int b = tid; b < SC_BINS; b += SC_T) hist[b] = 0;
+        __syncthreads();
+        const unsigned prefix = s_prefix, mask = s_mask;
+        for (int i = tid; i < m; i += SC_T) {
+            const unsigned u = order_key(__ldcg(x + b0 + i));
+            if ((u & mask) == prefix) atomicAdd(&hist[(u >> shift) & (bins - 1)], 1);
+        }
+        cluster.sync();
+        for (int b = tid; b < SC_SLICE; b += SC_T) {
+            int sum = 0;
+#pragma unroll
+            for (int q = 0; q < SC_CL; ++q) sum += cluster.map_shared_rank(hist, q)[rank * SC_SLICE + b];
+            gsum[b] = sum;
+        }
+        cluster.sync();
+        for (int b = tid; b < SC_BINS; b += SC_T) hist[b] = cluster.map_shared_rank(gsum, b / SC_SLICE)[b % SC_SLICE];
+        __syncthreads();
+        // The bin holding the remaining-th largest key: warp sums, then the chosen warp's bins (BPL per lane)
+        // as suffix sums and ballots.
+        constexpr int per_warp = SC_BINS / warps, BPL = per_warp / 32;
+        int wsum = 0;
+#pragma unroll
+        for (int j = 0; j < BPL; ++j) wsum += hist[warp * per_warp + lane * BPL + j];
+        wsum = __reduce_add_sync(0xffffffff, wsum);
+        if (lane == 0) scratch[warp] = wsum;
+        __syncthreads();
+        if (warp == 0) {
+            const int rem = s_rem;
+            const int ws = lane < warps ? scratch[lane] : 0;
+            int sw = ws;  // sum over warps >= lane
+#pragma unroll
+            for (int o = 1; o < 32; o <<= 1) {
+                const int v = __shfl_down_sync(0xffffffff, sw, o);
+                if (lane + o < 32) sw += v;
+            }
+            const int w = 31 - __clz(__ballot_sync(0xffffffff, lane < warps && sw >= rem) | 1u);
+            const int above_w = __shfl_sync(0xffffffff, sw - ws, w);
+            const int base = w * per_warp + lane * BPL;
+            int hb[BPL], lt = 0;
+#pragma unroll
+            for (int j = 0; j < BPL; ++j) lt += hb[j] = hist[base + j];
+            int sl = lt;  // sum over this warp's lanes >= lane
+#pragma unroll
+            for (int o = 1; o < 32; o <<= 1) {
+                const int v = __shfl_down_sync(0xffffffff, sl, o);
+                if (lane + o < 32) sl += v;
+            }
+            const int L = 31 - __clz(__ballot_sync(0xffffffff, above_w + sl >= rem) | 1u);
+            if (lane == L) {
+                int above = above_w + sl - lt, j = BPL - 1;
+                for (; j > 0; --j) {
+                    if (above + hb[j] >= rem) break;
+                    above += hb[j];
+                }
+                s_rem = rem - above;
+                s_done = hb[j] == rem - above;
+                s_prefix |= (unsigned)(base + j) << shift;
+                s_mask |= (unsigned)(bins - 1) << shift;
+            }
+        }
+        __syncthreads();
+        if (s_done) break;
+    }
+    const unsigned thr = s_prefix, rmask = s_mask;
+    const int take_eq = s_rem;
+    // Per-thread contiguous ranges of the slice, so the output order is the index order.
+    const int tper = (m + SC_T - 1) / SC_T, t0 = min(m, tid * tper), t1 = min(m, t0 + tper);
+    int gt = 0, eq = 0;
+    for (int i = t0; i < t1; ++i) {
+        const unsigned u = order_key(__ldcg(x + b0 + i)) & rmask;
+        gt += u > thr;
+        eq += u == thr;
+    }
+    const int eq_in = sc_scan(eq, scratch);
+    const int gt_in = sc_scan(gt, scratch);
+    if (tid == SC_T - 1) {
+        s_counts[0] = gt_in;
+        s_counts[1] = eq_in;
+    }
+    cluster.sync();
+    int gt_below = 0, eq_below = 0;
+    for (int q = 0; q < rank; ++q) {
+        const int* c = cluster.map_shared_rank(s_counts, q);
+        gt_below += c[0];
+        eq_below += c[1];
+    }
+    cluster.sync();  // no block leaves while the others read its counts
+    const int eq_taken_below = min(eq_below, take_eq);
+    const int eq_before = eq_below + eq_in - eq;
+    const int eq_take = max(0, min(eq, take_eq - eq_before));
+    const int mine = gt + eq_take;
+    int pos = gt_below + eq_taken_below + sc_scan(mine, scratch) - mine;
+    int eq_seen = 0;
+    for (int i = t0; i < t1; ++i) {
+        const unsigned u = order_key(__ldcg(x + b0 + i)) & rmask;
+        if (u > thr || (u == thr && eq_seen++ < eq_take)) out[pos++] = b0 + i;
+    }
+    if (rank == 0 && tid == 0) count[r] = k;
 }
 
 // Sparse MQA over the selected keys: one block per query row, one warp per head (16 warps). KV rows: codes
@@ -1985,9 +2156,36 @@ cudaError_t quench6k_m5_index_scores(const uint8_t* qc, const float* qs, const f
     M5_LAUNCH(sq_launch(index_scores_kernel, grid, 128, 0, st, qc, qs, proj, ld, wcol, kc, ks, pos0, dpos, topk, scores, lds));
 }
 
+// Rows up to which the select runs as a cluster per row; QUENCH6K_M5_SEL_CLUSTER=0 keeps one block per row.
+constexpr int SC_ROWS = 32;
+static bool sel_cluster_off() {
+    static const bool off = [] {
+        const char* e = getenv("QUENCH6K_M5_SEL_CLUSTER");
+        return e && e[0] == '0';
+    }();
+    return off;
+}
+
 cudaError_t quench6k_m5_select(const float* scores, long lds, int pos0, const int* dpos, int T, int k, int* sel, int* count,
                               cudaStream_t st) {
     if (T == 0) return cudaSuccess;
+    // Few rows (decode, verify): a cluster per row; many rows (prefill) fill the GPU with a block per row.
+    if (T <= SC_ROWS && !sel_cluster_off()) {
+        cudaLaunchAttribute attr[2];
+        attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+        attr[0].val.programmaticStreamSerializationAllowed = sq_pdl_allowed();
+        attr[1].id = cudaLaunchAttributeClusterDimension;
+        attr[1].val.clusterDim.x = SC_CL;
+        attr[1].val.clusterDim.y = 1;
+        attr[1].val.clusterDim.z = 1;
+        cudaLaunchConfig_t cfg{};
+        cfg.gridDim = dim3(T * SC_CL);
+        cfg.blockDim = dim3(SC_T);
+        cfg.stream = st;
+        cfg.attrs = attr;
+        cfg.numAttrs = 2;
+        M5_LAUNCH(cudaLaunchKernelEx(&cfg, select_cluster_kernel, scores, lds, pos0, dpos, k, sel, count));
+    }
     M5_LAUNCH(sq_launch(select_kernel, T, 1024, 0, st, scores, lds, pos0, dpos, k, sel, count));
 }
 
