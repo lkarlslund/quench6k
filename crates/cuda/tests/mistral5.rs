@@ -275,3 +275,50 @@ fn experts_match_cpu() {
     let mean: f64 = got.iter().zip(&want).map(|(g, w)| (*g as f64 - w).abs()).sum::<f64>() / want.len() as f64 / scale;
     assert!(mean < 1e-4, "experts vs CPU: mean error {mean:e}");
 }
+
+#[test]
+fn index_scores_stay_in_their_rows() {
+    quench6k_cuda::set_device(0).unwrap();
+    let s = Stream::new().unwrap();
+    let mut rng = Rng(0x7777_1234_abcd_0001);
+    let (iw, ih, id) = (m5::IH * m5::ID, m5::IH, m5::ID);
+    let (pos0, t, topk) = (2100usize, 6usize, 2048usize);
+    let nmax = pos0 + t;
+    // Row stride exactly the longest row: the last key tile reaches past it.
+    let lds = nmax;
+    let qc: Vec<u8> = (0..t * iw).map(|_| (rng.next() * 100.0) as i8 as u8 & 0x77).collect();
+    let qs: Vec<f32> = (0..t * ih).map(|_| 2f32.powi((rng.next() * 4.0) as i32 - 6)).collect();
+    let ld = m5::A_PROJ;
+    let mut proj = vec![0f32; t * ld];
+    for r in 0..t {
+        for h in 0..ih {
+            proj[r * ld + m5::A_IW_COL + h] = rng.next();
+        }
+    }
+    let kc: Vec<u8> = (0..nmax * id).map(|_| (rng.next() * 100.0) as i8 as u8 & 0x77).collect();
+    let ks: Vec<f32> = (0..nmax).map(|_| 2f32.powi((rng.next() * 4.0) as i32 - 6)).collect();
+    let sentinel = 12345.0f32;
+    let scores = vec![sentinel; t * lds + 64];
+    let (dqc, dqs, dp, dkc, dks, dsc) = (upload(&s, &qc), upload(&s, &qs), upload(&s, &proj), upload(&s, &kc), upload(&s, &ks), upload(&s, &scores));
+    m5::index_scores(&s, dqc.addr(), dqs.addr(), dp.addr(), ld, dkc.addr(), dks.addr(), pos0, t, topk, dsc.addr(), lds).unwrap();
+    let got = s.download::<f32>(dsc.addr(), t * lds + 64).unwrap();
+    let v = |c: u8| quench6k_cuda::nemotron::reference::e4m3_value(c);
+    for r in 0..t {
+        let n = pos0 + r + 1;
+        for c in 0..lds {
+            let g = got[r * lds + c];
+            if c >= n {
+                assert_eq!(g, sentinel, "row {r} wrote column {c} beyond its {n} keys");
+                continue;
+            }
+            let mut want = 0f64;
+            for h in 0..ih {
+                let d: f64 = (0..id).map(|i| v(qc[r * iw + h * id + i]) as f64 * v(kc[c * id + i]) as f64).sum();
+                let w = proj[r * ld + m5::A_IW_COL + h] as f64 * qs[r * ih + h] as f64 / (id as f64).sqrt() * 0.5;
+                want += w * (d * ks[c] as f64).max(0.0);
+            }
+            assert!((g as f64 - want).abs() <= 1e-4 * want.abs().max(1e-3), "row {r} key {c}: {g} vs {want}");
+        }
+    }
+    assert!(got[t * lds..].iter().all(|&x| x == sentinel), "wrote past the buffer");
+}

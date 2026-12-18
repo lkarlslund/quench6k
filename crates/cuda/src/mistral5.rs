@@ -6,6 +6,8 @@
 //! Every result row depends only on its own inputs and its sequence's state, never on the other rows of the
 //! launch, and every sum runs in a fixed order: results are deterministic and independent of the chunking.
 
+#![allow(clippy::too_many_arguments)]
+
 use std::ffi::{c_int, c_long, c_void};
 
 use anyhow::Result;

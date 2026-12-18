@@ -8,6 +8,8 @@
 //! the FP32 sigmoid router, W4A8 routed experts (MXFP8 activations with the scale rounded up, fc1 rounded to
 //! BF16 before the clamp) and an FP32 head with a split (hi + lo BF16) final hidden state.
 
+#![allow(clippy::too_many_arguments)]
+
 use anyhow::{Result, ensure};
 use quench6k_cuda::kernels::{self as k, WeightFormat};
 use quench6k_cuda::mistral5 as m5;
@@ -241,6 +243,7 @@ impl Model {
         ensure!(st.pos + t <= st.cap, "sequence of {} tokens exceeds the state's {}", st.pos + t, st.cap);
         ensure!(st.pos + t <= ws.score_cap, "sequence of {} tokens exceeds the workspace's {}", st.pos + t, ws.score_cap);
         let cfg = &self.cfg;
+        ensure!(tokens.iter().all(|&x| x >= 0 && (x as usize) < cfg.vocab), "token id outside the vocabulary");
         let d = m5::D;
         let eps = cfg.eps;
         let pos = st.pos;

@@ -56,6 +56,9 @@ pub enum Mistral5Cmd {
         /// Stream dumps after every block (streams-NN.f32, F32 [T, 3 * D]) under <dir>/<fixture>.
         #[arg(long)]
         dump: Option<PathBuf>,
+        /// Score each fixture this many times in the process and check that every run is bit-identical.
+        #[arg(long, default_value_t = 1)]
+        repeat: usize,
     },
     /// Greedy generation from token ids (decode the ids with the tokenizer outside).
     Generate {
@@ -84,11 +87,22 @@ pub fn run(cmd: Mistral5Cmd) -> Result<()> {
     match cmd {
         Mistral5Cmd::Plan { model, device_gib, ctx } => plan(&model, device_gib, ctx),
         Mistral5Cmd::CheckWeights { model, out, mxfp8, mxfp4 } => check_weights(&model, &out, &mxfp8, mxfp4.as_deref()),
-        Mistral5Cmd::Score { model, fixture, out, suffix, chunk, limit, dump } => {
+        Mistral5Cmd::Score { model, fixture, out, suffix, chunk, limit, dump, repeat } => {
             let (m, s) = load(&model)?;
             for f in &fixture {
                 let name = f.file_name().context("fixture name")?.to_string_lossy().to_string();
-                score(&m, &s, f, &out.join(format!("{name}{suffix}")), chunk, limit, dump.as_deref())?;
+                let path = out.join(format!("{name}{suffix}"));
+                let first = score(&m, &s, f, &path, chunk, limit, dump.as_deref())?;
+                for r in 1..repeat {
+                    let again = score(&m, &s, f, &out.join(format!("{name}{suffix}-repeat")), chunk, limit, None)?;
+                    let differ: Vec<usize> = (0..first.lse.len())
+                        .filter(|&p| {
+                            first.lse[p].to_bits() != again.lse[p].to_bits()
+                                || first.top_logits[p * TOP_K..(p + 1) * TOP_K] != again.top_logits[p * TOP_K..(p + 1) * TOP_K]
+                        })
+                        .collect();
+                    println!("{name}: repeat {r}: {} of {} positions differ from the first run {:?}", differ.len(), first.lse.len(), &differ[..differ.len().min(12)]);
+                }
             }
             Ok(())
         }
@@ -221,7 +235,15 @@ fn sequence(fixture: &Path) -> Result<(Vec<i32>, usize)> {
     Ok((tokens, pl))
 }
 
-fn score(model: &Model, s: &quench6k_cuda::Stream, fixture: &Path, out: &Path, chunk: usize, limit: usize, dump: Option<&Path>) -> Result<()> {
+fn score(
+    model: &Model,
+    s: &quench6k_cuda::Stream,
+    fixture: &Path,
+    out: &Path,
+    chunk: usize,
+    limit: usize,
+    dump: Option<&Path>,
+) -> Result<quench6k_engine::oracle::Distributions> {
     let (mut tokens, prompt_len) = sequence(fixture)?;
     if limit > 0 {
         tokens.truncate(limit);
@@ -292,7 +314,7 @@ fn score(model: &Model, s: &quench6k_cuda::Stream, fixture: &Path, out: &Path, c
     d.save(out)?;
     let nll: f64 = d.logprob().iter().map(|v| -v).sum::<f64>() / p as f64;
     println!("{}: {p} positions in {secs:.1}s ({:.0} tok/s), mean NLL {nll:.4}", fixture.display(), tokens.len() as f64 / secs);
-    Ok(())
+    Ok(d)
 }
 
 fn generate(model: &Model, s: &quench6k_cuda::Stream, prompt: &[i32], n: usize, chunk: usize, stop: &[i32], out: Option<&Path>) -> Result<()> {

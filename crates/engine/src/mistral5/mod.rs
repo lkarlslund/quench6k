@@ -372,7 +372,7 @@ fn bf16_to_f32(b: u16) -> f32 {
 /// bits (exact: the value has at most 4 significant bits and s is a power of two). Errors on a scale that is
 /// not a positive power of two.
 pub fn mxfp8_weight(w: &[u16], scale: &[f32], k: usize) -> Result<Vec<u16>> {
-    ensure!(k % 32 == 0 && w.len() % k == 0 && scale.len() * 32 == w.len(), "mxfp8_weight: shapes");
+    ensure!(k.is_multiple_of(32) && w.len().is_multiple_of(k) && scale.len() * 32 == w.len(), "mxfp8_weight: shapes");
     for &s in scale {
         let b = s.to_bits();
         ensure!(s > 0.0 && s.is_finite() && b & 0x7FFFFF == 0 && b >> 23 != 0, "mxfp8 scale {s} is not a normal power of two");
@@ -700,13 +700,16 @@ impl<'a> Loader<'a> {
     }
 }
 
+/// What [`Model::build`] returns: the coverage, device bytes by part and the model (None for a dry run).
+type Built = (Coverage, Vec<(String, usize)>, Option<Model>);
+
 impl Model {
     pub fn load(dir: &Path, s: &Stream) -> Result<Self> {
         let (_, _, model) = Self::build(dir, Some(s))?;
         model.context("no model")
     }
 
-    fn build(dir: &Path, s: Option<&Stream>) -> Result<(Coverage, Vec<(String, usize)>, Option<Self>)> {
+    fn build(dir: &Path, s: Option<&Stream>) -> Result<Built> {
         let t0 = std::time::Instant::now();
         let cfg = Config::load(dir)?;
         let ck = Checkpoint::open(dir)?;

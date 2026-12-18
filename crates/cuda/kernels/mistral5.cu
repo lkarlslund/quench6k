@@ -345,7 +345,7 @@ __global__ void gdp_gated_norm_kernel(const float* __restrict__ o, int ldo, cons
 
 // ---- sparse MQA: indexer scores, exact top-k, attention ---------------------------------------------------
 
-// score[r, s] = sum_h w_h relu(ks_s * (q8_h . k8_s)) for keys s <= pos0 + r (-inf beyond), w_h = wts_h qs_h c.
+// score[r, s] = sum_h w_h relu(ks_s * (q8_h . k8_s)) for keys s <= pos0 + r (nothing written beyond), w_h = wts_h qs_h c.
 // q codes [T, IH * ID] E4M3 with scales qs [T, IH]; wts FP32 at proj[:, wcol]; key codes [*, ID] with scale ks.
 // Grid (key tiles of 128, rows); rows whose query sees <= k keys are skipped (all keys selected).
 __global__ void index_scores_kernel(const uint8_t* __restrict__ qc, const float* __restrict__ qs, const float* __restrict__ proj,
@@ -364,7 +364,7 @@ __global__ void index_scores_kernel(const uint8_t* __restrict__ qc, const float*
     const int s = blockIdx.x * blockDim.x + threadIdx.x;
     const int ntiles = (nkeys + blockDim.x - 1) / blockDim.x;
     if ((int)blockIdx.x >= ntiles) return;
-    float out = -INFINITY;
+    // Only the row's own keys are written: the row stride may be shorter than the last tile.
     if (s < nkeys) {
         const uint8_t* kr = kc + (size_t)s * ID;
         float k[ID];
@@ -376,7 +376,7 @@ __global__ void index_scores_kernel(const uint8_t* __restrict__ qc, const float*
             for (int j = 0; j < 16; ++j) k[i + j] = e4m3_value(b[j]);
         }
         const float sc = ks[s];
-        out = 0.0f;
+        float out = 0.0f;
 #pragma unroll
         for (int h = 0; h < IH; ++h) {
             float d = 0.0f;
@@ -384,8 +384,8 @@ __global__ void index_scores_kernel(const uint8_t* __restrict__ qc, const float*
             for (int i = 0; i < ID; ++i) d = fmaf(q[h * ID + i], k[i], d);
             out = fmaf(wh[h], fmaxf(d * sc, 0.0f), out);
         }
+        scores[(size_t)r * lds + s] = out;
     }
-    scores[(size_t)r * lds + s] = out;
 }
 
 SQ_DEVICE unsigned order_key(float f) {

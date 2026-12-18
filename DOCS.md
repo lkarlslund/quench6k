@@ -277,6 +277,33 @@ prefill 4.2K instead of 10.7K tokens/s). Check with `filefrag -v FILE | grep -c 
 to rewrite a file uncompressed on btrfs, create the copy with `chattr +m` set before writing to it
 (`cp --reflink=never`), then replace the original.
 
+### Mistral 5 Nano (preview)
+
+Mistral 5 Nano (the consolidated `NemoChonk-Nano-95B-A7B-Preview` checkpoint: `params.json`,
+`consolidated-*.safetensors`, `tekken.json`) has 72 sublayers in 40 blocks of one mixer and at most one FFN:
+32 gated DeltaProduct mixers (24 heads, three Householder steps per token), 8 sparse multi-query attention
+layers (16 query heads of 256, one key/value head, no positional encoding) whose lightning indexer picks
+2048 keys per query, 28 latent MoE FFNs (512 MXFP4 experts in a 768-wide latent space, 10 per token, plus a
+shared expert) and 4 dense FFNs. Three residual streams are read and written through learned sigmoid weights.
+
+Support is text only and single-sequence so far (no server, MTP or vision). `quench6k mistral5 plan --model
+DIR` checks the tensor coverage and prints the device memory by part (about 54 GiB of weights, plus 5280
+bytes per token of context); `score` writes teacher-forced distributions (oracle.distributions/1),
+`generate` decodes greedily from token ids (`--ids` or a fixture's prompt; decode the output with the
+tokenizer outside) and `check-weights` writes the load-time weight conversions for comparison with
+`tools/ref/mistral5_ref.py`.
+
+Formats and precision: the routed experts stay MXFP4 as stored and run W4A8 (MXFP8 activations with the
+scale rounded up, the fc1 output rounded to BF16 before the clamp, as served); the FP8 projections are
+quantized at load from their BF16 masters with the checkpoint's scales (exact in BF16) and kept as BF16;
+everything else is BF16 as stored. The residual streams, the gated DeltaProduct recurrence (the exact
+sequential one) and the router are FP32; the key/value cache and the indexer are FP8 with a power-of-two
+scale per 128 values, as trained; projection inputs go to the GEMMs as two BF16 parts, hi + lo
+(`QUENCH6K_M5_ACT=bf16` rounds them to BF16 instead; `QUENCH6K_M5_HEAD=bf16` likewise for the head).
+Results do not depend on how a sequence is split into chunks. `tools/ref/mistral5_gate.py` checks an
+engine's distributions against the reference's precise mode and the vLLM fork the model was published
+with, using the fork's run-to-run spread as the noise floor.
+
 ### Nemotron 3 Super / Munin 2.0
 
 NVIDIA's Nemotron 3 Super 120B-A12B (`nemotron_h`: 88 pre-norm residual blocks, 40 Mamba-2 mixers, 40 MoE
