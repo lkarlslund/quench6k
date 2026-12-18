@@ -16,6 +16,8 @@
 //! MTP and vision tensors are counted by [`coverage`] but not loaded (later stages).
 
 pub mod forward;
+pub mod image;
+pub mod vision;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
