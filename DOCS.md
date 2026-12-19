@@ -308,6 +308,10 @@ cells as `mistral_common` does (PNG decodes to the same pixels; other formats ma
 decoding), and the vision tower (FP32) encodes each image alone, so an image's embeddings do not depend
 on the request's other images; recent images' embeddings are kept for the next turn.
 
+The server prefills in steps of 8192 tokens (`QUENCH6K_M5_CHUNK`): its workspace takes 6.1 GiB, 4 GiB more
+than with steps of 2048, for about 10% faster prefill; requests that decode meanwhile wait up to about 0.9 s
+for a step (0.5 s with 2048).
+
 The MTP layer drafts up to `QUENCH6K_M5_DRAFTS` tokens per pass (default 2), stopping once the drafts'
 stated probabilities multiply to less than `QUENCH6K_M5_STOP_CONF` (default 0.7); `QUENCH6K_M5_MTP=0`
 does not load the layer. Verification steps keep each row's GDP states as records and commit the
@@ -332,22 +336,26 @@ are FP32; the key/value cache and the indexer are FP8 with a power-of-two scale 
 
 Steps of up to 64 rows (decode, MTP verification) and longer steps (prefill) use two sets of kernels. Up to
 64 rows: projection inputs go to the GEMMs as two BF16 parts, hi + lo (`QUENCH6K_M5_ACT=bf16` rounds them to
-BF16 instead; `QUENCH6K_M5_HEAD=bf16` likewise for the head) and the experts run on FP32 cores. Longer steps
-run the experts on the tensor cores as block-scaled MXFP8 x MXFP4 MMAs, each 32-value block's product sum added
-to an FP32 sum in order, and give the projections BF16 inputs (one part), which is at least as precise as the
-reference's MXFP8 inputs to its FP8 projections. The router and the recurrence (each Householder update in
-turn) are the same in both. `QUENCH6K_M5_MMA=0` runs long steps with the short steps' kernels. Experimental,
-for long steps: `QUENCH6K_M5_ROUTER_TC=1` runs the router on the tensor cores (its FP32 input split exactly into
-three BF16 parts); `QUENCH6K_M5_GDP_FUSED=1` fuses each token's three recurrence updates (the state enters only
-through four dot products); `QUENCH6K_M5_W8A8=1` gives the FP8 projections MXFP8 inputs as the reference does
-(measurably less precise).
-Within each set, results do not depend on how a sequence is split into chunks. A chunk of more than 64
+BF16 instead; `QUENCH6K_M5_HEAD=bf16` likewise for the head), the experts, the router and the sparse attention
+run on FP32 cores.
+Longer steps run on the tensor cores: the experts as block-scaled MXFP8 x MXFP4 MMAs, each 32-value block's
+product sum added to an FP32 sum in order; the router with its FP32 input split exactly into three BF16 parts
+(`QUENCH6K_M5_ROUTER_TC=0`: on FP32 cores); the sparse attention with the FP8 keys and values widened exactly
+to BF16 and the queries and softmax weights split exactly into three BF16 parts (`QUENCH6K_M5_ATT_TC=0`: on FP32
+cores); the projections with BF16 inputs (one part), which is at least as precise as the reference's MXFP8
+inputs to its FP8 projections. The recurrence (each Householder update in turn) is the same in both.
+`QUENCH6K_M5_MMA=0` runs long steps with the short steps' kernels. Experimental, for long steps:
+`QUENCH6K_M5_GDP_FUSED=1` fuses each token's three recurrence updates (the state enters only through four dot
+products); `QUENCH6K_M5_W8A8=1` gives the FP8 projections MXFP8 inputs as the reference does (measurably less
+precise). Within each set, results do not depend on how a sequence is split into chunks. A chunk of more than 64
 tokens and the same tokens in chunks of at most 64 differ in rounding.
 
 `tools/ref/mistral5_gate.py` checks an engine's distributions against the reference's precise mode and the
-vLLM fork the model was published with. `--policy ref` requires each fixture to be at least as close to the
-precise mode as the fork is, and with `--base` the total over all fixtures to stay within 5% of an earlier
-build; the default policy also bounds the distance to the fork by the fork's run-to-run spread.
+vLLM fork the model was published with. `--policy ref` bounds each fixture by the fork's own distance to the
+precise mode (with slack for the noise of short fixtures) and, with `--base`, the position-weighted totals over
+all fixtures by a fixed base build's (KL within 5%, top-1 misses within two standard deviations of a count, mean
+NLL difference); the default policy
+also bounds the distance to the fork by the fork's run-to-run spread.
 
 ### Nemotron 3 Super / Munin 2.0
 
@@ -940,6 +948,7 @@ the inspector's edits.
 | `QUENCH6K_NEM_DUMP=DIR`, `QUENCH6K_NEM_LOG_PREFILL=1`, `QUENCH6K_NEM_PROFILE=1\|decode` | Nemotron-H debugging: hidden states after each layer; the server logs each prefill call's tokens and position; `bench` puts its prefills (or decode steps 9 on) in a profiler capture range |
 | `QUENCH6K_NEM_VC_DUMP=DIR`, `QUENCH6K_NEM_VC_BISECT=1` | Nemotron-H `batch-check --verify`: the first step's per-layer states alone and batched; the first batched step again with a device wait before each kind of launch in turn |
 | `QUENCH6K_NEM_TIME_ROWS=N` | Nemotron-H kernel tests (`time_experts`, `time_dense`): the prefill rows timed |
+| `QUENCH6K_M5_CHUNK=N` | Mistral 5 server: tokens per prefill step (default 8192; the workspace takes about 0.65 GiB per 1024) |
 | `QUENCH6K_M5_DRAFTS=N` | Mistral 5 server: most MTP drafts per pass (default 2, at most 3) |
 | `QUENCH6K_M5_STOP_CONF=P` | Mistral 5: no further draft once the drafts' stated probabilities multiply below P (default 0.7) |
 | `QUENCH6K_M5_MTP=0` | Mistral 5: do not load the MTP layer (no drafts) |

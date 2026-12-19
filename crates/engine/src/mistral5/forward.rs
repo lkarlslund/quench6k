@@ -728,8 +728,9 @@ fn overlap_on() -> bool {
 }
 
 /// Steps of more than GEMV_TOKENS rows (prefill): the routed experts on the block-scaled tensor cores (MXFP8
-/// activations x MXFP4 weights as the recipe has them, FP32 sums), BF16 activations into the linears
-/// (QUENCH6K_M5_MMA=0: the FP32 expert kernels and hi + lo activations, the numerics of decode).
+/// activations x MXFP4 weights as the recipe has them, FP32 sums), the router logits and the sparse attention on
+/// the BF16 tensor cores (exact three-term splits, FP32 sums), BF16 activations into the linears
+/// (QUENCH6K_M5_MMA=0: the FP32 expert, router and attention kernels and hi + lo activations, the numerics of decode).
 fn mma_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("QUENCH6K_M5_MMA").map_or(true, |v| v != "0"))
@@ -740,6 +741,79 @@ fn mma_on() -> bool {
 fn gdp_fused_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("QUENCH6K_M5_GDP_FUSED").is_ok_and(|v| v == "1"))
+}
+
+/// Long steps: the sparse attention on the tensor cores (QUENCH6K_M5_ATT_TC=0: the FP32 kernels).
+fn att_tc_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("QUENCH6K_M5_ATT_TC").map_or(true, |v| v != "0"))
+}
+
+/// QUENCH6K_M5_DUMP_ATT=PREFIX (tests of the attention kernels on real inputs): the inputs of the sparse attention
+/// in the Nth (QUENCH6K_M5_DUMP_ATT_CALL, default 0) single-sequence FP8 DSA step to PREFIX.att: t, topk, nk
+/// (u64 each; nk: 1 + the largest selected key), then q [t, AH AD] FP32, sel [t, topk] i32, count [t] i32, KV
+/// rows [nk, KV_ROW] u8, scales [nk, KV_SCALES] FP32.
+fn dump_att(s: &Stream, p: &Part, ws: &Workspace, ld: usize, topk: usize) -> Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+    static CFG: std::sync::OnceLock<Option<(String, usize)>> = std::sync::OnceLock::new();
+    let cfg = CFG.get_or_init(|| {
+        let p = std::env::var("QUENCH6K_M5_DUMP_ATT").ok()?;
+        Some((p, std::env::var("QUENCH6K_M5_DUMP_ATT_CALL").ok().and_then(|v| v.parse().ok()).unwrap_or(0)))
+    });
+    let Some((prefix, want)) = cfg else { return Ok(()) };
+    if CALLS.fetch_add(1, Ordering::Relaxed) != *want {
+        return Ok(());
+    }
+    s.synchronize()?;
+    let (t, aw) = (p.t, m5::AH * m5::AD);
+    let (kv, kvs, _, _) = p.cache;
+    let proj: Vec<f32> = s.download(ws.proj + (p.row0 * ld * F32) as u64, t * ld)?;
+    let sel: Vec<i32> = s.download(ws.sel + (p.row0 * topk * 4) as u64, t * topk)?;
+    let cnt: Vec<i32> = s.download(ws.cnt + (p.row0 * 4) as u64, t)?;
+    // Cache rows: up to the largest selected key.
+    let nk = (0..t).flat_map(|r| sel[r * topk..r * topk + cnt[r] as usize].iter()).fold(0, |m, &i| m.max(i as usize + 1));
+    let mut out: Vec<u8> = Vec::new();
+    for v in [t, topk, nk] {
+        out.extend((v as u64).to_le_bytes());
+    }
+    for r in 0..t {
+        out.extend(proj[r * ld..r * ld + aw].iter().flat_map(|x| x.to_le_bytes()));
+    }
+    out.extend(sel.iter().flat_map(|x| x.to_le_bytes()));
+    out.extend(cnt.iter().flat_map(|x| x.to_le_bytes()));
+    out.extend(s.download::<u8>(kv, nk * m5::KV_ROW)?);
+    out.extend(s.download::<f32>(kvs, nk * m5::KV_SCALES)?.iter().flat_map(|x| x.to_le_bytes()));
+    std::fs::write(format!("{prefix}.att"), out)?;
+    Ok(())
+}
+
+/// QUENCH6K_M5_DUMP_GDP=PREFIX (tests of the GDP recurrence on real inputs): appends each single-sequence step's
+/// projection rows [t, G_PROJ] FP32 of GDP layer QUENCH6K_M5_DUMP_GDP_LAYER (default 0) to PREFIX.proj, and writes
+/// the layer's conv weights [GCONV, 4], a_log [GH] and dt_bias [GH] (FP32) to PREFIX.params once.
+fn dump_gdp(s: &Stream, gdp_i: usize, g: &super::Gdp, proj: u64, ld: usize, t: usize) -> Result<()> {
+    use std::io::Write;
+    static CFG: std::sync::OnceLock<Option<(String, usize)>> = std::sync::OnceLock::new();
+    let cfg = CFG.get_or_init(|| {
+        let p = std::env::var("QUENCH6K_M5_DUMP_GDP").ok()?;
+        Some((p, std::env::var("QUENCH6K_M5_DUMP_GDP_LAYER").ok().and_then(|v| v.parse().ok()).unwrap_or(0)))
+    });
+    let Some((prefix, layer)) = cfg else { return Ok(()) };
+    if gdp_i != *layer {
+        return Ok(());
+    }
+    s.synchronize()?;
+    let rows: Vec<f32> = s.download(proj, t * ld)?;
+    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(format!("{prefix}.proj"))?;
+    f.write_all(&rows.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())?;
+    let pp = format!("{prefix}.params");
+    if !std::path::Path::new(&pp).exists() {
+        let mut v: Vec<f32> = s.download(g.conv, m5::GCONV * 4)?;
+        v.extend(s.download::<f32>(g.a_log, m5::GH)?);
+        v.extend(s.download::<f32>(g.dt_bias, m5::GH)?);
+        std::fs::write(&pp, v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())?;
+    }
+    Ok(())
 }
 
 fn w8a8_on() -> bool {
@@ -1365,6 +1439,9 @@ impl Model {
                             (0, 0)
                         };
                         let (proj, cv, o) = (ws.proj + at(seg.row0, ld), ws.conv + at(seg.row0, m5::GCONV), ws.o + at(seg.row0, m5::GZ));
+                        if segs.len() == 1 {
+                            dump_gdp(s, gdp_i, g, proj, ld, seg.t)?;
+                        }
                         op!(s, "gdp.conv", m5::gdp_conv_rec(s, proj, ld, seg.t, g.conv, conv, cv, rc, rld))?;
                         if seg.t > GEMV_TOKENS && rs == 0 && gdp_fused_on() {
                             op!(s, "gdp.scan", m5::gdp_scan_fused(s, cv, proj, ld, g.a_log, g.dt_bias, ws.gk, state, seg.t, o, m5::GZ))?;
@@ -1488,12 +1565,17 @@ impl Model {
             }
         }
         let aw = m5::AH * m5::AD;
+        if !b16 && parts.len() == 1 {
+            dump_att(s, &parts[0], ws, ld, cfg.topk)?;
+        }
         op!(s, "dsa.attn", {
             for p in parts {
                 let (kv, kvs, _, _) = p.cache;
                 let (q, sel, cnt, out) = (col(p.row0, 0), ws.sel + (p.row0 * cfg.topk * 4) as u64, ws.cnt + (p.row0 * 4) as u64, ws.att + (p.row0 * aw * F32) as u64);
                 if b16 {
                     m5::attention16(s, q, ld, kv, sel, cnt, cfg.topk, p.t, out, aw, ws.att_part)?;
+                } else if t > GEMV_TOKENS && mma_on() && att_tc_on() {
+                    m5::attention_tc(s, q, ld, kv, kvs, sel, cnt, cfg.topk, p.t, out, aw)?;
                 } else {
                     m5::attention(s, q, ld, kv, kvs, sel, cnt, cfg.topk, p.t, out, aw, ws.att_part)?;
                 }

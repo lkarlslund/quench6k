@@ -139,6 +139,140 @@ fn gdp_cpu(proj: &[f32], t: usize, w: &[f32], a_log: &[f32], dt_bias: &[f32]) ->
     out
 }
 
+/// FP64 GDP outputs [t, GH GV] of the heads `heads` only (zeros elsewhere), one thread per head; as gdp_cpu.
+fn gdp_cpu_heads(proj: &[f32], t: usize, w: &[f32], a_log: &[f32], dt_bias: &[f32], heads: &[usize]) -> Vec<f64> {
+    let (ld, h, kk, v, nh) = (m5::G_PROJ, m5::GH, m5::GK, m5::GV, m5::GNH);
+    let outs: Vec<(usize, Vec<f64>)> = std::thread::scope(|sc| {
+        let hs: Vec<_> = heads
+            .iter()
+            .map(|&hh| {
+                sc.spawn(move || {
+                    // This head's conv channels: q, then its nh keys, then its nh values.
+                    let mut chans: Vec<usize> = (hh * kk..(hh + 1) * kk).collect();
+                    chans.extend(m5::GQ + hh * nh * kk..m5::GQ + (hh + 1) * nh * kk);
+                    chans.extend(m5::GQ + m5::GKW + hh * nh * v..m5::GQ + m5::GKW + (hh + 1) * nh * v);
+                    let conv = |tt: usize, ch: usize| -> f64 {
+                        let mut y = 0f64;
+                        for j in 0..4 {
+                            let src = tt as isize + j as isize - 3;
+                            if src >= 0 {
+                                y += w[ch * 4 + j] as f64 * proj[src as usize * ld + ch] as f64;
+                            }
+                        }
+                        y / (1.0 + (-y).exp())
+                    };
+                    let norm = |x: Vec<f64>| {
+                        let ss: f64 = x.iter().map(|a| a * a).sum();
+                        x.iter().map(|a| a / (ss + 1e-6).sqrt()).collect::<Vec<f64>>()
+                    };
+                    let mut st = vec![0f64; v * kk];
+                    let mut out = vec![0f64; t * v];
+                    for tt in 0..t {
+                        let row: Vec<f64> = chans.iter().map(|&ch| conv(tt, ch)).collect();
+                        let q = norm(row[..kk].to_vec());
+                        let x = proj[tt * ld + m5::G_DECAY_COL + hh] as f64 + dt_bias[hh] as f64;
+                        let sp = if x > 20.0 { x } else { x.exp().ln_1p() };
+                        let eg = (-(a_log[hh] as f64).exp() * sp).exp();
+                        st.iter_mut().for_each(|a| *a *= eg);
+                        for j in 0..nh {
+                            let kj = norm(row[kk + j * kk..kk + (j + 1) * kk].to_vec());
+                            let vj = &row[kk + nh * kk + j * v..kk + nh * kk + (j + 1) * v];
+                            let b = 1.0 / (1.0 + (-(proj[tt * ld + m5::G_BETA_COL + hh * nh + j] as f64)).exp());
+                            for vi in 0..v {
+                                let d: f64 = (0..kk).map(|i| st[vi * kk + i] * kj[i]).sum();
+                                let delta = b * (vj[vi] - d);
+                                for i in 0..kk {
+                                    st[vi * kk + i] += delta * kj[i];
+                                }
+                            }
+                        }
+                        for vi in 0..v {
+                            let o: f64 = (0..kk).map(|i| st[vi * kk + i] * q[i]).sum();
+                            out[tt * v + vi] = o / (kk as f64).sqrt();
+                        }
+                    }
+                    (hh, out)
+                })
+            })
+            .collect();
+        hs.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    let mut out = vec![0f64; t * h * v];
+    for (hh, o) in outs {
+        for tt in 0..t {
+            out[tt * h * v + hh * v..tt * h * v + (hh + 1) * v].copy_from_slice(&o[tt * v..(tt + 1) * v]);
+        }
+    }
+    out
+}
+
+/// The long-step GDP kernels against FP64 on real projection rows dumped by the engine (QUENCH6K_M5_DUMP_GDP):
+/// QUENCH6K_M5_GDP_DUMP=PREFIX (PREFIX.proj, PREFIX.params), at most QUENCH6K_M5_GDP_T tokens, steps of
+/// QUENCH6K_M5_GDP_STEP (default 8192); the error of each band of positions relative to the outputs' RMS, and
+/// the decays seen (per head: smallest per-token decay, longest run of decays above 0.999).
+#[test]
+#[ignore]
+fn gdp_real_long() {
+    quench6k_cuda::set_device(0).unwrap();
+    let s = Stream::new().unwrap();
+    let prefix = std::env::var("QUENCH6K_M5_GDP_DUMP").expect("QUENCH6K_M5_GDP_DUMP");
+    let f32s = |b: &[u8]| b.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect::<Vec<_>>();
+    let ld = m5::G_PROJ;
+    let raw = std::fs::read(format!("{prefix}.proj")).unwrap();
+    let cap: usize = std::env::var("QUENCH6K_M5_GDP_T").ok().and_then(|v| v.parse().ok()).unwrap_or(usize::MAX);
+    let t = (raw.len() / (ld * 4)).min(cap);
+    let proj = f32s(&raw[..t * ld * 4]);
+    drop(raw);
+    let par = f32s(&std::fs::read(format!("{prefix}.params")).unwrap());
+    let (w, a_log, dt_bias) = (&par[..m5::GCONV * 4], &par[m5::GCONV * 4..m5::GCONV * 4 + m5::GH], &par[m5::GCONV * 4 + m5::GH..]);
+    let step: usize = std::env::var("QUENCH6K_M5_GDP_STEP").ok().and_then(|v| v.parse().ok()).unwrap_or(8192);
+    let (dw, da, db) = (upload(&s, w), upload(&s, a_log), upload(&s, dt_bias));
+    let dp = upload(&s, &proj);
+    let state = zeroed(m5::GH * m5::GV * m5::GK * 4);
+    let conv_state = zeroed(3 * m5::GCONV * 4);
+    let conv = zeroed(step * m5::GCONV * 4);
+    let out = zeroed(t * m5::GZ * 4);
+    let mut at = 0;
+    while at < t {
+        let n = step.min(t - at);
+        let p = dp.addr() + (at * ld * 4) as u64;
+        m5::gdp_conv(&s, p, ld, n, dw.addr(), conv_state.addr(), conv.addr()).unwrap();
+        m5::gdp_scan(&s, conv.addr(), p, ld, da.addr(), db.addr(), state.addr(), n, out.addr() + (at * m5::GZ * 4) as u64, m5::GZ).unwrap();
+        at += n;
+    }
+    let got = s.download::<f32>(out.addr(), t * m5::GZ).unwrap();
+    let heads: Vec<usize> = (0..m5::GH).collect();
+    let want = gdp_cpu_heads(&proj, t, w, a_log, dt_bias, &heads);
+    let v = m5::GV;
+    for &hh in &heads {
+        let mut mind = 1f64;
+        let (mut run, mut best) = (0usize, 0usize);
+        for tt in 0..t {
+            let x = proj[tt * ld + m5::G_DECAY_COL + hh] as f64 + dt_bias[hh] as f64;
+            let sp = if x > 20.0 { x } else { x.exp().ln_1p() };
+            let eg = (-(a_log[hh] as f64).exp() * sp).exp();
+            mind = mind.min(eg);
+            run = if eg > 0.999 { run + 1 } else { 0 };
+            best = best.max(run);
+        }
+        let rms = ((0..t).flat_map(|tt| (0..v).map(move |vi| tt * m5::GZ + hh * v + vi)).map(|i| want[i] * want[i]).sum::<f64>() / (t * v) as f64).sqrt();
+        let band = 4096.min(t);
+        let errs: Vec<String> = (0..t.div_ceil(band))
+            .map(|b| {
+                let mut e = 0f64;
+                for tt in b * band..((b + 1) * band).min(t) {
+                    for vi in 0..v {
+                        let i = tt * m5::GZ + hh * v + vi;
+                        e = e.max((got[i] as f64 - want[i]).abs());
+                    }
+                }
+                format!("{:.1e}", e / rms.max(1e-30))
+            })
+            .collect();
+        println!("head {hh:2}: min decay {mind:.2e}, longest run > 0.999: {best:5}, out RMS {rms:.2e}; worst error / RMS per {band}: {}", errs.join(" "));
+    }
+}
+
 #[test]
 fn gdp_matches_cpu_and_is_chunk_invariant() {
     quench6k_cuda::set_device(0).unwrap();
@@ -952,14 +1086,18 @@ fn attention_prefill_bench() {
     let (dp, dkv, dks, dsel, dcnt) = (upload(&s, &proj), upload(&s, &kv), upload(&s, &kvs), upload(&s, &sel), upload(&s, &cnt));
     let part = zeroed(m5::attention_part_bytes(k));
     let o = zeroed(t * ah * ad * 4);
-    for &p in &[0u64, part.addr(), 0, part.addr()] {
+    for &p in &[0u64, part.addr(), 1, 0, part.addr(), 1] {
         s.synchronize().unwrap();
         let t0 = std::time::Instant::now();
         for _ in 0..3 {
-            m5::attention(&s, dp.addr(), ld, dkv.addr(), dks.addr(), dsel.addr(), dcnt.addr(), k, t, o.addr(), ah * ad, p).unwrap();
+            if p == 1 {
+                m5::attention_tc(&s, dp.addr(), ld, dkv.addr(), dks.addr(), dsel.addr(), dcnt.addr(), k, t, o.addr(), ah * ad).unwrap();
+            } else {
+                m5::attention(&s, dp.addr(), ld, dkv.addr(), dks.addr(), dsel.addr(), dcnt.addr(), k, t, o.addr(), ah * ad, p).unwrap();
+            }
         }
         s.synchronize().unwrap();
-        println!("{}: {:.2} ms", if p == 0 { "per-row" } else { "tiled" }, t0.elapsed().as_secs_f64() * 1e3 / 3.0);
+        println!("{}: {:.2} ms", match p { 0 => "per-row", 1 => "tensor cores", _ => "tiled" }, t0.elapsed().as_secs_f64() * 1e3 / 3.0);
     }
 }
 
@@ -1413,7 +1551,8 @@ fn expert_mma_matches_cpu_and_is_row_invariant() {
     let (d1c, d1s, d2c, d2s) = (upload(&s, &w1c), upload(&s, &w1s), upload(&s, &w2c), upload(&s, &w2s));
     let clamp = 16f32;
     // One run over the first `tt` tokens: (fc1 codes, fc1 exponents, fc2 FP32) per pair, in pair order, and the plan's pair_of.
-    let run = |tt: usize| -> (Vec<u8>, Vec<u8>, Vec<f32>, Vec<i32>, Vec<i32>) {
+    type Run = (Vec<u8>, Vec<u8>, Vec<f32>, Vec<i32>, Vec<i32>);
+    let run = |tt: usize| -> Run {
         let dids = upload(&s, &ids[..tt * ke]);
         let dx = upload(&s, &x[..tt * lat]);
         let pairs = tt * ke;
@@ -1440,7 +1579,7 @@ fn expert_mma_matches_cpu_and_is_row_invariant() {
     let wv = |c: &[u8], sc: &[u8], e: usize, n: usize, k: usize, r: usize, i: usize| -> f64 {
         let base = e * n * k;
         let byte = c[(base + r * k + i) / 2];
-        let code = if i % 2 == 0 { byte & 15 } else { byte >> 4 };
+        let code = if i.is_multiple_of(2) { byte & 15 } else { byte >> 4 };
         e2m1(code) as f64 * 2f64.powi(sc[(base + r * k + i) / 32] as i32 - 127)
     };
     let deq = |c: &[u8], e: &[u8], i: usize| e4m3(c[i]) as f64 * 2f64.powi(e[i / 32] as i32 - 127);
@@ -1462,9 +1601,9 @@ fn expert_mma_matches_cpu_and_is_row_invariant() {
             }
             let hq = mxfp8_cpu(&h);
             let hmax = hq.iter().fold(0f32, |m, v| m.max(v.abs())) as f64;
-            for r in 0..eh {
+            for (r, &want) in hq.iter().enumerate() {
                 let g = deq(&hc, &he, p * eh + r);
-                if g != hq[r] as f64 {
+                if g != want as f64 {
                     fc1_diff += 1;
                     fc1_worst = fc1_worst.max((g - hq[r] as f64).abs() / hmax.max(1e-30));
                 }
@@ -1941,7 +2080,15 @@ fn bf_gemm_bench() {
     let s = Stream::new().unwrap();
     let m = 2048usize;
     let ev: Vec<_> = (0..3).map(|_| quench6k_cuda::Event::timing().unwrap()).collect();
-    for &(n, kk) in &[(18528usize, 3072usize), (3072, 1536), (4096, 3072), (3072, 4096), (12288, 3072), (3072, 12288)] {
+    {
+        // Clocks up first.
+        let (x, w, y) = (zeroed(m * 3072 * 2), zeroed(4096 * 3072 * 2), zeroed(m * 4096 * 4));
+        for _ in 0..3000 {
+            m5::bf_gemm(&s, x.addr(), 3072, w.addr(), y.addr(), 4096, m, 4096, 3072).unwrap();
+        }
+        s.synchronize().unwrap();
+    }
+    for &(n, kk) in &[(3072usize, 1536usize), (4096, 3072), (3072, 4096), (12288, 3072), (3072, 12288), (18528, 3072), (18432, 3072)] {
         let x = zeroed(m * kk * 2);
         let w = zeroed(n * kk * 2);
         let y = zeroed(m * n * 4);
@@ -1964,4 +2111,158 @@ fn bf_gemm_bench() {
         let (ta, tb) = (a[a.len() / 2] as f64, b[b.len() / 2] as f64);
         println!("{m}x{n}x{kk}: bf_gemm {ta:.3} ms ({:.0} TFLOPS) | generic {tb:.3} ms ({:.0} TFLOPS)", fl / ta / 1e9, fl / tb / 1e9);
     }
+}
+
+/// Per row of `rows`: (worst, mean) over the row's outputs of |out - FP64| / (sum |p v| / l) for `a` then `b`
+/// (attention outputs [t, AH AD]), and (a, b) per-head relative L2 errors summed over the heads.
+#[allow(clippy::too_many_arguments)]
+fn attention_errors(proj: &[f32], ld: usize, kv: &[u8], kvs: &[f32], sel: &[i32], counts: &[usize], k: usize, rows: &[usize], a: &[f32], b: &[f32]) -> Vec<(f64, f64, f64, f64, f64, f64)> {
+    let (ah, ad) = (m5::AH, m5::AD);
+    let aw = ah * ad;
+    std::thread::scope(|sc| {
+        let hs: Vec<_> = rows
+            .chunks(rows.len().div_ceil(32).max(1))
+            .map(|rs| {
+                sc.spawn(move || {
+                    rs.iter()
+                        .map(|&r| {
+                            let (mut wa, mut ma, mut wb, mut mb, mut la, mut lb) = (0f64, 0f64, 0f64, 0f64, 0f64, 0f64);
+                            for h in 0..ah {
+                                let q: Vec<f64> = (0..ad).map(|d| proj[r * ld + h * ad + d] as f64 / 16.0).collect();
+                                let keys = &sel[r * k..r * k + counts[r]];
+                                let sc: Vec<f64> = keys
+                                    .iter()
+                                    .map(|&s| (0..ad).map(|d| q[d] * e4m3(kv[s as usize * 2 * ad + d]) as f64 * kvs[s as usize * 4 + d / 128] as f64).sum())
+                                    .collect();
+                                let mx = sc.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+                                let p: Vec<f64> = sc.iter().map(|x| (x - mx).exp()).collect();
+                                let l: f64 = p.iter().sum();
+                                let (mut na, mut nb, mut nw) = (0f64, 0f64, 0f64);
+                                for d in 0..ad {
+                                    let mut want = 0f64;
+                                    let mut mag = 0f64;
+                                    for (i, &s) in keys.iter().enumerate() {
+                                        let v = e4m3(kv[s as usize * 2 * ad + ad + d]) as f64 * kvs[s as usize * 4 + 2 + d / 128] as f64;
+                                        want += p[i] * v;
+                                        mag += (p[i] * v).abs();
+                                    }
+                                    want /= l;
+                                    mag = (mag / l).max(1e-30);
+                                    let (da, db) = (a[r * aw + h * ad + d] as f64 - want, b[r * aw + h * ad + d] as f64 - want);
+                                    wa = wa.max(da.abs() / mag);
+                                    wb = wb.max(db.abs() / mag);
+                                    ma += da.abs() / mag;
+                                    mb += db.abs() / mag;
+                                    na += da * da;
+                                    nb += db * db;
+                                    nw += want * want;
+                                }
+                                la += (na / nw.max(1e-300)).sqrt();
+                                lb += (nb / nw.max(1e-300)).sqrt();
+                            }
+                            (wa, ma / aw as f64, wb, mb / aw as f64, la, lb)
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        hs.into_iter().flat_map(|h| h.join().unwrap()).collect()
+    })
+}
+
+/// The two long-step attention kernels against FP64 on real inputs dumped by the engine (QUENCH6K_M5_DUMP_ATT):
+/// QUENCH6K_M5_ATT_FILES=a.att,b.att (every QUENCH6K_M5_ATT_STRIDE-th row, default 4).
+#[test]
+#[ignore]
+fn attention_real_rows() {
+    quench6k_cuda::set_device(0).unwrap();
+    let s = Stream::new().unwrap();
+    let stride: usize = std::env::var("QUENCH6K_M5_ATT_STRIDE").ok().and_then(|v| v.parse().ok()).unwrap_or(4);
+    let aw = m5::AH * m5::AD;
+    for f in std::env::var("QUENCH6K_M5_ATT_FILES").expect("QUENCH6K_M5_ATT_FILES").split(',') {
+        let raw = std::fs::read(f).unwrap();
+        let u = |i: usize| u64::from_le_bytes(raw[i * 8..i * 8 + 8].try_into().unwrap()) as usize;
+        let (t, k, nk) = (u(0), u(1), u(2));
+        let mut off = 24;
+        let mut take = |n: usize| {
+            let x = &raw[off..off + n];
+            off += n;
+            x
+        };
+        let f32s = |b: &[u8]| b.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect::<Vec<_>>();
+        let i32s = |b: &[u8]| b.chunks_exact(4).map(|c| i32::from_le_bytes(c.try_into().unwrap())).collect::<Vec<_>>();
+        let q = f32s(take(t * aw * 4));
+        let sel = i32s(take(t * k * 4));
+        let cnt = i32s(take(t * 4));
+        let kv = take(nk * m5::KV_ROW).to_vec();
+        let kvs = f32s(take(nk * m5::KV_SCALES * 4));
+        let counts: Vec<usize> = cnt.iter().map(|&c| c as usize).collect();
+        let (dq, dkv, dks, dsel, dcnt) = (upload(&s, &q), upload(&s, &kv), upload(&s, &kvs), upload(&s, &sel), upload(&s, &cnt));
+        let (a, b) = (zeroed(t * aw * 4), zeroed(t * aw * 4));
+        m5::attention(&s, dq.addr(), aw, dkv.addr(), dks.addr(), dsel.addr(), dcnt.addr(), k, t, a.addr(), aw, 0).unwrap();
+        m5::attention_tc(&s, dq.addr(), aw, dkv.addr(), dks.addr(), dsel.addr(), dcnt.addr(), k, t, b.addr(), aw).unwrap();
+        let old = s.download::<f32>(a.addr(), t * aw).unwrap();
+        let tc = s.download::<f32>(b.addr(), t * aw).unwrap();
+        let rows: Vec<usize> = (0..t).step_by(stride).chain(std::iter::once(t - 1)).collect();
+        let res = attention_errors(&q, aw, &kv, &kvs, &sel, &counts, k, &rows, &tc, &old);
+        let n = res.len() as f64;
+        let wt = res.iter().fold(0f64, |a, r| a.max(r.0));
+        let wo = res.iter().fold(0f64, |a, r| a.max(r.2));
+        let mt = res.iter().map(|r| r.1).sum::<f64>() / n;
+        let mo = res.iter().map(|r| r.3).sum::<f64>() / n;
+        let lt = res.iter().map(|r| r.4).sum::<f64>() / (n * m5::AH as f64);
+        let lo = res.iter().map(|r| r.5).sum::<f64>() / (n * m5::AH as f64);
+        let qmax = q.iter().fold(0f32, |m, x| m.max(x.abs()));
+        let smax = kvs.iter().fold(0f32, |m, x| m.max(*x));
+        println!(
+            "{f}: {t} rows ({} checked), keys {nk}, |q| max {qmax:.1}, scale max {smax:e}\n  tensor cores: worst {wt:.3e} mean {mt:.3e} rel L2 {lt:.3e}\n  FP32 kernel:  worst {wo:.3e} mean {mo:.3e} rel L2 {lo:.3e}",
+            rows.len()
+        );
+    }
+}
+
+/// The tensor-core sparse attention (long steps) against FP64, no less precise than the FP32 kernel, and each row's
+/// bits independent of the other rows.
+#[test]
+fn attention_tc_matches_cpu() {
+    quench6k_cuda::set_device(0).unwrap();
+    let s = Stream::new().unwrap();
+    let mut rng = Rng(0x1357_2468_9abc_def1);
+    let (ah, ad, k) = (m5::AH, m5::AD, 2048usize);
+    let nkeys = 6000usize;
+    let ld = m5::A_PROJ;
+    let t = 45usize;
+    let counts: Vec<usize> = (0..t).map(|r| [1, 2, 15, 16, 17, 33, 700, 2047, 2048][r % 9]).collect();
+    let proj: Vec<f32> = rng.vec(t * ld).iter().map(|x| x * 4.0).collect();
+    let kv: Vec<u8> = (0..nkeys * 2 * ad).map(|_| ((rng.next().abs() * 126.0) as u8).min(0x7e) | if rng.next() < 0.0 { 0x80 } else { 0 }).collect();
+    // Power-of-two scales, as the cache writes them.
+    let kvs: Vec<f32> = (0..nkeys * 4).map(|_| 2f32.powi((rng.next() * 3.0) as i32 - 6)).collect();
+    let mut sel = vec![0i32; t * k];
+    for (r, &c) in counts.iter().enumerate() {
+        let start = (r * 97) % (nkeys - k);
+        for i in 0..c {
+            sel[r * k + i] = (start + (i * 1031) % c) as i32;
+        }
+    }
+    let cnt: Vec<i32> = counts.iter().map(|&c| c as i32).collect();
+    let (dp, dkv, dks, dsel, dcnt) = (upload(&s, &proj), upload(&s, &kv), upload(&s, &kvs), upload(&s, &sel), upload(&s, &cnt));
+    let aw = ah * ad;
+    let (a, b) = (zeroed(t * aw * 4), zeroed(t * aw * 4));
+    m5::attention(&s, dp.addr(), ld, dkv.addr(), dks.addr(), dsel.addr(), dcnt.addr(), k, t, a.addr(), aw, 0).unwrap();
+    m5::attention_tc(&s, dp.addr(), ld, dkv.addr(), dks.addr(), dsel.addr(), dcnt.addr(), k, t, b.addr(), aw).unwrap();
+    let old = s.download::<f32>(a.addr(), t * aw).unwrap();
+    let tc = s.download::<f32>(b.addr(), t * aw).unwrap();
+    // Rows 10 .. 31 alone: the same bits.
+    let c = zeroed(t * aw * 4);
+    m5::attention_tc(&s, dp.addr() + (10 * ld * 4) as u64, ld, dkv.addr(), dks.addr(), dsel.addr() + (10 * k * 4) as u64, dcnt.addr() + 40, k, 21, c.addr(), aw).unwrap();
+    let part = s.download::<u32>(c.addr(), 21 * aw).unwrap();
+    assert!((0..21 * aw).all(|i| part[i] == tc[10 * aw + i].to_bits()), "rows depend on the other rows");
+    let rows: Vec<usize> = (0..t).collect();
+    let res = attention_errors(&proj, ld, &kv, &kvs, &sel, &counts, k, &rows, &tc, &old);
+    let wt = res.iter().fold(0f64, |a, r| a.max(r.0));
+    let wo = res.iter().fold(0f64, |a, r| a.max(r.2));
+    let mt = res.iter().map(|r| r.1).sum::<f64>() / t as f64;
+    let mo = res.iter().map(|r| r.3).sum::<f64>() / t as f64;
+    println!("attention vs FP64 (of sum |p v| / l): tensor cores worst {wt:e} mean {mt:e}; FP32 kernel worst {wo:e} mean {mo:e}");
+    assert!(mt <= mo * 1.5 && wt <= wo * 2.0, "tensor-core attention less precise: worst {wt:e} mean {mt:e} vs {wo:e} / {mo:e}");
 }
