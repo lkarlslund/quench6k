@@ -2849,11 +2849,12 @@ cudaError_t quench6k_m5_combine_norm(const float* y, int ldy, const int* pair_of
 
 cudaError_t quench6k_m5_router_logits_tc(const float* u, int ldu, const void* gate, const float* bias, int T, float* sk, cudaStream_t st);
 
-// QUENCH6K_M5_ROUTER_TC=1: the router logits of long steps on the tensor cores (experimental).
+// The router logits of long steps on the tensor cores unless QUENCH6K_M5_ROUTER_TC=0 or QUENCH6K_M5_MMA=0.
 static bool router_tc_on() {
     static const bool on = [] {
-        const char* e = getenv("QUENCH6K_M5_ROUTER_TC");
-        return e && e[0] == '1';
+        const char* r = getenv("QUENCH6K_M5_ROUTER_TC");
+        const char* m = getenv("QUENCH6K_M5_MMA");
+        return !(r && r[0] == '0') && !(m && m[0] == '0');
     }();
     return on;
 }
@@ -2861,7 +2862,7 @@ static bool router_tc_on() {
 cudaError_t quench6k_m5_router(const float* u, int ldu, const void* gate, const float* bias, float rscale, int T, int* ids,
                                float* wts, float* sk, cudaStream_t st) {
     if (T == 0) return cudaSuccess;
-    // Long steps (more than 64 tokens), opt-in: the logits on the tensor cores (exact three-term split of u, FP32 sums).
+    // Long steps (more than 64 tokens): the logits on the tensor cores (exact three-term split of u, FP32 sums).
     if (T > 64 && router_tc_on() && ldu % 4 == 0 && (uintptr_t)u % 16 == 0)
         SQ_CHECK_LAUNCH(quench6k_m5_router_logits_tc(u, ldu, gate, bias, T, sk, st));
     else if (T >= RT_T && ldu % 4 == 0 && (uintptr_t)u % 16 == 0)

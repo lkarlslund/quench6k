@@ -11,14 +11,21 @@ Per fixture (completion positions only; KL is the top-k estimate of mistral5_com
 - no NLL drift: |NLL(engine) - NLL(B)| <= max(|NLL(fork) - NLL(B)|, 0.005) x 1.5.
 
 Policy `--policy ref` (the reference as the bar: the engine against the precise mode B no worse than the fork):
-- engine vs B: mean KL <= B-vs-fork KL x (1 + margin) and top-1 >= B-vs-fork top-1;
-- the same NLL check;
-- with `--base DIR` (an earlier engine's scores): over all the fixtures given, position-weighted, the engine-vs-B
-  mean KL <= the earlier engine's x (1 + --agg-margin, default 0.05), so the engine does not drift toward the fork's
-  distance;
-- engine vs fork and the floor are printed but advisory: the fork is as far from B as the noise of its own reruns
-  allows, so an engine that is closer to B fails them on near-ties whenever its bits change.
-The default policy (`fork`) keeps the checks above for comparisons with earlier runs.
+- per fixture, engine vs B: mean KL <= B-vs-fork KL x 1.1 (x 2 on fixtures with fewer than 256 completion
+  positions), top-1 >= B-vs-fork top-1 less one position per 256 positions (at least one), and
+  |NLL(engine) - NLL(B)| <= max(|NLL(fork) - NLL(B)|, 0.01);
+- with `--base DIR` (an earlier engine's scores), over all the fixtures given, position-weighted: engine-vs-B mean
+  KL <= the earlier engine's x (1 + --agg-margin, default 0.05), top-1 >= the earlier engine's - 0.001, and mean
+  |dNLL| <= max(the earlier engine's, the fork's);
+- engine vs fork and the floor are printed but advisory.
+Why these bounds: builds of equal precision (the same formats; summation orders that differ, several of them more
+precise against FP64) move single fixtures far more than their totals. Measured over five such builds: long-100k
+(82 positions) engine-vs-B KL 1.05e-3 .. 2.58e-3, prose dNLL -0.001 .. +0.009, code (768 positions) top-1
+0.9883 .. 0.9922, while the position-weighted KL over all fourteen fixtures stayed within 2.03e-3 .. 2.13e-3. With
+the per-fixture bounds at the fork's own distances (x 1.1, one top-1 position below 256 positions, NLL x 1.5), each
+such build failed 0 to 2 fixtures at random; the per-fixture bounds now catch gross regressions and the aggregate
+checks carry the precision bar.
+The default policy (`fork`) keeps the checks below for comparisons with earlier runs.
 
 Top-1 slack: where the floor is measured on few completion positions (<= --few, default 256), one position of a
 fixture is a large step in its top-1 rate, and a single near-tie that flips between runs decides the check. There
@@ -36,6 +43,7 @@ embeddings. The tower itself is checked against FP64 by the vision tests, not he
 """
 import argparse
 import json
+import math
 import pathlib
 import sys
 
@@ -65,7 +73,8 @@ def main():
     ap.add_argument("--agg-margin", type=float, default=0.05)
     args = ap.parse_args()
     out, failed = {}, []
-    agg = {"pos": 0, "kl": 0.0, "base_kl": 0.0}
+    agg = dict.fromkeys(("kl", "top1", "dnll", "fork_dnll", "base_kl", "base_top1", "base_dnll"), 0.0)
+    agg["pos"] = 0
     hdr = (f"{'fixture':16s} {'pos':>5s} | {'eng-B top1':>10s} {'KL':>8s} | {'eng-fork top1':>13s} {'KL':>8s} | "
            f"{'B-fork top1':>11s} {'KL':>8s} | {'floor top1':>10s} {'KL':>8s} | {'dNLL':>7s} | verdict")
     print(hdr)
@@ -90,16 +99,24 @@ def main():
         slack = 1.0 / floor["positions"] if 0 < floor["positions"] <= args.few else 0.0
         nll_ok = abs(eb["nll_b"] - eb["nll_a"]) <= max(abs(bf["nll_b"] - bf["nll_a"]), 0.005) * 1.5
         if args.policy == "ref":
-            slack = 1.0 / bf["positions"] if 0 < bf["positions"] <= args.few else 0.0
+            pos = bf["positions"]
+            slack = math.ceil(pos / 256) / pos if pos > 0 else 0.0
             checks = {
-                "eng-B KL": eb["mean_kl"] <= bf["mean_kl"] * m,
+                "eng-B KL": eb["mean_kl"] <= bf["mean_kl"] * (1.1 if pos >= 256 else 2.0),
                 "eng-B top1": eb["top1_agree_ties"] >= bf["top1_agree_ties"] - slack - 1e-9,
-                "NLL drift": nll_ok,
+                "NLL drift": abs(eb["nll_b"] - eb["nll_a"]) <= max(abs(bf["nll_b"] - bf["nll_a"]), 0.01),
             }
-            agg["pos"] += eb["positions"]
-            agg["kl"] += eb["mean_kl"] * eb["positions"]
+            w = eb["positions"]
+            agg["pos"] += w
+            agg["kl"] += eb["mean_kl"] * w
+            agg["top1"] += eb["top1_agree_ties"] * w
+            agg["dnll"] += abs(eb["nll_b"] - eb["nll_a"]) * w
+            agg["fork_dnll"] += abs(bf["nll_b"] - bf["nll_a"]) * w
             if args.base:
-                agg["base_kl"] += comp(b, load(pathlib.Path(args.base) / f"{fx}{args.suffix}"))["mean_kl"] * eb["positions"]
+                be = comp(b, load(pathlib.Path(args.base) / f"{fx}{args.suffix}"))
+                agg["base_kl"] += be["mean_kl"] * w
+                agg["base_top1"] += be["top1_agree_ties"] * w
+                agg["base_dnll"] += abs(be["nll_b"] - be["nll_a"]) * w
         else:
             checks = {
                 "eng-B KL": eb["mean_kl"] <= floor["mean_kl"] * m,
@@ -122,13 +139,19 @@ def main():
     print(f"{len(args.fixtures) - len(failed)}/{len(args.fixtures)} pass" + (f"; failed: {' '.join(failed)}" if failed else ""))
     agg_ok = True
     if args.policy == "ref" and agg["pos"]:
-        kl = agg["kl"] / agg["pos"]
-        line = f"aggregate eng-B KL {kl:.3e} over {agg['pos']} positions"
+        n = agg["pos"]
+        kl, t1, dn, fdn = agg["kl"] / n, agg["top1"] / n, agg["dnll"] / n, agg["fork_dnll"] / n
+        print(f"aggregate over {n} positions: eng-B KL {kl:.3e}, top-1 {t1:.4f}, mean |dNLL| {dn:.4f} (fork {fdn:.4f})")
         if args.base:
-            bk = agg["base_kl"] / agg["pos"]
-            agg_ok = kl <= bk * (1 + args.agg_margin)
-            line += f"; base {bk:.3e} (limit {bk * (1 + args.agg_margin):.3e}): {'PASS' if agg_ok else 'FAIL'}"
-        print(line)
+            bk, bt, bd = agg["base_kl"] / n, agg["base_top1"] / n, agg["base_dnll"] / n
+            aggs = {
+                f"KL <= {bk * (1 + args.agg_margin):.3e} (base {bk:.3e})": kl <= bk * (1 + args.agg_margin),
+                f"top-1 >= {bt - 0.001:.4f} (base {bt:.4f})": t1 >= bt - 0.001 - 1e-9,
+                f"mean |dNLL| <= {max(bd, fdn):.4f} (base {bd:.4f})": dn <= max(bd, fdn) + 1e-12,
+            }
+            for k, v in aggs.items():
+                print(f"aggregate {k}: {'PASS' if v else 'FAIL'}")
+            agg_ok = all(aggs.values())
     return 1 if failed or not agg_ok else 0
 
 

@@ -591,7 +591,9 @@ __global__ void __launch_bounds__(BG_T) bf_gemm_kernel(const __nv_bfloat16* x, i
     constexpr int STAGE = (BG_BM + BG_BN) * BG_BK * 2, A_BYTES = BG_BM * BG_BK * 2;
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g8 = lane >> 2, q = lane & 3;
     const int wm = warp >> 2, wn = warp & 3;
-    const int m0 = blockIdx.y * BG_BM, n0 = blockIdx.x * BG_BN, KT = K / BG_BK;
+    // m tiles vary fastest: the blocks resident together share weight tiles, so each weight byte comes from DRAM
+    // about once and the (smaller) activations stay in L2.
+    const int m0 = blockIdx.x * BG_BM, n0 = blockIdx.y * BG_BN, KT = K / BG_BK;
     auto load = [&](int st, int kt) {
         uint8_t* a = bg_smem + st * STAGE;
         uint8_t* b = a + A_BYTES;
@@ -745,7 +747,7 @@ cudaError_t quench6k_m5_bf_gemm(const void* x, int ldx, const void* w, float* y,
         if (err != cudaSuccess) return err;
         attr = true;
     }
-    return sq_launch(bf_gemm_kernel, dim3((N + BG_BN - 1) / BG_BN, (M + BG_BM - 1) / BG_BM), BG_T, BG_SMEM, st, (const __nv_bfloat16*)x, ldx,
+    return sq_launch(bf_gemm_kernel, dim3((M + BG_BM - 1) / BG_BM, (N + BG_BN - 1) / BG_BN), BG_T, BG_SMEM, st, (const __nv_bfloat16*)x, ldx,
                      (const __nv_bfloat16*)w, y, ldy, M, N, K);
 }
 

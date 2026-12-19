@@ -1941,7 +1941,15 @@ fn bf_gemm_bench() {
     let s = Stream::new().unwrap();
     let m = 2048usize;
     let ev: Vec<_> = (0..3).map(|_| quench6k_cuda::Event::timing().unwrap()).collect();
-    for &(n, kk) in &[(18528usize, 3072usize), (3072, 1536), (4096, 3072), (3072, 4096), (12288, 3072), (3072, 12288)] {
+    {
+        // Clocks up first.
+        let (x, w, y) = (zeroed(m * 3072 * 2), zeroed(4096 * 3072 * 2), zeroed(m * 4096 * 4));
+        for _ in 0..3000 {
+            m5::bf_gemm(&s, x.addr(), 3072, w.addr(), y.addr(), 4096, m, 4096, 3072).unwrap();
+        }
+        s.synchronize().unwrap();
+    }
+    for &(n, kk) in &[(3072usize, 1536usize), (4096, 3072), (3072, 4096), (12288, 3072), (3072, 12288), (18528, 3072), (18432, 3072)] {
         let x = zeroed(m * kk * 2);
         let w = zeroed(n * kk * 2);
         let y = zeroed(m * n * 4);

@@ -728,8 +728,9 @@ fn overlap_on() -> bool {
 }
 
 /// Steps of more than GEMV_TOKENS rows (prefill): the routed experts on the block-scaled tensor cores (MXFP8
-/// activations x MXFP4 weights as the recipe has them, FP32 sums), BF16 activations into the linears
-/// (QUENCH6K_M5_MMA=0: the FP32 expert kernels and hi + lo activations, the numerics of decode).
+/// activations x MXFP4 weights as the recipe has them, FP32 sums), the router logits on the BF16 tensor cores
+/// (exact three-term split, FP32 sums), BF16 activations into the linears (QUENCH6K_M5_MMA=0: the FP32 expert
+/// and router kernels and hi + lo activations, the numerics of decode).
 fn mma_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("QUENCH6K_M5_MMA").map_or(true, |v| v != "0"))
