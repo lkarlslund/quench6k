@@ -350,15 +350,17 @@ products); `QUENCH6K_M5_W8A8=1` gives the FP8 projections MXFP8 inputs as the re
 precise). Within each set, results do not depend on how a sequence is split into chunks. A chunk of more than 64
 tokens and the same tokens in chunks of at most 64 differ in rounding.
 
-`QUENCH6K_M5_GDP_CHUNKED=1` (a precision option for very long contexts) runs the recurrence of long steps by
-chunks of 16 tokens at absolute positions that are multiples of 16: the gated delta rule's chunked form gives
-each chunk's starting state (cumulative log decays in FP64; per chunk, the triangular system solved by forward
-substitution on the residual; a chain over the chunks), and each chunk's outputs come from the token-by-token
-updates from that state, all chunks at once. Against an FP64 recurrence on real rows of a 24K-token prompt,
-heads with long memory (decay near 1 over thousands of tokens) are 5-15x more precise, and their error no
-longer grows as fast with position; heads whose state decays within a few tokens are unchanged. It costs about
-1.5x the token-by-token scan's time (about 6 ms against 4 ms per layer and 8192 tokens), a few percent of a
-prefill, and a workspace of about 64 KB per token of a step. Results do not depend on a split at a position
+`QUENCH6K_M5_GDP_CHUNKED=1` (experimental) runs the recurrence of long steps by chunks of 16 tokens at
+absolute positions that are multiples of 16: the gated delta rule's chunked form gives each chunk's starting
+state (cumulative log decays in FP64; per chunk, the triangular system solved by forward substitution on the
+residual; a chain over the chunks), and each chunk's outputs come from the token-by-token updates from that
+state, all chunks at once. Against an FP64 recurrence on real rows of a 24K-token prompt, heads with long
+memory (decay near 1 over thousands of tokens) are 5-15x more precise and their error grows more slowly with
+position; heads whose state decays within a few tokens are unchanged. The model's distributions do not get
+closer to the reference's for it: under the precision gate at chunk 512 the total KL rises from 2.11e-3 to
+2.25e-3 (just over the 5% bound) and long-6k misses one top-1 more than its bound allows. It costs about 1.5x
+the token-by-token scan's time (6.2 against 4.1 ms per layer and 8192 tokens; prefill 13% slower at 8K, 9%
+at 256K) and a workspace of about 64 KB per token of a step. Results do not depend on a split at a position
 that is a multiple of 16; elsewhere a split changes rounding.
 
 `tools/ref/mistral5_gate.py` checks an engine's distributions against the reference's precise mode and the
