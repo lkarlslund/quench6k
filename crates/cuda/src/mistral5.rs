@@ -67,6 +67,9 @@ pub mod ffi {
         pub fn quench6k_m5_mxfp8_rows(x: *const f32, ldx: c_int, rows: c_int, n: c_int, out: *mut f32, ldo: c_int, st: Stream) -> Error;
         pub fn quench6k_m5_fp8_group(x: *const f32, ldx: c_int, rows: c_int, n: c_int, codes: *mut u8, ldc: c_int, scales: *mut f32, lds: c_int, rowoff: *const i32, st: Stream) -> Error;
         pub fn quench6k_m5_gdp_conv(proj: *const f32, ld: c_int, t: c_int, w: *const f32, state: *mut f32, out: *mut f32, rec: *mut f32, rec_ld: c_long, st: Stream) -> Error;
+        pub fn quench6k_m5_gdp_chunks(t: c_int, off: c_int) -> c_int;
+        pub fn quench6k_m5_gdp_chunk_floats(t: c_int) -> c_long;
+        pub fn quench6k_m5_gdp_scan_chunked(conv: *mut f32, proj: *mut f32, ld: c_int, dcol: c_int, bcol: c_int, a_log: *const f32, dt_bias: *const f32, state: *mut f32, t: c_int, out: *mut f32, ldo: c_int, off: c_int, ws: *mut f32, st: Stream) -> Error;
         pub fn quench6k_m5_gdp_scan(conv: *const f32, proj: *const f32, ld: c_int, dcol: c_int, bcol: c_int, a_log: *const f32, dt_bias: *const f32, state: *mut f32, t: c_int, out: *mut f32, ldo: c_int, rec: *mut f32, rec_ld: c_long, st: Stream) -> Error;
         pub fn quench6k_m5_gdp_gated_norm(o: *const f32, ldo: c_int, z: *const f32, ldz: c_int, w: *const f32, eps: f32, t: c_int, out: *mut c_void, out_f: *mut f32, st: Stream) -> Error;
         pub fn quench6k_m5_index_scores(qc: *const u8, qs: *const f32, proj: *const f32, ld: c_int, wcol: c_int, kc: *const u8, ks: *const f32, pos0: c_int, dpos: *const i32, nmax: c_int, t: c_int, topk: c_int, scores: *mut f32, lds: c_long, st: Stream) -> Error;
@@ -237,6 +240,23 @@ pub fn gdp_conv_rec(s: &Stream, proj: u64, ld: usize, t: usize, w: u64, state: u
 #[allow(clippy::too_many_arguments)]
 pub fn gdp_scan(s: &Stream, conv: u64, proj: u64, ld: usize, a_log: u64, dt_bias: u64, state: u64, t: usize, out: u64, ldo: usize) -> Result<()> {
     gdp_scan_rec(s, conv, proj, ld, a_log, dt_bias, state, t, out, ldo, 0, 0)
+}
+
+/// Bytes of the chunked scan's workspace ([`gdp_scan_chunked`]) for steps of at most `t` tokens.
+pub fn gdp_chunk_bytes(t: usize) -> usize {
+    unsafe { ffi::quench6k_m5_gdp_chunk_floats(n(t)) as usize * 4 }
+}
+
+/// The GDP recurrence of a long step (no records) by chunks: the states at absolute positions that are multiples
+/// of 16 by the chunked (gated delta rule) form, each chunk's outputs by the sequential steps from them. `pos`:
+/// the step's first absolute position; `ws`: [`gdp_chunk_bytes`]. Normalizes conv's q, k and rewrites the gate
+/// columns of `proj` in place (as [`gdp_scan`] does for long steps).
+#[allow(clippy::too_many_arguments)]
+pub fn gdp_scan_chunked(s: &Stream, conv: u64, proj: u64, ld: usize, a_log: u64, dt_bias: u64, state: u64, t: usize, out: u64, ldo: usize, pos: usize, ws: u64) -> Result<()> {
+    go!(
+        "m5_gdp_scan_chunked",
+        ffi::quench6k_m5_gdp_scan_chunked(fm(conv), fm(proj), n(ld), n(G_DECAY_COL), n(G_BETA_COL), f(a_log), f(dt_bias), fm(state), n(t), fm(out), n(ldo), n(pos % 16), fm(ws), s.raw())
+    )
 }
 
 /// [`gdp_scan`] that also writes the state after each row r < t - 1 to `rec` + r * `rec_ld` floats (a

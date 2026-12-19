@@ -510,9 +510,10 @@ SQ_DEVICE void cp_async4(void* smem, const void* gmem, bool valid) {
 
 // Long chunks: gdp_scan_kernel's per-token prologue for all tokens at once, in place: q and k_j l2-normalized
 // in conv (the same code, so the same values), and proj[:, dcol + h] = exp(g), proj[:, bcol + 3 h + j] =
-// beta_j (nothing else reads those columns or conv). Grid (T, GH), 256 threads (the scan's 8 roles).
+// beta_j (nothing else reads those columns or conv); `lg` (optional) [T, GH] = log exp(g). Grid (T, GH), 256
+// threads (the scan's 8 roles).
 __global__ void __launch_bounds__(256) gdp_prep_kernel(float* conv, float* proj, int ld, int dcol, int bcol,
-                                                       const float* __restrict__ a_log, const float* __restrict__ dt_bias) {
+                                                       const float* __restrict__ a_log, const float* __restrict__ dt_bias, float* lg) {
     pdl_wait();
     pdl_launch_dependents();
     const int t = blockIdx.x, h = blockIdx.y, lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
@@ -538,7 +539,9 @@ __global__ void __launch_bounds__(256) gdp_prep_kernel(float* conv, float* proj,
         float b[GNH];
 #pragma unroll
         for (int j = 0; j < GNH; ++j) b[j] = sigmoid_p(pr[bcol + h * GNH + j]);
-        pr[dcol + h] = expf(A * sp);
+        const float lv = A * sp;
+        pr[dcol + h] = expf(lv);
+        if (lg) lg[(size_t)t * GH + h] = lv;  // the log decay (chunked scan)
 #pragma unroll
         for (int j = 0; j < GNH; ++j) pr[bcol + h * GNH + j] = b[j];
     }
@@ -548,18 +551,34 @@ __global__ void __launch_bounds__(256) gdp_prep_kernel(float* conv, float* proj,
 // output: one warp per (head, 8 value rows), lane (v = lane / 4, quarter = lane % 4). Each token's normalized
 // q, k_j (quarters padded to 36 floats against bank conflicts), the 8 rows' v_j and the gates are staged
 // GS_D tokens ahead with cp.async.
-constexpr int GS_D = 16, GS_QK = 4 * 36, GS_SLOT = 4 * GS_QK + 3 * 8 + 4 + 4;  // floats per slot (16 B multiple)
+constexpr int GS_QK = 4 * 36, GS_SLOT = 4 * GS_QK + 3 * 8 + 4 + 4;  // floats per slot (16 B multiple)
 
+constexpr int GC_C = 16, GC_L = 3 * GC_C;  // chunked scan: tokens per chunk, Householder steps per chunk
+
+// Chunk c of a step of T tokens whose first chunk has f tokens (f = 0: all chunks full): tokens [c0, c1).
+SQ_DEVICE void gc_range(int c, int T, int f, int& c0, int& c1) {
+    c0 = f > 0 ? (c == 0 ? 0 : f + (c - 1) * GC_C) : c * GC_C;
+    c1 = min(T, f > 0 && c == 0 ? f : c0 + GC_C);
+}
+
+// bnd (chunked scan): block z runs chunk z (gc_range with f) from its boundary state bnd [chunk, GH, GV, GK];
+// the state is left to the chain.
+// D: tokens staged ahead (the chunked scan's many short blocks: a small ring, so more blocks fit an SM).
+template <int GS_D>
 __global__ void __launch_bounds__(32) gdp_scan_seq_kernel(const float* __restrict__ conv, const float* __restrict__ proj, int ld,
-                                                          int dcol, int bcol, float* state, int T, float* out, int ldo) {
+                                                          int dcol, int bcol, float* state, int T, float* out, int ldo,
+                                                          const float* bnd, int f, int nch) {
     pdl_wait();
     pdl_launch_dependents();
     __shared__ __align__(16) float ring[GS_D][GS_SLOT];
     const int h = blockIdx.x, lane = threadIdx.x, v8 = lane >> 2, qr = lane & 3, v = blockIdx.y * 8 + v8;
     float* st = state + (size_t)h * GV * GK + v * GK + qr * 32;
+    int t0 = 0, t1 = T;
+    if (bnd) gc_range(blockIdx.z, T, f, t0, t1);
+    const float* s0 = bnd ? bnd + (((size_t)blockIdx.z * GH + h) * GV + v) * GK + qr * 32 : st;
     auto issue = [&](int t) {
         float* slot = ring[t % GS_D];
-        const bool ok = t < T;
+        const bool ok = t < t1;
         const int tt = ok ? t : 0;
         const float* row = conv + (size_t)tt * GCONV;
 #pragma unroll
@@ -579,25 +598,25 @@ __global__ void __launch_bounds__(32) gdp_scan_seq_kernel(const float* __restric
     int gslot = -1;
     auto gate_load = [&](int t) {
         if (gslot >= 0 && lane >= 6 && lane < 10) ring[gslot][4 * GS_QK + 24 + lane - 6] = gpend;
-        gslot = t < T ? t % GS_D : -1;
-        if (t < T && lane >= 6 && lane < 10) {
+        gslot = t < t1 ? t % GS_D : -1;
+        if (t < t1 && lane >= 6 && lane < 10) {
             const float* pr = proj + (size_t)t * ld;
             gpend = __ldcg(lane == 6 ? pr + dcol + h : pr + bcol + h * GNH + lane - 7);
         }
     };
 #pragma unroll 1
-    for (int t = 0; t < GS_D - 1; ++t) {
+    for (int t = t0; t < t0 + GS_D - 1; ++t) {
         issue(t);
         gate_load(t);
         cp_async_commit();
     }
-    gate_load(T);  // stores token GS_D - 2's gates
+    gate_load(t1);  // stores token t0 + GS_D - 2's gates
     float S[32];
 #pragma unroll
-    for (int i = 0; i < 32; ++i) S[i] = st[i];
+    for (int i = 0; i < 32; ++i) S[i] = bnd ? __ldcg(s0 + i) : s0[i];
     const float scale = 1.0f / sqrtf((float)GK);
 #pragma unroll 1
-    for (int t = 0; t < T; ++t) {
+    for (int t = t0; t < t1; ++t) {
         cp_async_wait<GS_D - 2>();
         __syncwarp();
         issue(t + GS_D - 1);
@@ -634,8 +653,197 @@ __global__ void __launch_bounds__(32) gdp_scan_seq_kernel(const float* __restric
         __syncwarp();
     }
     cp_async_wait<0>();
+    if (bnd) return;  // chunked: the chain writes the state
 #pragma unroll
     for (int i = 0; i < 32; ++i) st[i] = S[i];
+}
+
+// ---- Chunked GDP scan (long steps) -----------------------------------------------------------------------------
+//
+// The recurrence as the gated delta rule over the 3 T Householder steps (step i = 3 t + j: key k_j, value v_j,
+// beta_j, log decay lg_t on j = 0): in a chunk of L steps from state S0, with G_i the cumulative log decay,
+// gamma_i = exp(G_i) and A_ij = beta_i exp(G_i - G_j) (k_i . k_j) for j < i,
+//   (I + A) U = R,  R_i = beta_i (v_i - gamma_i S0 k_i),  S_L = gamma_L S0 + sum_i exp(G_L - G_i) u_i k_i^T.
+// Chunks of GC_C tokens at absolute positions that are multiples of GC_C. Only the states at chunk boundaries
+// come from this form (the chain, sequential over chunks); each chunk's outputs and its last state come from
+// gdp_scan_seq_kernel's sequential steps from its boundary state, all chunks at once. The boundary states carry
+// far less rounding over long ranges than token-by-token updates, and outputs keep the sequential steps'
+// self-correcting rounding. G in FP64 (no cancellation in G_i - G_j for fast decays), the rest FP32; U by
+// forward substitution (stable; an explicit inverse of I + A is not).
+
+// Per (chunk, head): A^T [GC_L, GC_L] (AT[j GC_L + i] = A_ij, j < i), gamma [GC_L], exp(G_L - G_i) [GC_L].
+__global__ void __launch_bounds__(256) gdp_chunk_a_kernel(const float* conv, const float* proj, int ld, int bcol, const float* lg, int T,
+                                                          int f, float* abuf, float* gbuf) {
+    pdl_wait();
+    pdl_launch_dependents();
+    __shared__ __align__(16) float K[GC_L][GK + 4];
+    __shared__ double G[GC_L];
+    __shared__ float b[GC_L];
+    const int c = blockIdx.x, h = blockIdx.y, tid = threadIdx.x;
+    int c0, c1;
+    gc_range(c, T, f, c0, c1);
+    const int l = 3 * (c1 - c0);
+    for (int i = tid; i < l * (GK / 4); i += 256) {
+        const int r = i / (GK / 4), q4 = i % (GK / 4), tt = r / 3, j = r % 3;
+        *reinterpret_cast<float4*>(&K[r][q4 * 4]) = __ldcg(reinterpret_cast<const float4*>(conv + (size_t)(c0 + tt) * GCONV + GQ + (h * GNH + j) * GK) + q4);
+    }
+    if (tid < l) b[tid] = __ldcg(proj + (size_t)(c0 + tid / 3) * ld + bcol + h * GNH + tid % 3);
+    if (tid == 0) {
+        double g = 0.0;
+        for (int i = 0; i < l; ++i) {
+            if (i % 3 == 0) g += (double)__ldcg(lg + (size_t)(c0 + i / 3) * GH + h);
+            G[i] = g;
+        }
+    }
+    __syncthreads();
+    float* gb = gbuf + ((size_t)c * GH + h) * 2 * GC_L;
+    if (tid < l) {
+        gb[tid] = expf((float)G[tid]);
+        gb[GC_L + tid] = expf((float)(G[l - 1] - G[tid]));
+    }
+    float* at = abuf + ((size_t)c * GH + h) * GC_L * GC_L;
+    for (int p = tid; p < l * l; p += 256) {
+        const int i = p / l, j = p % l;
+        if (j >= i) continue;
+        float kk = 0.0f;
+#pragma unroll 8
+        for (int q4 = 0; q4 < GK / 4; ++q4) {
+            const float4 x = *reinterpret_cast<const float4*>(&K[i][q4 * 4]), y = *reinterpret_cast<const float4*>(&K[j][q4 * 4]);
+            kk = fmaf(x.x, y.x, kk);
+            kk = fmaf(x.y, y.y, kk);
+            kk = fmaf(x.z, y.z, kk);
+            kk = fmaf(x.w, y.w, kk);
+        }
+        at[j * GC_L + i] = (b[i] * expf((float)(G[i] - G[j]))) * kk;
+    }
+}
+
+// Sums over the 32 lanes of x[0 .. N) (N a power of two <= 32), scattered: lane l returns the sum of index l % N.
+template <int N>
+SQ_DEVICE float gc_reduce_scatter(float (&x)[N], int lane) {
+    if constexpr (N < 32) {
+#pragma unroll
+        for (int i = 0; i < N; ++i) x[i] += __shfl_xor_sync(0xffffffffu, x[i], N);
+#pragma unroll
+        for (int s2 = 2 * N; s2 < 32; s2 <<= 1)
+#pragma unroll
+            for (int i = 0; i < N; ++i) x[i] += __shfl_xor_sync(0xffffffffu, x[i], s2);
+    }
+#pragma unroll
+    for (int s = N / 2; s >= 1; s >>= 1) {
+        const bool up = lane & s;
+#pragma unroll
+        for (int i = 0; i < s; ++i) {
+            const float send = up ? x[i] : x[i + s], keep = up ? x[i + s] : x[i];
+            x[i] = keep + __shfl_xor_sync(0xffffffffu, send, s);
+        }
+    }
+    return x[0];
+}
+
+// The chain: per (head, GCH_R state rows), one warp per row, chunk after chunk (and the step's last state into
+// `state`): stores the boundary state, then
+// R_i = beta_i (v_i - gamma_i k_i . S) (lane i % 32), U by forward substitution, S = gamma_L S + sum_i exp(G_L -
+// G_i) u_i k_i (lane: 4 columns). The next chunk's keys, A^T and gammas load into the other buffer meanwhile.
+constexpr int GCH_R = 16;
+struct GcBuf {
+    float K[GC_L][GK + 4];
+    float AT[GC_L * GC_L];
+    float g[2 * GC_L];
+};
+constexpr size_t GCH_SMEM = 2 * sizeof(GcBuf) + GCH_R * GC_L * sizeof(float);
+
+__global__ void __launch_bounds__(GCH_R * 32) gdp_chunk_chain_kernel(const float* conv, const float* proj, int ld, int bcol, const float* abuf,
+                                                                     const float* gbuf, float* state, int T, int f, int nch, float* bnd) {
+    pdl_wait();
+    pdl_launch_dependents();
+    extern __shared__ __align__(16) uint8_t gc_smem[];
+    GcBuf* buf = reinterpret_cast<GcBuf*>(gc_smem);
+    float* wsm = reinterpret_cast<float*>(gc_smem + 2 * sizeof(GcBuf)) + (threadIdx.x >> 5) * GC_L;
+    const int h = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31, tid = threadIdx.x;
+    const int v = blockIdx.y * GCH_R + warp;
+    float4 S = __ldcg(reinterpret_cast<const float4*>(state + ((size_t)h * GV + v) * GK) + lane);
+    auto load = [&](int c, int bi) {
+        int c0, c1;
+        gc_range(c, T, f, c0, c1);
+        const int l = 3 * (c1 - c0);
+        GcBuf& B = buf[bi];
+        for (int i = tid; i < l * (GK / 4); i += GCH_R * 32) {
+            const int r = i / (GK / 4), q4 = i % (GK / 4), tt = r / 3, j = r % 3;
+            cp_async16(&B.K[r][q4 * 4], conv + (size_t)(c0 + tt) * GCONV + GQ + (h * GNH + j) * GK + q4 * 4, true);
+        }
+        const float* at = abuf + ((size_t)c * GH + h) * GC_L * GC_L;
+        for (int i = tid; i < GC_L * GC_L / 4; i += GCH_R * 32) cp_async16(B.AT + 4 * i, at + 4 * i, true);
+        const float* g = gbuf + ((size_t)c * GH + h) * 2 * GC_L;
+        for (int i = tid; i < 2 * GC_L / 4; i += GCH_R * 32) cp_async16(B.g + 4 * i, g + 4 * i, true);
+    };
+    load(0, 0);
+    cp_async_commit();
+#pragma unroll 1
+    for (int c = 0; c < nch; ++c) {
+        int c0, c1;
+        gc_range(c, T, f, c0, c1);
+        const int l = 3 * (c1 - c0);
+        *reinterpret_cast<float4*>(bnd + (((size_t)c * GH + h) * GV + v) * GK + lane * 4) = S;
+        // This lane's steps i = lane and 32 + lane (lane < 16): value and beta.
+        float vv[2] = {0.0f, 0.0f}, bb[2] = {0.0f, 0.0f};
+#pragma unroll
+        for (int s2 = 0; s2 < 2; ++s2) {
+            const int i = lane + 32 * s2;
+            if (i < l) {
+                const int tt = i / 3, j = i % 3;
+                vv[s2] = __ldcg(conv + (size_t)(c0 + tt) * GCONV + GQ + GKW + (h * GNH + j) * GV + v);
+                bb[s2] = __ldcg(proj + (size_t)(c0 + tt) * ld + bcol + h * GNH + j);
+            }
+        }
+        if (c + 1 < nch) load(c + 1, (c + 1) & 1);
+        cp_async_commit();
+        cp_async_wait<1>();
+        __syncthreads();
+        const GcBuf& B = buf[c & 1];
+        // k_i . S for all i: lane partials over its 4 columns, reduced and scattered (lane i % 32).
+        float x[32], y[16];
+#pragma unroll
+        for (int i = 0; i < 32; ++i) {
+            const float4 k = *reinterpret_cast<const float4*>(&B.K[i][lane * 4]);
+            x[i] = i < l ? fmaf(k.w, S.w, fmaf(k.z, S.z, fmaf(k.y, S.y, k.x * S.x))) : 0.0f;
+        }
+#pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            const float4 k = *reinterpret_cast<const float4*>(&B.K[32 + i][lane * 4]);
+            y[i] = 32 + i < l ? fmaf(k.w, S.w, fmaf(k.z, S.z, fmaf(k.y, S.y, k.x * S.x))) : 0.0f;
+        }
+        const float p0 = gc_reduce_scatter<32>(x, lane), p1 = gc_reduce_scatter<16>(y, lane);
+        float r0 = lane < l ? bb[0] * (vv[0] - B.g[lane] * p0) : 0.0f;
+        float r1 = lane < 16 && 32 + lane < l ? bb[1] * (vv[1] - B.g[32 + lane] * p1) : 0.0f;
+        // Forward substitution: u_j final once reached; later steps subtract A_ij u_j.
+#pragma unroll 1
+        for (int j = 0; j < l; ++j) {
+            const float uj = __shfl_sync(0xffffffffu, j < 32 ? r0 : r1, j & 31);
+            const float* a = B.AT + j * GC_L;
+            if (lane > j && lane < l) r0 = fmaf(-a[lane], uj, r0);
+            if (lane < 16 && 32 + lane > j && 32 + lane < l) r1 = fmaf(-a[32 + lane], uj, r1);
+        }
+        if (lane < l) wsm[lane] = B.g[GC_L + lane] * r0;
+        if (lane < 16 && 32 + lane < l) wsm[32 + lane] = B.g[GC_L + 32 + lane] * r1;
+        __syncwarp();
+        float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+#pragma unroll 4
+        for (int i = 0; i < l; ++i) {
+            const float w = wsm[i];
+            const float4 k = *reinterpret_cast<const float4*>(&B.K[i][lane * 4]);
+            acc.x = fmaf(w, k.x, acc.x);
+            acc.y = fmaf(w, k.y, acc.y);
+            acc.z = fmaf(w, k.z, acc.z);
+            acc.w = fmaf(w, k.w, acc.w);
+        }
+        const float gl = B.g[l - 1];
+        S = make_float4(fmaf(gl, S.x, acc.x), fmaf(gl, S.y, acc.y), fmaf(gl, S.z, acc.z), fmaf(gl, S.w, acc.w));
+        __syncthreads();
+    }
+    cp_async_wait<0>();
+    // The step's last state (the next step starts from it, so a split at a chunk boundary keeps the bits).
+    *reinterpret_cast<float4*>(state + ((size_t)h * GV + v) * GK + lane * 4) = S;
 }
 
 // ---- Fused-update GDP scan (long chunks) ---------------------------------------------------------------------
@@ -2998,8 +3206,45 @@ cudaError_t quench6k_m5_gdp_scan(const float* conv, const float* proj, int ld, i
     if (!gdp_seq_on())
         M5_LAUNCH(sq_launch(gdp_scan_kernel<64>, dim3(GH, 1), 256, 0, st, conv, proj, ld, dcol, bcol, a_log, dt_bias, state, T, out, ldo,
                             (float*)nullptr, 0L));
-    SQ_CHECK_LAUNCH(sq_launch(gdp_prep_kernel, dim3(T, GH), 256, 0, st, const_cast<float*>(conv), const_cast<float*>(proj), ld, dcol, bcol, a_log, dt_bias));
-    M5_LAUNCH(sq_launch(gdp_scan_seq_kernel, dim3(GH, GV / 8), 32, 0, st, conv, proj, ld, dcol, bcol, state, T, out, ldo));
+    SQ_CHECK_LAUNCH(sq_launch(gdp_prep_kernel, dim3(T, GH), 256, 0, st, const_cast<float*>(conv), const_cast<float*>(proj), ld, dcol, bcol, a_log, dt_bias,
+                              (float*)nullptr));
+    M5_LAUNCH(sq_launch(gdp_scan_seq_kernel<16>, dim3(GH, GV / 8), 32, 0, st, conv, proj, ld, dcol, bcol, state, T, out, ldo, (const float*)nullptr, 0, 1));
+}
+
+// The chunked scan's chunks for a step of T tokens whose first row is at an absolute position = off (mod GC_C).
+int quench6k_m5_gdp_chunks(int T, int off) {
+    const int f = min((GC_C - off % GC_C) % GC_C, T);
+    return (f > 0 ? 1 : 0) + (T - f + GC_C - 1) / GC_C;
+}
+
+// Workspace floats of the chunked scan for steps of at most T tokens: lg, A^T, gammas, boundary states.
+long quench6k_m5_gdp_chunk_floats(int T) {
+    const long nch = T / GC_C + 1;
+    return (long)T * GH + nch * GH * (GC_L * GC_L + 2 * GC_L + (long)GV * GK);
+}
+
+// Long steps (no records): the chunked scan (see gdp_chunk_a_kernel); `ws` of quench6k_m5_gdp_chunk_floats(T).
+cudaError_t quench6k_m5_gdp_scan_chunked(float* conv, float* proj, int ld, int dcol, int bcol, const float* a_log, const float* dt_bias,
+                                         float* state, int T, float* out, int ldo, int off, float* ws, cudaStream_t st) {
+    if (T == 0) return cudaSuccess;
+    static bool attr = false;
+    if (!attr) {
+        const cudaError_t err = cudaFuncSetAttribute(gdp_chunk_chain_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)GCH_SMEM);
+        if (err != cudaSuccess) return err;
+        attr = true;
+    }
+    const int f = min((GC_C - off % GC_C) % GC_C, T), nch = quench6k_m5_gdp_chunks(T, off);
+    float* lg = ws;
+    float* abuf = lg + (size_t)T * GH;
+    float* gbuf = abuf + (size_t)nch * GH * GC_L * GC_L;
+    float* bnd = gbuf + (size_t)nch * GH * 2 * GC_L;
+    SQ_CHECK_LAUNCH(sq_launch(gdp_prep_kernel, dim3(T, GH), 256, 0, st, conv, proj, ld, dcol, bcol, a_log, dt_bias, lg));
+    SQ_CHECK_LAUNCH(sq_launch(gdp_chunk_a_kernel, dim3(nch, GH), 256, 0, st, (const float*)conv, (const float*)proj, ld, bcol, (const float*)lg, T, f,
+                              abuf, gbuf));
+    SQ_CHECK_LAUNCH(sq_launch(gdp_chunk_chain_kernel, dim3(GH, GV / GCH_R), GCH_R * 32, GCH_SMEM, st, (const float*)conv, (const float*)proj, ld, bcol,
+                              (const float*)abuf, (const float*)gbuf, state, T, f, nch, bnd));
+    M5_LAUNCH(sq_launch(gdp_scan_seq_kernel<4>, dim3(GH, GV / 8, nch), 32, 0, st, (const float*)conv, (const float*)proj, ld, dcol, bcol, state, T, out,
+                        ldo, (const float*)bnd, f, nch));
 }
 
 cudaError_t quench6k_m5_gdp_gated_norm(const float* o, int ldo, const float* z, int ldz, const float* w, float eps, int T,

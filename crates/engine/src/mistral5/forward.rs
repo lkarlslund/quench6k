@@ -526,6 +526,8 @@ pub struct Workspace {
     tiles: u64,
     /// The fused GDP scan's per-token scalars ([`m5::gdp_scan_fused`]).
     gk: u64,
+    /// The chunked GDP scan's workspace (long steps).
+    gch: u64,
     /// fc1 output: FP32 [chunk * KE, EH], or as MXFP8 codes [pairs, EH] then exponents [pairs, EH / 32].
     eh: u64,
     ey: u64,
@@ -654,6 +656,7 @@ impl Workspace {
             mxe: alloc(c * hidden.max(m5::AH * m5::AD).max(2 * d) / 32)?,
             tiles: alloc(m5::em_tiles_len(c * m5::KE) * 4)?,
             gk: alloc(c * m5::GH * m5::GK_ROW * F32)?,
+            gch: alloc(if c > GEMV_TOKENS && gdp_chunked_on() { m5::gdp_chunk_bytes(c) } else { 0 })?,
             eh: alloc(c * m5::KE * m5::EH * F32)?,
             ey: alloc(c * m5::KE * m5::LAT * F32)?,
             acc: alloc(c * m5::LAT * F32)?,
@@ -814,6 +817,13 @@ fn dump_gdp(s: &Stream, gdp_i: usize, g: &super::Gdp, proj: u64, ld: usize, t: u
         std::fs::write(&pp, v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())?;
     }
     Ok(())
+}
+
+/// Long steps' GDP recurrence by chunks (QUENCH6K_M5_GDP_CHUNKED=1; experimental: more precise over long ranges,
+/// slower so far).
+fn gdp_chunked_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("QUENCH6K_M5_GDP_CHUNKED").is_ok_and(|v| v == "1"))
 }
 
 fn w8a8_on() -> bool {
@@ -1443,7 +1453,9 @@ impl Model {
                             dump_gdp(s, gdp_i, g, proj, ld, seg.t)?;
                         }
                         op!(s, "gdp.conv", m5::gdp_conv_rec(s, proj, ld, seg.t, g.conv, conv, cv, rc, rld))?;
-                        if seg.t > GEMV_TOKENS && rs == 0 && gdp_fused_on() {
+                        if seg.t > GEMV_TOKENS && rs == 0 && mma_on() && gdp_chunked_on() {
+                            op!(s, "gdp.scan", m5::gdp_scan_chunked(s, cv, proj, ld, g.a_log, g.dt_bias, state, seg.t, o, m5::GZ, seg.st.pos, ws.gch))?;
+                        } else if seg.t > GEMV_TOKENS && rs == 0 && gdp_fused_on() {
                             op!(s, "gdp.scan", m5::gdp_scan_fused(s, cv, proj, ld, g.a_log, g.dt_bias, ws.gk, state, seg.t, o, m5::GZ))?;
                         } else {
                             op!(s, "gdp.scan", m5::gdp_scan_rec(s, cv, proj, ld, g.a_log, g.dt_bias, state, seg.t, o, m5::GZ, rs, rld))?;
