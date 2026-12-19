@@ -324,6 +324,16 @@ pub fn attention_part_bytes(k: usize) -> usize {
     ATT_PART_ROWS * AH * k * 4
 }
 
+/// Sparse MQA over the selected keys on the BF16 tensor cores (FP8 cache widened exactly, q and p split exactly into
+/// three BF16 terms, FP32 partials; the same function as [`attention`], another summation order).
+#[allow(clippy::too_many_arguments)]
+pub fn attention_tc(s: &Stream, proj: u64, ld: usize, kv: u64, kvs: u64, sel: u64, count: u64, k: usize, t: usize, out: u64, ldo: usize) -> Result<()> {
+    go!(
+        "m5_attention_tc",
+        ffi::quench6k_m5_attention(f(proj), n(ld), 0, b(kv), f(kvs), i(sel), i(count), n(k), n(t), fm(out), n(ldo), std::ptr::null_mut(), 0, 2, s.raw())
+    )
+}
+
 /// Sparse MQA over the selected keys; `part` (0: none) is the score buffer of [`attention_part_bytes`], which
 /// lets up to [`ATT_PART_ROWS`] rows take the decode kernels (scores in parallel, the same bits).
 #[allow(clippy::too_many_arguments)]

@@ -1439,6 +1439,239 @@ __global__ void __launch_bounds__(AT_THREADS) attention_tile_kernel(const float*
 // acc recurrences (one multiply and one FMA per key) stay sequential, one thread per output dim.
 // Part 1: the scores, block (row, 32 keys), one warp per head, lane mapping and butterfly as attention_kernel;
 // to sc [T, AH, k].
+// Long steps on the tensor cores (FP8 cache): one block per query row, warp w owns dims 64 w .. 64 w + 63 for both
+// products. Per tile of AM_K selected keys (ascending): each warp widens its K slice (E4M3 x the power-of-two scale:
+// exact in BF16) into shared memory, computes its partial scores Q . K^T with q split exactly into three BF16 terms
+// (m16n8k16 MMAs from zero per 16 dims, added to FP32), then widens its V slice (transposed). The four partials are
+// summed in warp order, the online softmax runs per head over the tile (running max, corr = exp(m - m'), p = exp(s -
+// m'), l = l corr + the tile's sum), and P, split into three BF16 terms, multiplies the V slices (FP32 partials per 16
+// keys). FP32 throughout (exact products); the order of the sums differs from attention_kernel's.
+constexpr int AM_K = 32, AM_KS = 72, AM_VS = 36, AM_SS = 36, AM_PS = 40;
+struct AmSmem {
+    __nv_bfloat16 buf[4][64 * AM_VS];  // per warp: K [AM_K keys][AM_KS] or V^T [64 dims][AM_VS]
+    float sp[4][AH][AM_SS];             // score partials per warp
+    __nv_bfloat16 ps[3][AH][AM_PS];     // P in three BF16 terms
+    float corr[AH], linv[AH];
+};
+static_assert(AM_K * AM_KS <= 64 * AM_VS, "K tile fits the buffer");
+
+SQ_DEVICE void split3_bf(float a, float b, uint32_t& h, uint32_t& m, uint32_t& l) {
+    const __nv_bfloat162 hv = __floats2bfloat162_rn(a, b);
+    const float2 hf = __bfloat1622float2(hv);
+    const float ra = a - hf.x, rb = b - hf.y;
+    const __nv_bfloat162 mv = __floats2bfloat162_rn(ra, rb);
+    const float2 mf = __bfloat1622float2(mv);
+    const __nv_bfloat162 lv = __floats2bfloat162_rn(ra - mf.x, rb - mf.y);
+    h = *reinterpret_cast<const uint32_t*>(&hv);
+    m = *reinterpret_cast<const uint32_t*>(&mv);
+    l = *reinterpret_cast<const uint32_t*>(&lv);
+}
+
+// Two E4M3 codes (low byte first) times a power-of-two scale, as a BF16 pair (exact).
+SQ_DEVICE uint32_t e4m3x2_bf(uint16_t c, float sc) {
+    const __half2_raw hr = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t)c, __NV_E4M3);
+    const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&hr));
+    const __nv_bfloat162 v = __floats2bfloat162_rn(f.x * sc, f.y * sc);
+    return *reinterpret_cast<const uint32_t*>(&v);
+}
+
+__global__ void __launch_bounds__(128, 3) attention_mma_kernel(const float* proj, int ld, int qcol, const uint8_t* kv, const float* kvs,
+                                                               const int* sel, const int* count, int k, float* out, int ldo) {
+    pdl_wait();
+    pdl_launch_dependents();
+    __shared__ __align__(16) AmSmem sm;
+    const int r = blockIdx.x, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g8 = lane >> 2, q = lane & 3;
+    const int n = __ldcg(count + r);
+    const int* idx = sel + (size_t)r * k;
+    // q (x 1/16, exact) for the warp's dims as A fragments, three terms: qa[k step][term][reg].
+    uint32_t qa[4][3][4];
+    {
+        const float* qb = proj + (size_t)r * ld + qcol;
+#pragma unroll
+        for (int ks = 0; ks < 4; ++ks) {
+            const int d = warp * 64 + ks * 16 + 2 * q;
+#pragma unroll
+            for (int f = 0; f < 4; ++f) {
+                const int h = g8 + (f & 1) * 8, dd = d + (f >> 1) * 8;
+                const float2 x = __ldcg(reinterpret_cast<const float2*>(qb + h * AD + dd));
+                split3_bf(x.x * 0.0625f, x.y * 0.0625f, qa[ks][0][f], qa[ks][1][f], qa[ks][2][f]);
+            }
+        }
+    }
+    // The lane fetches keys kp, kp + 1 of a tile, 32 dims (half hd) of the warp's 64, K and V.
+    const int kp = 2 * (lane & 15), hd = lane >> 4, grp = warp >> 1;
+    uint4 kraw[2][2], vraw[2][2];
+    float ksc[2], vsc[2];
+    auto fetch = [&](int t) {
+#pragma unroll
+        for (int e = 0; e < 2; ++e) {
+            const int i = t * AM_K + kp + e;
+            const bool ok = i < n;
+            const int sidx = ok ? __ldcg(idx + i) : 0;
+            const uint8_t* row = kv + (size_t)sidx * 2 * AD + warp * 64 + hd * 32;
+            const uint4 z = make_uint4(0, 0, 0, 0);
+            kraw[e][0] = ok ? *reinterpret_cast<const uint4*>(row) : z;
+            kraw[e][1] = ok ? *reinterpret_cast<const uint4*>(row + 16) : z;
+            vraw[e][0] = ok ? *reinterpret_cast<const uint4*>(row + AD) : z;
+            vraw[e][1] = ok ? *reinterpret_cast<const uint4*>(row + AD + 16) : z;
+            ksc[e] = ok ? kvs[(size_t)sidx * 4 + grp] : 0.0f;
+            vsc[e] = ok ? kvs[(size_t)sidx * 4 + 2 + grp] : 0.0f;
+        }
+    };
+    float o[8][4];
+#pragma unroll
+    for (int j = 0; j < 8; ++j)
+#pragma unroll
+        for (int v = 0; v < 4; ++v) o[j][v] = 0.0f;
+    float m_run = -INFINITY, l_run = 0.0f;  // threads: head tid >> 3
+    __nv_bfloat16* buf = sm.buf[warp];
+    const int ntiles = (n + AM_K - 1) / AM_K;
+    fetch(0);
+    for (int t = 0; t < ntiles; ++t) {
+        // K slice -> buf [key][AM_KS].
+#pragma unroll
+        for (int e = 0; e < 2; ++e) {
+            uint32_t w[16];
+#pragma unroll
+            for (int c = 0; c < 2; ++c) {
+                const uint32_t u[4] = {kraw[e][c].x, kraw[e][c].y, kraw[e][c].z, kraw[e][c].w};
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    w[c * 8 + 2 * i] = e4m3x2_bf((uint16_t)(u[i] & 0xffff), ksc[e]);
+                    w[c * 8 + 2 * i + 1] = e4m3x2_bf((uint16_t)(u[i] >> 16), ksc[e]);
+                }
+            }
+            uint4* dst = reinterpret_cast<uint4*>(buf + (kp + e) * AM_KS + hd * 32);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) dst[i] = make_uint4(w[4 * i], w[4 * i + 1], w[4 * i + 2], w[4 * i + 3]);
+        }
+        __syncwarp();
+        // Partial scores: 16 heads x 32 keys over the warp's 64 dims.
+        float sc[4][4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+#pragma unroll
+            for (int v = 0; v < 4; ++v) sc[j][v] = 0.0f;
+#pragma unroll
+        for (int ks = 0; ks < 4; ++ks)
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const __nv_bfloat16* br = buf + (j * 8 + g8) * AM_KS + ks * 16 + 2 * q;
+                const uint32_t b[2] = {*reinterpret_cast<const uint32_t*>(br), *reinterpret_cast<const uint32_t*>(br + 8)};
+                float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                mma_bf16(d, qa[ks][2], b);
+                mma_bf16(d, qa[ks][1], b);
+                mma_bf16(d, qa[ks][0], b);
+#pragma unroll
+                for (int v = 0; v < 4; ++v) sc[j][v] = __fadd_rn(sc[j][v], d[v]);
+            }
+        __syncwarp();
+        // V slice -> buf as V^T [dim][AM_VS] (key pairs packed).
+#pragma unroll
+        for (int c = 0; c < 2; ++c) {
+            const uint32_t u0[4] = {vraw[0][c].x, vraw[0][c].y, vraw[0][c].z, vraw[0][c].w};
+            const uint32_t u1[4] = {vraw[1][c].x, vraw[1][c].y, vraw[1][c].z, vraw[1][c].w};
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+#pragma unroll
+                for (int bb = 0; bb < 4; ++bb) {
+                    const int dim = hd * 32 + c * 16 + i * 4 + bb;
+                    const uint16_t pair = (uint16_t)(((u0[i] >> (8 * bb)) & 0xff) | (((u1[i] >> (8 * bb)) & 0xff) << 8));
+                    // (key kp, key kp + 1) of one dim: both codes share no scale, so widen each with its own.
+                    const __half2_raw hr = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t)pair, __NV_E4M3);
+                    const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&hr));
+                    const __nv_bfloat162 v = __floats2bfloat162_rn(f.x * vsc[0], f.y * vsc[1]);
+                    *reinterpret_cast<__nv_bfloat162*>(buf + dim * AM_VS + kp) = v;
+                }
+        }
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            *reinterpret_cast<float2*>(&sm.sp[warp][g8][j * 8 + 2 * q]) = make_float2(sc[j][0], sc[j][1]);
+            *reinterpret_cast<float2*>(&sm.sp[warp][g8 + 8][j * 8 + 2 * q]) = make_float2(sc[j][2], sc[j][3]);
+        }
+        if (t + 1 < ntiles) fetch(t + 1);
+        __syncthreads();
+        // Softmax over the tile: thread = (head tid >> 3, keys 4 (tid & 7) .. + 3).
+        {
+            const int h = tid >> 3, k0 = (tid & 7) * 4;
+            float sv[4], mx = -INFINITY;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int key = k0 + i;
+                const float v = ((sm.sp[0][h][key] + sm.sp[1][h][key]) + sm.sp[2][h][key]) + sm.sp[3][h][key];
+                sv[i] = t * AM_K + key < n ? v : -INFINITY;
+                mx = fmaxf(mx, sv[i]);
+            }
+#pragma unroll
+            for (int o2 = 1; o2 < 8; o2 <<= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o2));
+            const float mn = fmaxf(m_run, mx);
+            const float corr = expf(m_run - mn);
+            float pv[4], ps = 0.0f;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                pv[i] = expf(sv[i] - mn);
+                ps += pv[i];
+            }
+#pragma unroll
+            for (int o2 = 1; o2 < 8; o2 <<= 1) ps += __shfl_xor_sync(0xffffffffu, ps, o2);
+            l_run = fmaf(l_run, corr, ps);
+            m_run = mn;
+            uint32_t th[2], tm[2], tl[2];
+            split3_bf(pv[0], pv[1], th[0], tm[0], tl[0]);
+            split3_bf(pv[2], pv[3], th[1], tm[1], tl[1]);
+            *reinterpret_cast<uint2*>(&sm.ps[0][h][k0]) = make_uint2(th[0], th[1]);
+            *reinterpret_cast<uint2*>(&sm.ps[1][h][k0]) = make_uint2(tm[0], tm[1]);
+            *reinterpret_cast<uint2*>(&sm.ps[2][h][k0]) = make_uint2(tl[0], tl[1]);
+            if ((tid & 7) == 0) sm.corr[h] = corr;
+        }
+        __syncthreads();
+        // O = O corr + P . V over the warp's 64 dims.
+        {
+            const float c0 = sm.corr[g8], c1 = sm.corr[g8 + 8];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                o[j][0] *= c0;
+                o[j][1] *= c0;
+                o[j][2] *= c1;
+                o[j][3] *= c1;
+            }
+#pragma unroll
+            for (int ks = 0; ks < AM_K / 16; ++ks) {
+                uint32_t pa[3][4];
+#pragma unroll
+                for (int tm = 0; tm < 3; ++tm) {
+                    const __nv_bfloat16* pr = &sm.ps[tm][0][0];
+                    pa[tm][0] = *reinterpret_cast<const uint32_t*>(pr + g8 * AM_PS + ks * 16 + 2 * q);
+                    pa[tm][1] = *reinterpret_cast<const uint32_t*>(pr + (g8 + 8) * AM_PS + ks * 16 + 2 * q);
+                    pa[tm][2] = *reinterpret_cast<const uint32_t*>(pr + g8 * AM_PS + ks * 16 + 2 * q + 8);
+                    pa[tm][3] = *reinterpret_cast<const uint32_t*>(pr + (g8 + 8) * AM_PS + ks * 16 + 2 * q + 8);
+                }
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const __nv_bfloat16* br = buf + (j * 8 + g8) * AM_VS + ks * 16 + 2 * q;
+                    const uint32_t b[2] = {*reinterpret_cast<const uint32_t*>(br), *reinterpret_cast<const uint32_t*>(br + 8)};
+                    float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                    mma_bf16(d, pa[2], b);
+                    mma_bf16(d, pa[1], b);
+                    mma_bf16(d, pa[0], b);
+#pragma unroll
+                    for (int v = 0; v < 4; ++v) o[j][v] = __fadd_rn(o[j][v], d[v]);
+                }
+            }
+        }
+        __syncwarp();
+    }
+    if ((tid & 7) == 0) sm.linv[tid >> 3] = 1.0f / l_run;
+    __syncthreads();
+    const float i0 = sm.linv[g8], i1 = sm.linv[g8 + 8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const int d = warp * 64 + j * 8 + 2 * q;
+        *reinterpret_cast<float2*>(out + (size_t)r * ldo + g8 * AD + d) = make_float2(o[j][0] * i0, o[j][1] * i0);
+        *reinterpret_cast<float2*>(out + (size_t)r * ldo + (g8 + 8) * AD + d) = make_float2(o[j][2] * i1, o[j][3] * i1);
+    }
+}
+
 template <bool B16>
 __global__ void __launch_bounds__(512) attention_scores_kernel(const float* __restrict__ proj, int ld, int qcol,
                                                                 const uint8_t* __restrict__ kv, const float* __restrict__ kvs,
@@ -2631,8 +2864,13 @@ __global__ void mxfp4_decode_kernel(const uint8_t* __restrict__ wc, const uint8_
 
 template <bool B16>
 static cudaError_t attention_launch(const float* proj, int ld, int qcol, const uint8_t* kv, const float* kvs, const int* sel,
-                                    const int* count, int k, int T, float* out, int ldo, float* part, int part_rows, cudaStream_t st) {
+                                    const int* count, int k, int T, float* out, int ldo, float* part, int part_rows, bool tc, cudaStream_t st) {
     if (T == 0) return cudaSuccess;
+    // Long steps (tc): the FP8 cache on the tensor cores.
+    if constexpr (!B16) {
+        if (tc)
+            M5_LAUNCH(sq_launch(attention_mma_kernel, T, 128, 0, st, proj, ld, qcol, kv, kvs, sel, count, k, out, ldo));
+    }
     // Prefill (engine calls pass part): the tiled per-row kernel (the same bits as attention_kernel).
     if (part && T > part_rows) M5_LAUNCH(sq_launch(attention_tile_kernel<B16>, T, AT_THREADS, 0, st, proj, ld, qcol, kv, kvs, sel, count, k, out, ldo));
     if (part && T <= part_rows && k <= REC_KMAX) {
@@ -2829,8 +3067,9 @@ cudaError_t quench6k_m5_select(const float* scores, long lds, int pos0, const in
 // b16: BF16 KV rows without scales (the MTP layer's cache), else E4M3 rows with scales.
 cudaError_t quench6k_m5_attention(const float* proj, int ld, int qcol, const uint8_t* kv, const float* kvs, const int* sel,
                                   const int* count, int k, int T, float* out, int ldo, float* part, int part_rows, int b16, cudaStream_t st) {
-    return b16 ? attention_launch<true>(proj, ld, qcol, kv, kvs, sel, count, k, T, out, ldo, part, part_rows, st)
-               : attention_launch<false>(proj, ld, qcol, kv, kvs, sel, count, k, T, out, ldo, part, part_rows, st);
+    // b16 bit 0: the BF16 cache (MTP layer); bit 1: tensor cores (FP8 cache, long steps).
+    return (b16 & 1) ? attention_launch<true>(proj, ld, qcol, kv, kvs, sel, count, k, T, out, ldo, part, part_rows, false, st)
+                     : attention_launch<false>(proj, ld, qcol, kv, kvs, sel, count, k, T, out, ldo, part, part_rows, (b16 & 2) != 0, st);
 }
 
 cudaError_t quench6k_m5_write_read(float* S, int T, const float* ret, const float* wr, const float* u1, const float* u2, int ldu,

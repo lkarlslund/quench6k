@@ -14,14 +14,18 @@ Policy `--policy ref` (the reference as the bar: the engine against the precise 
 - per fixture, engine vs B: mean KL <= B-vs-fork KL x 1.1 (x 2 on fixtures with fewer than 256 completion
   positions), top-1 >= B-vs-fork top-1 less one position per 256 positions (at least one), and
   |NLL(engine) - NLL(B)| <= max(|NLL(fork) - NLL(B)|, 0.01);
-- with `--base DIR` (an earlier engine's scores), over all the fixtures given, position-weighted: engine-vs-B mean
-  KL <= the earlier engine's x (1 + --agg-margin, default 0.05), top-1 >= the earlier engine's - 0.001, and mean
-  |dNLL| <= max(the earlier engine's, the fork's);
+- with `--base DIR` (a base build's scores), over all the fixtures given: position-weighted engine-vs-B mean KL <=
+  the base's x (1 + --agg-margin, default 0.05); top-1 misses against B (positions whose top-1 differs, ties
+  excepted) <= the base's + 2 sqrt(the base's); position-weighted mean |dNLL| <= max(the base's, the fork's).
+  The base is a fixed build (for Mistral 5 the first deployed one), never the previous candidate: bounds that
+  moved with each accepted build would let small losses add up;
 - engine vs fork and the floor are printed but advisory.
 Why these bounds: builds of equal precision (the same formats; summation orders that differ, several of them more
 precise against FP64) move single fixtures far more than their totals. Measured over five such builds: long-100k
 (82 positions) engine-vs-B KL 1.05e-3 .. 2.58e-3, prose dNLL -0.001 .. +0.009, code (768 positions) top-1
-0.9883 .. 0.9922, while the position-weighted KL over all fourteen fixtures stayed within 2.03e-3 .. 2.13e-3. With
+0.9883 .. 0.9922, while the position-weighted KL over all fourteen fixtures stayed within 2.03e-3 .. 2.13e-3. The
+top-1 misses against B of two such builds (100 and 109) shared only 54 positions, with the same margins in B, so
+their count varies about as a Poisson count does (hence 2 sqrt). With
 the per-fixture bounds at the fork's own distances (x 1.1, one top-1 position below 256 positions, NLL x 1.5), each
 such build failed 0 to 2 fixtures at random; the per-fixture bounds now catch gross regressions and the aggregate
 checks carry the precision bar.
@@ -73,7 +77,7 @@ def main():
     ap.add_argument("--agg-margin", type=float, default=0.05)
     args = ap.parse_args()
     out, failed = {}, []
-    agg = dict.fromkeys(("kl", "top1", "dnll", "fork_dnll", "base_kl", "base_top1", "base_dnll"), 0.0)
+    agg = dict.fromkeys(("kl", "top1", "dnll", "fork_dnll", "base_kl", "base_dnll", "miss", "base_miss"), 0.0)
     agg["pos"] = 0
     hdr = (f"{'fixture':16s} {'pos':>5s} | {'eng-B top1':>10s} {'KL':>8s} | {'eng-fork top1':>13s} {'KL':>8s} | "
            f"{'B-fork top1':>11s} {'KL':>8s} | {'floor top1':>10s} {'KL':>8s} | {'dNLL':>7s} | verdict")
@@ -110,12 +114,13 @@ def main():
             agg["pos"] += w
             agg["kl"] += eb["mean_kl"] * w
             agg["top1"] += eb["top1_agree_ties"] * w
+            agg["miss"] += round((1 - eb["top1_agree_ties"]) * w)
             agg["dnll"] += abs(eb["nll_b"] - eb["nll_a"]) * w
             agg["fork_dnll"] += abs(bf["nll_b"] - bf["nll_a"]) * w
             if args.base:
                 be = comp(b, load(pathlib.Path(args.base) / f"{fx}{args.suffix}"))
                 agg["base_kl"] += be["mean_kl"] * w
-                agg["base_top1"] += be["top1_agree_ties"] * w
+                agg["base_miss"] += round((1 - be["top1_agree_ties"]) * w)
                 agg["base_dnll"] += abs(be["nll_b"] - be["nll_a"]) * w
         else:
             checks = {
@@ -141,12 +146,13 @@ def main():
     if args.policy == "ref" and agg["pos"]:
         n = agg["pos"]
         kl, t1, dn, fdn = agg["kl"] / n, agg["top1"] / n, agg["dnll"] / n, agg["fork_dnll"] / n
-        print(f"aggregate over {n} positions: eng-B KL {kl:.3e}, top-1 {t1:.4f}, mean |dNLL| {dn:.4f} (fork {fdn:.4f})")
+        print(f"aggregate over {n} positions: eng-B KL {kl:.3e}, top-1 {t1:.4f} ({agg['miss']:.0f} misses), mean |dNLL| {dn:.4f} (fork {fdn:.4f})")
         if args.base:
-            bk, bt, bd = agg["base_kl"] / n, agg["base_top1"] / n, agg["base_dnll"] / n
+            bk, bm, bd = agg["base_kl"] / n, agg["base_miss"], agg["base_dnll"] / n
+            lim = bm + 2 * math.sqrt(bm)
             aggs = {
                 f"KL <= {bk * (1 + args.agg_margin):.3e} (base {bk:.3e})": kl <= bk * (1 + args.agg_margin),
-                f"top-1 >= {bt - 0.001:.4f} (base {bt:.4f})": t1 >= bt - 0.001 - 1e-9,
+                f"top-1 misses <= {lim:.1f} (base {bm:.0f})": agg["miss"] <= lim,
                 f"mean |dNLL| <= {max(bd, fdn):.4f} (base {bd:.4f})": dn <= max(bd, fdn) + 1e-12,
             }
             for k, v in aggs.items():
