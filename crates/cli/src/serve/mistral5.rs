@@ -4,7 +4,8 @@
 //! ([`State::rewind`]). Steps of more than 64 rows and steps of at most 64 run on different kernels (each set's
 //! rows independent of how a sequence is split): when the part left after a reused prefix is 64 rows or fewer,
 //! it can differ in rounding from a cold prefill of the same prompt; both kernel sets pass the precision
-//! gate. The decoding sequences step together through [`Model::verify_batch`] (each
+//! gate. With the chunked GDP recurrence (`QUENCH6K_M5_GDP_CHUNKED=1`) a reused prefix keeps the bits only
+//! when it ends at a multiple of 16 positions. The decoding sequences step together through [`Model::verify_batch`] (each
 //! sequence's bits as alone) with the drafts of the checkpoint's MTP layer ([`Model::commit_batch`]: the GDP
 //! states keep the accepted rows; the layer drafts greedily and states each draft's probability, drafting
 //! stops once their product falls below a bound, and the scheduler's policy verifies as many as pay off).
