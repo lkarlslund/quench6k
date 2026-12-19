@@ -227,23 +227,34 @@ fn gdp_real_long() {
     let (w, a_log, dt_bias) = (&par[..m5::GCONV * 4], &par[m5::GCONV * 4..m5::GCONV * 4 + m5::GH], &par[m5::GCONV * 4 + m5::GH..]);
     let step: usize = std::env::var("QUENCH6K_M5_GDP_STEP").ok().and_then(|v| v.parse().ok()).unwrap_or(8192);
     let (dw, da, db) = (upload(&s, w), upload(&s, a_log), upload(&s, dt_bias));
-    let dp = upload(&s, &proj);
-    let state = zeroed(m5::GH * m5::GV * m5::GK * 4);
-    let conv_state = zeroed(3 * m5::GCONV * 4);
-    let conv = zeroed(step * m5::GCONV * 4);
-    let out = zeroed(t * m5::GZ * 4);
-    let mut at = 0;
-    while at < t {
-        let n = step.min(t - at);
-        let p = dp.addr() + (at * ld * 4) as u64;
-        m5::gdp_conv(&s, p, ld, n, dw.addr(), conv_state.addr(), conv.addr()).unwrap();
-        m5::gdp_scan(&s, conv.addr(), p, ld, da.addr(), db.addr(), state.addr(), n, out.addr() + (at * m5::GZ * 4) as u64, m5::GZ).unwrap();
-        at += n;
-    }
-    let got = s.download::<f32>(out.addr(), t * m5::GZ).unwrap();
+    let ws = zeroed(m5::gdp_chunk_bytes(step));
+    let scan = |chunked: bool| -> Vec<f32> {
+        let dp = upload(&s, &proj);
+        let state = zeroed(m5::GH * m5::GV * m5::GK * 4);
+        let conv_state = zeroed(3 * m5::GCONV * 4);
+        let conv = zeroed(step * m5::GCONV * 4);
+        let out = zeroed(t * m5::GZ * 4);
+        let mut at = 0;
+        while at < t {
+            let n = step.min(t - at);
+            let p = dp.addr() + (at * ld * 4) as u64;
+            m5::gdp_conv(&s, p, ld, n, dw.addr(), conv_state.addr(), conv.addr()).unwrap();
+            let o = out.addr() + (at * m5::GZ * 4) as u64;
+            if chunked {
+                m5::gdp_scan_chunked(&s, conv.addr(), p, ld, da.addr(), db.addr(), state.addr(), n, o, m5::GZ, at, ws.addr()).unwrap();
+            } else {
+                m5::gdp_scan(&s, conv.addr(), p, ld, da.addr(), db.addr(), state.addr(), n, o, m5::GZ).unwrap();
+            }
+            at += n;
+        }
+        s.download::<f32>(out.addr(), t * m5::GZ).unwrap()
+    };
+    let got = scan(false);
+    let chk = scan(true);
     let heads: Vec<usize> = (0..m5::GH).collect();
     let want = gdp_cpu_heads(&proj, t, w, a_log, dt_bias, &heads);
     let v = m5::GV;
+    let mut fails = Vec::new();
     for &hh in &heads {
         let mut mind = 1f64;
         let (mut run, mut best) = (0usize, 0usize);
@@ -257,19 +268,93 @@ fn gdp_real_long() {
         }
         let rms = ((0..t).flat_map(|tt| (0..v).map(move |vi| tt * m5::GZ + hh * v + vi)).map(|i| want[i] * want[i]).sum::<f64>() / (t * v) as f64).sqrt();
         let band = 4096.min(t);
-        let errs: Vec<String> = (0..t.div_ceil(band))
-            .map(|b| {
-                let mut e = 0f64;
-                for tt in b * band..((b + 1) * band).min(t) {
-                    for vi in 0..v {
-                        let i = tt * m5::GZ + hh * v + vi;
-                        e = e.max((got[i] as f64 - want[i]).abs());
+        // Per band: (worst, RMS) error / output RMS of the sequential and the chunked scan.
+        let stats = |o: &[f32]| -> Vec<(f64, f64)> {
+            (0..t.div_ceil(band))
+                .map(|b| {
+                    let (mut e, mut e2, mut n) = (0f64, 0f64, 0usize);
+                    for tt in b * band..((b + 1) * band).min(t) {
+                        for vi in 0..v {
+                            let i = tt * m5::GZ + hh * v + vi;
+                            let d = (o[i] as f64 - want[i]).abs();
+                            e = e.max(d);
+                            e2 += d * d;
+                            n += 1;
+                        }
                     }
-                }
-                format!("{:.1e}", e / rms.max(1e-30))
-            })
-            .collect();
-        println!("head {hh:2}: min decay {mind:.2e}, longest run > 0.999: {best:5}, out RMS {rms:.2e}; worst error / RMS per {band}: {}", errs.join(" "));
+                    (e / rms.max(1e-30), (e2 / n as f64).sqrt() / rms.max(1e-30))
+                })
+                .collect()
+        };
+        let (a, b) = (stats(&got), stats(&chk));
+        let fmt = |x: &[(f64, f64)], k: usize| x.iter().map(|p| format!("{:.1e}", if k == 0 { p.0 } else { p.1 })).collect::<Vec<_>>().join(" ");
+        println!("head {hh:2}: min decay {mind:.2e}, longest run > 0.999: {best:5}, out RMS {rms:.2e}; per {band}, error / RMS:");
+        println!("    sequential worst {}  RMS {}", fmt(&a, 0), fmt(&a, 1));
+        println!("    chunked    worst {}  RMS {}", fmt(&b, 0), fmt(&b, 1));
+        for (i, (x, y)) in a.iter().zip(&b).enumerate() {
+            if y.0 > x.0 * 1.25 || y.1 > x.1 * 1.05 {
+                fails.push(format!("head {hh} band {i}: worst {:.2e} vs {:.2e}, RMS {:.2e} vs {:.2e}", y.0, x.0, y.1, x.1));
+            }
+        }
+    }
+    println!("chunked vs sequential (worst <= 1.25x, RMS <= 1.05x per head and band): {}", if fails.is_empty() { "PASS".to_string() } else { format!("FAIL\n  {}", fails.join("\n  ")) });
+}
+
+/// The chunked GDP scan of long steps against FP64 (no less precise than the sequential kernel), at several
+/// alignments of the step, and the same bits for any split at absolute multiples of 16 positions.
+#[test]
+fn gdp_chunked_matches_cpu() {
+    quench6k_cuda::set_device(0).unwrap();
+    let s = Stream::new().unwrap();
+    let mut rng = Rng(0x2468_ace0_1357_9bdf);
+    let t = 400;
+    let ld = m5::G_PROJ;
+    let proj: Vec<f32> = rng.vec(t * ld).iter().map(|x| x * 2.0).collect();
+    let w: Vec<f32> = rng.vec(m5::GCONV * 4).iter().map(|x| x * 0.8).collect();
+    // Decays from very fast to none: a_log from -9 (slow) to 2 (fast) across heads.
+    let a_log: Vec<f32> = (0..m5::GH).map(|h| -9.0 + 11.0 * h as f32 / (m5::GH - 1) as f32).collect();
+    let dt_bias: Vec<f32> = rng.vec(m5::GH);
+    let want = gdp_cpu(&proj, t, &w, &a_log, &dt_bias);
+    let (dw, da, db) = (upload(&s, &w), upload(&s, &a_log), upload(&s, &dt_bias));
+    let ws = zeroed(m5::gdp_chunk_bytes(t));
+    // pieces: (rows, chunked); pos0: the first row's absolute position.
+    let run = |pos0: usize, pieces: &[(usize, bool)]| -> Vec<f32> {
+        let dp = upload(&s, &proj);
+        let state = zeroed(m5::GH * m5::GV * m5::GK * 4);
+        let conv_state = zeroed(3 * m5::GCONV * 4);
+        let conv = zeroed(t * m5::GCONV * 4);
+        let out = zeroed(t * m5::GZ * 4);
+        let mut at = 0;
+        for &(n, chunked) in pieces {
+            let p = dp.addr() + (at * ld * 4) as u64;
+            m5::gdp_conv(&s, p, ld, n, dw.addr(), conv_state.addr(), conv.addr()).unwrap();
+            let o = out.addr() + (at * m5::GZ * 4) as u64;
+            if chunked {
+                m5::gdp_scan_chunked(&s, conv.addr(), p, ld, da.addr(), db.addr(), state.addr(), n, o, m5::GZ, pos0 + at, ws.addr()).unwrap();
+            } else {
+                m5::gdp_scan(&s, conv.addr(), p, ld, da.addr(), db.addr(), state.addr(), n, o, m5::GZ).unwrap();
+            }
+            at += n;
+        }
+        s.download::<f32>(out.addr(), t * m5::GZ).unwrap()
+    };
+    let err = |got: &[f32]| -> (f64, f64) {
+        let rms = (want.iter().map(|x| x * x).sum::<f64>() / want.len() as f64).sqrt();
+        let worst = got.iter().zip(&want).fold(0f64, |m, (&g, &w)| m.max((g as f64 - w).abs()));
+        let mean = got.iter().zip(&want).map(|(&g, &w)| (g as f64 - w).powi(2)).sum::<f64>() / want.len() as f64;
+        (worst / rms, mean.sqrt() / rms)
+    };
+    let seq = run(0, &[(t, false)]);
+    let (ws_, rs_) = err(&seq);
+    for pos0 in [0usize, 5, 16, 31] {
+        let whole = run(pos0, &[(t, true)]);
+        let (wc, rc) = err(&whole);
+        println!("pos0 {pos0}: chunked worst {wc:.2e} RMS {rc:.2e}; sequential worst {ws_:.2e} RMS {rs_:.2e}");
+        assert!(wc <= ws_ * 1.5 && rc <= rs_ * 1.25, "chunked scan less precise at pos0 {pos0}");
+        // Splits at absolute multiples of 16: the same bits.
+        let cut = 96 + (16 - pos0 % 16) % 16;
+        let pieces = run(pos0, &[(cut, true), (t - cut, true)]);
+        assert!(pieces.iter().zip(&whole).all(|(a, b)| a.to_bits() == b.to_bits()), "pos0 {pos0}: split at {cut} changes the bits");
     }
 }
 
