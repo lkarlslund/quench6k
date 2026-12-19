@@ -788,6 +788,34 @@ fn dump_att(s: &Stream, p: &Part, ws: &Workspace, ld: usize, topk: usize) -> Res
     Ok(())
 }
 
+/// QUENCH6K_M5_DUMP_GDP=PREFIX (tests of the GDP recurrence on real inputs): appends each single-sequence step's
+/// projection rows [t, G_PROJ] FP32 of GDP layer QUENCH6K_M5_DUMP_GDP_LAYER (default 0) to PREFIX.proj, and writes
+/// the layer's conv weights [GCONV, 4], a_log [GH] and dt_bias [GH] (FP32) to PREFIX.params once.
+fn dump_gdp(s: &Stream, gdp_i: usize, g: &super::Gdp, proj: u64, ld: usize, t: usize) -> Result<()> {
+    use std::io::Write;
+    static CFG: std::sync::OnceLock<Option<(String, usize)>> = std::sync::OnceLock::new();
+    let cfg = CFG.get_or_init(|| {
+        let p = std::env::var("QUENCH6K_M5_DUMP_GDP").ok()?;
+        Some((p, std::env::var("QUENCH6K_M5_DUMP_GDP_LAYER").ok().and_then(|v| v.parse().ok()).unwrap_or(0)))
+    });
+    let Some((prefix, layer)) = cfg else { return Ok(()) };
+    if gdp_i != *layer {
+        return Ok(());
+    }
+    s.synchronize()?;
+    let rows: Vec<f32> = s.download(proj, t * ld)?;
+    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(format!("{prefix}.proj"))?;
+    f.write_all(&rows.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())?;
+    let pp = format!("{prefix}.params");
+    if !std::path::Path::new(&pp).exists() {
+        let mut v: Vec<f32> = s.download(g.conv, m5::GCONV * 4)?;
+        v.extend(s.download::<f32>(g.a_log, m5::GH)?);
+        v.extend(s.download::<f32>(g.dt_bias, m5::GH)?);
+        std::fs::write(&pp, v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())?;
+    }
+    Ok(())
+}
+
 fn w8a8_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("QUENCH6K_M5_W8A8").is_ok_and(|v| v == "1"))
@@ -1419,6 +1447,9 @@ impl Model {
                             (0, 0)
                         };
                         let (proj, cv, o) = (ws.proj + at(seg.row0, ld), ws.conv + at(seg.row0, m5::GCONV), ws.o + at(seg.row0, m5::GZ));
+                        if segs.len() == 1 {
+                            dump_gdp(s, gdp_i, g, proj, ld, seg.t)?;
+                        }
                         op!(s, "gdp.conv", m5::gdp_conv_rec(s, proj, ld, seg.t, g.conv, conv, cv, rc, rld))?;
                         if seg.t > GEMV_TOKENS && rs == 0 && gdp_fused_on() {
                             op!(s, "gdp.scan", m5::gdp_scan_fused(s, cv, proj, ld, g.a_log, g.dt_bias, ws.gk, state, seg.t, o, m5::GZ))?;

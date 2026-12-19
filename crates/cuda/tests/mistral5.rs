@@ -139,6 +139,140 @@ fn gdp_cpu(proj: &[f32], t: usize, w: &[f32], a_log: &[f32], dt_bias: &[f32]) ->
     out
 }
 
+/// FP64 GDP outputs [t, GH GV] of the heads `heads` only (zeros elsewhere), one thread per head; as gdp_cpu.
+fn gdp_cpu_heads(proj: &[f32], t: usize, w: &[f32], a_log: &[f32], dt_bias: &[f32], heads: &[usize]) -> Vec<f64> {
+    let (ld, h, kk, v, nh) = (m5::G_PROJ, m5::GH, m5::GK, m5::GV, m5::GNH);
+    let outs: Vec<(usize, Vec<f64>)> = std::thread::scope(|sc| {
+        let hs: Vec<_> = heads
+            .iter()
+            .map(|&hh| {
+                sc.spawn(move || {
+                    // This head's conv channels: q, then its nh keys, then its nh values.
+                    let mut chans: Vec<usize> = (hh * kk..(hh + 1) * kk).collect();
+                    chans.extend(m5::GQ + hh * nh * kk..m5::GQ + (hh + 1) * nh * kk);
+                    chans.extend(m5::GQ + m5::GKW + hh * nh * v..m5::GQ + m5::GKW + (hh + 1) * nh * v);
+                    let conv = |tt: usize, ch: usize| -> f64 {
+                        let mut y = 0f64;
+                        for j in 0..4 {
+                            let src = tt as isize + j as isize - 3;
+                            if src >= 0 {
+                                y += w[ch * 4 + j] as f64 * proj[src as usize * ld + ch] as f64;
+                            }
+                        }
+                        y / (1.0 + (-y).exp())
+                    };
+                    let norm = |x: Vec<f64>| {
+                        let ss: f64 = x.iter().map(|a| a * a).sum();
+                        x.iter().map(|a| a / (ss + 1e-6).sqrt()).collect::<Vec<f64>>()
+                    };
+                    let mut st = vec![0f64; v * kk];
+                    let mut out = vec![0f64; t * v];
+                    for tt in 0..t {
+                        let row: Vec<f64> = chans.iter().map(|&ch| conv(tt, ch)).collect();
+                        let q = norm(row[..kk].to_vec());
+                        let x = proj[tt * ld + m5::G_DECAY_COL + hh] as f64 + dt_bias[hh] as f64;
+                        let sp = if x > 20.0 { x } else { x.exp().ln_1p() };
+                        let eg = (-(a_log[hh] as f64).exp() * sp).exp();
+                        st.iter_mut().for_each(|a| *a *= eg);
+                        for j in 0..nh {
+                            let kj = norm(row[kk + j * kk..kk + (j + 1) * kk].to_vec());
+                            let vj = &row[kk + nh * kk + j * v..kk + nh * kk + (j + 1) * v];
+                            let b = 1.0 / (1.0 + (-(proj[tt * ld + m5::G_BETA_COL + hh * nh + j] as f64)).exp());
+                            for vi in 0..v {
+                                let d: f64 = (0..kk).map(|i| st[vi * kk + i] * kj[i]).sum();
+                                let delta = b * (vj[vi] - d);
+                                for i in 0..kk {
+                                    st[vi * kk + i] += delta * kj[i];
+                                }
+                            }
+                        }
+                        for vi in 0..v {
+                            let o: f64 = (0..kk).map(|i| st[vi * kk + i] * q[i]).sum();
+                            out[tt * v + vi] = o / (kk as f64).sqrt();
+                        }
+                    }
+                    (hh, out)
+                })
+            })
+            .collect();
+        hs.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    let mut out = vec![0f64; t * h * v];
+    for (hh, o) in outs {
+        for tt in 0..t {
+            out[tt * h * v + hh * v..tt * h * v + (hh + 1) * v].copy_from_slice(&o[tt * v..(tt + 1) * v]);
+        }
+    }
+    out
+}
+
+/// The long-step GDP kernels against FP64 on real projection rows dumped by the engine (QUENCH6K_M5_DUMP_GDP):
+/// QUENCH6K_M5_GDP_DUMP=PREFIX (PREFIX.proj, PREFIX.params), at most QUENCH6K_M5_GDP_T tokens, steps of
+/// QUENCH6K_M5_GDP_STEP (default 8192); the error of each band of positions relative to the outputs' RMS, and
+/// the decays seen (per head: smallest per-token decay, longest run of decays above 0.999).
+#[test]
+#[ignore]
+fn gdp_real_long() {
+    quench6k_cuda::set_device(0).unwrap();
+    let s = Stream::new().unwrap();
+    let prefix = std::env::var("QUENCH6K_M5_GDP_DUMP").expect("QUENCH6K_M5_GDP_DUMP");
+    let f32s = |b: &[u8]| b.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect::<Vec<_>>();
+    let ld = m5::G_PROJ;
+    let raw = std::fs::read(format!("{prefix}.proj")).unwrap();
+    let cap: usize = std::env::var("QUENCH6K_M5_GDP_T").ok().and_then(|v| v.parse().ok()).unwrap_or(usize::MAX);
+    let t = (raw.len() / (ld * 4)).min(cap);
+    let proj = f32s(&raw[..t * ld * 4]);
+    drop(raw);
+    let par = f32s(&std::fs::read(format!("{prefix}.params")).unwrap());
+    let (w, a_log, dt_bias) = (&par[..m5::GCONV * 4], &par[m5::GCONV * 4..m5::GCONV * 4 + m5::GH], &par[m5::GCONV * 4 + m5::GH..]);
+    let step: usize = std::env::var("QUENCH6K_M5_GDP_STEP").ok().and_then(|v| v.parse().ok()).unwrap_or(8192);
+    let (dw, da, db) = (upload(&s, w), upload(&s, a_log), upload(&s, dt_bias));
+    let dp = upload(&s, &proj);
+    let state = zeroed(m5::GH * m5::GV * m5::GK * 4);
+    let conv_state = zeroed(3 * m5::GCONV * 4);
+    let conv = zeroed(step * m5::GCONV * 4);
+    let out = zeroed(t * m5::GZ * 4);
+    let mut at = 0;
+    while at < t {
+        let n = step.min(t - at);
+        let p = dp.addr() + (at * ld * 4) as u64;
+        m5::gdp_conv(&s, p, ld, n, dw.addr(), conv_state.addr(), conv.addr()).unwrap();
+        m5::gdp_scan(&s, conv.addr(), p, ld, da.addr(), db.addr(), state.addr(), n, out.addr() + (at * m5::GZ * 4) as u64, m5::GZ).unwrap();
+        at += n;
+    }
+    let got = s.download::<f32>(out.addr(), t * m5::GZ).unwrap();
+    let heads: Vec<usize> = (0..m5::GH).collect();
+    let want = gdp_cpu_heads(&proj, t, w, a_log, dt_bias, &heads);
+    let v = m5::GV;
+    for &hh in &heads {
+        let mut mind = 1f64;
+        let (mut run, mut best) = (0usize, 0usize);
+        for tt in 0..t {
+            let x = proj[tt * ld + m5::G_DECAY_COL + hh] as f64 + dt_bias[hh] as f64;
+            let sp = if x > 20.0 { x } else { x.exp().ln_1p() };
+            let eg = (-(a_log[hh] as f64).exp() * sp).exp();
+            mind = mind.min(eg);
+            run = if eg > 0.999 { run + 1 } else { 0 };
+            best = best.max(run);
+        }
+        let rms = ((0..t).flat_map(|tt| (0..v).map(move |vi| tt * m5::GZ + hh * v + vi)).map(|i| want[i] * want[i]).sum::<f64>() / (t * v) as f64).sqrt();
+        let band = 4096.min(t);
+        let errs: Vec<String> = (0..t.div_ceil(band))
+            .map(|b| {
+                let mut e = 0f64;
+                for tt in b * band..((b + 1) * band).min(t) {
+                    for vi in 0..v {
+                        let i = tt * m5::GZ + hh * v + vi;
+                        e = e.max((got[i] as f64 - want[i]).abs());
+                    }
+                }
+                format!("{:.1e}", e / rms.max(1e-30))
+            })
+            .collect();
+        println!("head {hh:2}: min decay {mind:.2e}, longest run > 0.999: {best:5}, out RMS {rms:.2e}; worst error / RMS per {band}: {}", errs.join(" "));
+    }
+}
+
 #[test]
 fn gdp_matches_cpu_and_is_chunk_invariant() {
     quench6k_cuda::set_device(0).unwrap();
