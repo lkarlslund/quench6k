@@ -107,8 +107,9 @@ impl<'m> SlotEngine for Engine<'m> {
         Drafting {
             kind: if self.drafts > 0 { Drafter::Conf } else { Drafter::None },
             drafts: self.drafts,
-            // A one-token step about 7 ms, each further verified row about 0.4 ms, a draft pass about 1.3 ms.
-            costs: (0.0070, 0.0004, 0.0013),
+            // A one-token step about 7 ms, each further verified row about 0.4 ms, a draft pass about 0.4 ms
+            // with the draft head (1.3 ms with the full head).
+            costs: (0.0070, 0.0004, if self.model.draft.is_empty() { 0.0013 } else { 0.0004 }),
             lookup: false,
         }
     }

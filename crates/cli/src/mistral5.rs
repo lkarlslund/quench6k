@@ -180,6 +180,13 @@ pub enum Mistral5Cmd {
         /// Draft another token only while the product of the drafts' stated probabilities is at least this.
         #[arg(long, default_value_t = 0.0)]
         stop_conf: f32,
+        /// Heads to draft with at each width, in turn: `draft` (the draft head QUENCH6K_M5_DRAFT_HEAD and
+        /// QUENCH6K_M5_DRAFT_VOCAB set up; `draftN` the Nth when it lists several) and `full` (the model's head).
+        #[arg(long, value_delimiter = ',', default_values_t = [String::from("draft")])]
+        heads: Vec<String>,
+        /// Write each prompt's plain completion (token ids, JSON) to DIR/NAME.json.
+        #[arg(long)]
+        save: Option<PathBuf>,
     },
 }
 
@@ -226,12 +233,18 @@ pub fn run(cmd: Mistral5Cmd) -> Result<()> {
             ensure!(all, "batched steps changed the output");
             Ok(())
         }
-        Mistral5Cmd::MtpCheck { model, fixture, ids_file, n, chunk, stop, widths, reps, temperature, seed, stop_conf } => {
+        Mistral5Cmd::MtpCheck { model, fixture, ids_file, n, chunk, stop, widths, reps, temperature, seed, stop_conf, heads, save } => {
             let prompts = prompt_list(&fixture, &ids_file)?;
             ensure!(widths.iter().all(|&w| (1..=MAX_DRAFTS).contains(&w)), "widths 1 to {MAX_DRAFTS}");
             let (m, s) = load(&model)?;
+            for h in &heads {
+                ensure!(h == "full" || head_index(h).is_some_and(|i| i < m.draft.len()), "--heads {h}: draft, draft0 .. draft{}, or full", m.draft.len().saturating_sub(1));
+            }
+            for (i, d) in m.draft.iter().enumerate() {
+                println!("draft{i}: {} rows, {:?}", d.rows, d.format);
+            }
             let sample = (temperature > 0.0).then_some((temperature, seed));
-            let same = mtp_check(&m, &s, &model, &prompts, n, chunk, &stop, &widths, reps, sample, stop_conf)?;
+            let same = mtp_check(&m, &s, &model, &prompts, n, chunk, &stop, &widths, reps, sample, stop_conf, &heads, save.as_deref())?;
             println!("{}", if same { "mtp-check: all identical" } else { "mtp-check: DIFFERENCES" });
             ensure!(same, "speculative decoding changed the output");
             Ok(())
@@ -944,10 +957,16 @@ fn batch_check(model: &Model, s: &quench6k_cuda::Stream, dir: &Path, prompts: &[
     Ok(same)
 }
 
+/// The draft head index of `--heads` NAME: `draft` 0, `draftN` N (None: not a draft head).
+fn head_index(name: &str) -> Option<usize> {
+    let rest = name.strip_prefix("draft")?;
+    if rest.is_empty() { Some(0) } else { rest.parse().ok() }
+}
+
 /// Plain greedy decode and speculative decode at each width from one prefill per prompt: the tokens must be the
 /// same; prints acceptance and decode speed (each decode `reps` times, the last timed).
 #[allow(clippy::too_many_arguments)]
-fn mtp_check(model: &Model, s: &quench6k_cuda::Stream, dir: &Path, prompts: &[Prompt], n: usize, chunk: usize, stop: &[i32], widths: &[usize], reps: usize, sample: Option<(f32, u64)>, stop_conf: f32) -> Result<bool> {
+fn mtp_check(model: &Model, s: &quench6k_cuda::Stream, dir: &Path, prompts: &[Prompt], n: usize, chunk: usize, stop: &[i32], widths: &[usize], reps: usize, sample: Option<(f32, u64)>, stop_conf: f32, heads: &[String], save: Option<&Path>) -> Result<bool> {
     let mut all_same = true;
     let mut vision: Option<Vision> = None;
     for (name, prompt, fixture) in prompts {
@@ -980,7 +999,9 @@ fn mtp_check(model: &Model, s: &quench6k_cuda::Stream, dir: &Path, prompts: &[Pr
         println!("{name}: prompt {} tokens, prefill {:.1}s", prompt.len(), t0.elapsed().as_secs_f64());
         let saved = st.save(s)?;
         let mut plain = Vec::new();
-        for (wi, &w) in std::iter::once(&0).chain(widths).enumerate() {
+        let runs = std::iter::once((0, "draft")).chain(widths.iter().flat_map(|&w| heads.iter().map(move |h| (w, h.as_str()))));
+        for (wi, (w, head)) in runs.enumerate() {
+            model.draft_sel.store(head_index(head).unwrap_or(usize::MAX), std::sync::atomic::Ordering::Relaxed);
             let mut secs = 0.0;
             let mut out = Vec::new();
             let mut stats = MtpStats::default();
@@ -998,6 +1019,10 @@ fn mtp_check(model: &Model, s: &quench6k_cuda::Stream, dir: &Path, prompts: &[Pr
             let tps = (out.len() - 1) as f64 / secs.max(1e-9);
             if wi == 0 {
                 println!("  plain: {} tokens, {tps:.1} tok/s", out.len());
+                if let Some(dir) = save {
+                    std::fs::create_dir_all(dir)?;
+                    std::fs::write(dir.join(format!("{name}.json")), serde_json::to_string(&out)?)?;
+                }
                 plain = out;
                 continue;
             }
@@ -1009,8 +1034,10 @@ fn mtp_check(model: &Model, s: &quench6k_cuda::Stream, dir: &Path, prompts: &[Pr
                 let i = out.iter().zip(&plain).take_while(|(a, b)| a == b).count();
                 format!("DIFFER at {i} ({} vs {} tokens)", out.len(), plain.len())
             };
-            println!("  {}; {tps:.1} tok/s; {verdict}", stats.line(w, out.len() - 1));
+            let label = if heads.len() > 1 { format!(" [{head}]") } else { String::new() };
+            println!("  {}; {tps:.1} tok/s; {verdict}{label}", stats.line(w, out.len() - 1));
         }
+        model.draft_sel.store(0, std::sync::atomic::Ordering::Relaxed);
     }
     Ok(all_same)
 }

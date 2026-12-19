@@ -313,6 +313,17 @@ stated probabilities multiply to less than `QUENCH6K_M5_STOP_CONF` (default 0.7)
 does not load the layer. Verification steps keep each row's GDP states as records and commit the
 accepted rows, so drafted output is token-identical to plain greedy output.
 
+Drafts come from a draft head of their own: the head's rows for the 65536 most frequent token ids (every
+special id, then ids ranked by their frequency in public code, documentation, JSON, English and Danish text
+and generated chat text; `tools/mistral5_draft_vocab.py` writes the list), quantized to MXFP8 at load
+(about 0.19 GiB). A draft pass then reads about 0.2 GB for the head instead of 1.6 GB; a draft is always one
+of those tokens, and its stated probability is the softmax over them. Verification always uses the full
+head, so the draft head changes only how many drafts are accepted, never the output. One request alone
+decodes 12-19% faster with it than with drafts from the full head (16% on average over nine
+fixtures), at about the same acceptance.
+`QUENCH6K_M5_DRAFT_HEAD=full` drafts with the full head (no copy), `bf16` keeps the rows BF16;
+`QUENCH6K_M5_DRAFT_VOCAB` sets the rows (a multiple of 8192 up to 65536, or `all`).
+
 Formats and precision: the routed experts stay MXFP4 as stored and run W4A8 (MXFP8 activations with the
 scale rounded up, the fc1 output rounded to BF16 before the clamp, as served); the FP8 projections are
 quantized at load from their BF16 masters with the checkpoint's scales (exact in BF16) and kept as BF16;
@@ -918,6 +929,8 @@ the inspector's edits.
 | `QUENCH6K_M5_DRAFTS=N` | Mistral 5 server: most MTP drafts per pass (default 2, at most 3) |
 | `QUENCH6K_M5_STOP_CONF=P` | Mistral 5: no further draft once the drafts' stated probabilities multiply below P (default 0.7) |
 | `QUENCH6K_M5_MTP=0` | Mistral 5: do not load the MTP layer (no drafts) |
+| `QUENCH6K_M5_DRAFT_HEAD=full\|bf16\|mx` | Mistral 5: the head MTP drafts use: the full head, or a copy of the draft vocabulary's rows in BF16 or MXFP8 (default `mx`; drafted output is the same either way) |
+| `QUENCH6K_M5_DRAFT_VOCAB=N\|all` | Mistral 5: rows of the draft head: the N most frequent token ids (a multiple of 8192 up to 65536; default 65536) or every token |
 | `QUENCH6K_M5_ACT=bf16`, `QUENCH6K_M5_HEAD=bf16` | Mistral 5: projection inputs (the head's) rounded to BF16 instead of split into hi + lo |
 | `QUENCH6K_M5_GRAPHS=0` | Mistral 5: run single-sequence steps and MTP passes eagerly instead of as CUDA graphs |
 | `QUENCH6K_M5_FUSE=0`, `QUENCH6K_M5_OVERLAP=0`, `QUENCH6K_M5_GDP_SEQ=0`, `QUENCH6K_M5_IS_ROWS=0`, `QUENCH6K_M5_SEL_CLUSTER=0` | Mistral 5 A/B timing: separate kernels instead of the fused ones, the shared expert in line, other kernel shapes (the same bits) |
