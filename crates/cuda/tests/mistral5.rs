@@ -857,14 +857,14 @@ fn moe_plan_matches_cpu() {
     }
 }
 
-/// The token-tiled router (many tokens) gives the bits of the per-token one (few tokens).
+/// The token-tiled router (32 to 64 tokens) gives the bits of the per-token one (few tokens).
 #[test]
 fn router_tiled_matches_per_token() {
     quench6k_cuda::set_device(0).unwrap();
     let s = Stream::new().unwrap();
     let mut rng = Rng(0x7777_1111_2222_3333);
     let (ne, ke, d) = (m5::NE, m5::KE, 3072usize);
-    let t = 100usize;
+    let t = 64usize;
     let ldu = d + 64;
     let u: Vec<f32> = rng.vec(t * ldu);
     let gate: Vec<u16> = (0..ne * d).map(|_| half_bits(rng.next() * 0.05)).collect();
@@ -881,7 +881,7 @@ fn router_tiled_matches_per_token() {
         (s.download::<i32>(ids.addr(), t * ke).unwrap(), s.download::<u32>(wts.addr(), t * ke).unwrap())
     };
     let whole = run(&[t]);
-    let pieces = run(&[1, 30, 2, 31, 36]);
+    let pieces = run(&[1, 30, 2, 31]);
     assert_eq!(whole.0, pieces.0, "ids");
     assert_eq!(whole.1, pieces.1, "weights");
 }
@@ -1332,4 +1332,636 @@ fn mtp_kernels_match_cpu_and_decode() {
     m5::add3(&s, da_.addr(), db_.addr(), 0, o.addr(), cnt).unwrap();
     let got = s.download::<f32>(o.addr(), cnt).unwrap();
     assert!((0..cnt).all(|i| got[i].to_bits() == (a[i] + b[i]).to_bits()), "add (no c)");
+}
+
+/// MXFP8 codes + exponents (mx8q) stand for the values of mxfp8_rows, bit for bit.
+#[test]
+fn mx8q_matches_mxfp8_rows() {
+    quench6k_cuda::set_device(0).unwrap();
+    let s = Stream::new().unwrap();
+    let mut rng = Rng(0x7a7a_0101_cafe_f00d);
+    let (rows, n, ld) = (77usize, 768usize, 800usize);
+    let mut x: Vec<f32> = (0..rows * ld).map(|_| rng.next() * 2f32.powi((rng.next() * 20.0) as i32)).collect();
+    for v in &mut x[3 * ld..3 * ld + 32] {
+        *v = 0.0; // an all-zero group
+    }
+    x[5 * ld + 40] = 1e30;
+    x[6 * ld + 70] = 1e-40; // subnormal
+    let dx = upload(&s, &x);
+    let (want, codes, exps) = (zeroed(rows * n * 4), zeroed(rows * n), zeroed(rows * n / 32));
+    m5::mxfp8_rows(&s, dx.addr(), ld, rows, n, want.addr(), n).unwrap();
+    m5::mx8q(&s, dx.addr(), ld, rows, n, codes.addr(), n, exps.addr(), n / 32).unwrap();
+    let want = s.download::<f32>(want.addr(), rows * n).unwrap();
+    let c = s.download::<u8>(codes.addr(), rows * n).unwrap();
+    let e = s.download::<u8>(exps.addr(), rows * n / 32).unwrap();
+    for i in 0..rows * n {
+        let v = e4m3(c[i]) as f64 * 2f64.powi(e[i / 32] as i32 - 127);
+        assert_eq!((v as f32).to_bits(), want[i].to_bits(), "element {i}: {v} vs {}", want[i]);
+    }
+}
+
+/// Random MXFP4 weights for `used` experts of a stacked [NE, n, k] matrix (others zero), scales from `lo`.
+fn mxfp4_experts(used: &std::collections::BTreeSet<usize>, n: usize, k: usize, lo: u8, seed: u32) -> (Vec<u8>, Vec<u8>) {
+    let mut bits = seed;
+    let mut rb = || {
+        bits ^= bits << 13;
+        bits ^= bits >> 17;
+        bits ^= bits << 5;
+        bits
+    };
+    let ne = m5::NE;
+    let (mut c, mut sc) = (vec![0u8; ne * n * k / 2], vec![127u8; ne * n * k / 32]);
+    for &e in used {
+        for b in &mut c[e * n * k / 2..(e + 1) * n * k / 2] {
+            *b = rb() as u8;
+        }
+        for b in &mut sc[e * n * k / 32..(e + 1) * n * k / 32] {
+            *b = lo + (rb() % 6) as u8;
+        }
+    }
+    (c, sc)
+}
+
+/// The tensor-core expert GEMMs against an FP64 CPU reference on the same operands (MXFP8 x MXFP4), against the
+/// FP32 kernels (expert_gemm), and row-invariant: a token's results do not depend on the other tokens of the call.
+#[test]
+fn expert_mma_matches_cpu_and_is_row_invariant() {
+    quench6k_cuda::set_device(0).unwrap();
+    let s = Stream::new().unwrap();
+    let mut rng = Rng(0x0bad_cafe_1234_9876);
+    let (lat, eh, ke) = (m5::LAT, m5::EH, m5::KE);
+    let t = 300usize;
+    // Skewed routing over 40 experts: some get many pairs (several tiles), some few.
+    let mut ids = vec![0i32; t * ke];
+    for tt in 0..t {
+        let mut picked = Vec::new();
+        while picked.len() < ke {
+            let r = rng.next().abs();
+            let e = ((r * r * 40.0) as usize).min(39) * 12 + 5;
+            if !picked.contains(&e) {
+                picked.push(e);
+            }
+        }
+        for (j, &e) in picked.iter().enumerate() {
+            ids[tt * ke + j] = e as i32;
+        }
+    }
+    let used: std::collections::BTreeSet<usize> = ids.iter().map(|&e| e as usize).collect();
+    let (w1c, w1s) = mxfp4_experts(&used, eh, lat, 118, 0x2468_ace1);
+    let (w2c, w2s) = mxfp4_experts(&used, lat, eh, 116, 0x1357_9bdf);
+    let x: Vec<f32> = rng.vec(t * lat).iter().map(|v| v * 3.0).collect();
+    let (d1c, d1s, d2c, d2s) = (upload(&s, &w1c), upload(&s, &w1s), upload(&s, &w2c), upload(&s, &w2s));
+    let clamp = 16f32;
+    // One run over the first `tt` tokens: (fc1 codes, fc1 exponents, fc2 FP32) per pair, in pair order, and the plan's pair_of.
+    let run = |tt: usize| -> (Vec<u8>, Vec<u8>, Vec<f32>, Vec<i32>, Vec<i32>) {
+        let dids = upload(&s, &ids[..tt * ke]);
+        let dx = upload(&s, &x[..tt * lat]);
+        let pairs = tt * ke;
+        let plan = zeroed(m5::plan_len(tt) * 4);
+        let (pt, po) = (zeroed(pairs * 4), zeroed(pairs * 4));
+        m5::moe_plan(&s, dids.addr(), tt, plan.addr(), pt.addr(), po.addr()).unwrap();
+        let tiles = zeroed(m5::em_tiles_len(pairs) * 4);
+        let (xc, xe) = (zeroed(tt * lat), zeroed(tt * lat / 32));
+        let (hc, he, y) = (zeroed(pairs * eh), zeroed(pairs * eh / 32), zeroed(pairs * lat * 4));
+        m5::mx8q(&s, dx.addr(), lat, tt, lat, xc.addr(), lat, xe.addr(), lat / 32).unwrap();
+        m5::em_tiles(&s, plan.addr(), tiles.addr()).unwrap();
+        m5::expert_mma(&s, true, xc.addr(), xe.addr(), pt.addr(), tiles.addr(), pairs, d1c.addr(), d1s.addr(), eh, lat, clamp, 0, 0, hc.addr(), he.addr()).unwrap();
+        m5::expert_mma(&s, false, hc.addr(), he.addr(), 0, tiles.addr(), pairs, d2c.addr(), d2s.addr(), lat, eh, clamp, y.addr(), lat, 0, 0).unwrap();
+        (
+            s.download::<u8>(hc.addr(), pairs * eh).unwrap(),
+            s.download::<u8>(he.addr(), pairs * eh / 32).unwrap(),
+            s.download::<f32>(y.addr(), pairs * lat).unwrap(),
+            s.download::<i32>(po.addr(), pairs).unwrap(),
+            s.download::<i32>(pt.addr(), pairs).unwrap(),
+        )
+    };
+    let (hc, he, y, pair_of, pair_tok) = run(t);
+    let xq = mxfp8_cpu(&x);
+    let wv = |c: &[u8], sc: &[u8], e: usize, n: usize, k: usize, r: usize, i: usize| -> f64 {
+        let base = e * n * k;
+        let byte = c[(base + r * k + i) / 2];
+        let code = if i % 2 == 0 { byte & 15 } else { byte >> 4 };
+        e2m1(code) as f64 * 2f64.powi(sc[(base + r * k + i) / 32] as i32 - 127)
+    };
+    let deq = |c: &[u8], e: &[u8], i: usize| e4m3(c[i]) as f64 * 2f64.powi(e[i / 32] as i32 - 127);
+    // fc1: FP64 sum of the same operands, BF16, clamp-square, MXFP8; the GPU's codes may differ where the FP32
+    // tensor-core sum rounds across a BF16 or E4M3 boundary.
+    // Every 6th token (the CPU sums are slow), in parallel.
+    let check = |tt: usize| -> (usize, f64, f64) {
+        let (mut fc1_diff, mut fc1_worst, mut fc2_worst) = (0usize, 0f64, 0f64);
+        for j in 0..ke {
+            let e = ids[tt * ke + j] as usize;
+            let p = pair_of[tt * ke + j] as usize;
+            assert_eq!(pair_tok[p] as usize, tt);
+            let mut h = vec![0f32; eh];
+            for (r, hv) in h.iter_mut().enumerate() {
+                let a: f64 = (0..lat).map(|i| wv(&w1c, &w1s, e, eh, lat, r, i) * xq[tt * lat + i] as f64).sum();
+                let yb = quench6k_cuda::bf16::to_f32(quench6k_cuda::bf16::from_f32(a as f32));
+                let v = (clamp * (yb / clamp).tanh()).max(0.0);
+                *hv = v * v;
+            }
+            let hq = mxfp8_cpu(&h);
+            let hmax = hq.iter().fold(0f32, |m, v| m.max(v.abs())) as f64;
+            for r in 0..eh {
+                let g = deq(&hc, &he, p * eh + r);
+                if g != hq[r] as f64 {
+                    fc1_diff += 1;
+                    fc1_worst = fc1_worst.max((g - hq[r] as f64).abs() / hmax.max(1e-30));
+                }
+            }
+            // fc2 on the GPU's own fc1 values: only the summation differs from FP64.
+            let mut ymax = 0f64;
+            let want: Vec<f64> = (0..lat)
+                .map(|r| {
+                    let a: f64 = (0..eh).map(|i| wv(&w2c, &w2s, e, lat, eh, r, i) * deq(&hc, &he, p * eh + i)).sum();
+                    ymax = ymax.max(a.abs());
+                    a
+                })
+                .collect();
+            for r in 0..lat {
+                fc2_worst = fc2_worst.max((y[p * lat + r] as f64 - want[r]).abs() / ymax.max(1e-30));
+            }
+        }
+        (fc1_diff, fc1_worst, fc2_worst)
+    };
+    let sampled: Vec<usize> = (0..t).step_by(6).collect();
+    let res: Vec<(usize, f64, f64)> = std::thread::scope(|sc| {
+        let hs: Vec<_> = sampled.chunks(4).map(|c| sc.spawn(|| c.iter().map(|&tt| check(tt)).collect::<Vec<_>>())).collect();
+        hs.into_iter().flat_map(|h| h.join().unwrap()).collect()
+    });
+    let fc1_diff: usize = res.iter().map(|r| r.0).sum();
+    let fc1_worst = res.iter().fold(0f64, |m, r| m.max(r.1));
+    let fc2_worst = res.iter().fold(0f64, |m, r| m.max(r.2));
+    let total = sampled.len() * ke * eh;
+    println!("fc1: {fc1_diff} of {total} values differ from FP64 (worst {fc1_worst:e} of the row max); fc2 worst {fc2_worst:e}");
+    assert!(fc1_diff * 200 < total, "fc1: {fc1_diff} of {total} values differ");
+    assert!(fc1_worst < 0.07, "fc1 worst {fc1_worst:e}");
+    assert!(fc2_worst < 1e-5, "fc2 worst {fc2_worst:e}");
+    // Row invariance: the first 97 tokens alone give their bits of the full run (tiles differ).
+    let tt = 97;
+    let (hc2, he2, y2, pair_of2, _) = run(tt);
+    for i in 0..tt * ke {
+        let (pa, pb) = (pair_of[i] as usize, pair_of2[i] as usize);
+        assert_eq!(hc[pa * eh..(pa + 1) * eh], hc2[pb * eh..(pb + 1) * eh], "fc1 codes of pair {i}");
+        assert_eq!(he[pa * eh / 32..(pa + 1) * eh / 32], he2[pb * eh / 32..(pb + 1) * eh / 32], "fc1 exponents of pair {i}");
+        let (a, b): (Vec<u32>, Vec<u32>) = ((0..lat).map(|r| y[pa * lat + r].to_bits()).collect(), (0..lat).map(|r| y2[pb * lat + r].to_bits()).collect());
+        assert_eq!(a, b, "fc2 of pair {i}");
+    }
+    // Against the FP32 kernels: the same values up to the summation (FP32 fc1 -> mxfp8_rows).
+    let dids = upload(&s, &ids);
+    let dx = upload(&s, &xq);
+    let pairs = t * ke;
+    let plan = zeroed(m5::plan_len(t) * 4);
+    let (pt, po) = (zeroed(pairs * 4), zeroed(pairs * 4));
+    m5::moe_plan(&s, dids.addr(), t, plan.addr(), pt.addr(), po.addr()).unwrap();
+    let h32 = zeroed(pairs * eh * 4);
+    m5::expert_gemm(&s, true, dx.addr(), lat, pt.addr(), plan.addr(), pairs, d1c.addr(), d1s.addr(), eh, lat, clamp, h32.addr(), eh).unwrap();
+    m5::mxfp8_rows(&s, h32.addr(), eh, pairs, eh, h32.addr(), eh).unwrap();
+    let h32 = s.download::<f32>(h32.addr(), pairs * eh).unwrap();
+    let same = (0..pairs * eh).filter(|&i| deq(&hc, &he, i) as f32 == h32[i]).count();
+    println!("fc1 TC vs FP32 kernels: {same} of {} values equal", pairs * eh);
+    assert!(same * 100 > pairs * eh * 99, "fc1 TC vs FP32: {same} of {} equal", pairs * eh);
+}
+
+/// Prefill tensor-core expert GEMM timing: 2048 tokens (one canonical chunk), uniform random experts, weights
+/// rotated over copies (cold L2).
+#[test]
+#[ignore]
+fn expert_mma_bench() {
+    quench6k_cuda::set_device(0).unwrap();
+    let s = Stream::new().unwrap();
+    let t: usize = std::env::var("EM_T").ok().and_then(|v| v.parse().ok()).unwrap_or(2048);
+    let (lat, eh, ne, ke) = (m5::LAT, m5::EH, m5::NE, m5::KE);
+    let mut st = 0x1357_9bdfu32;
+    let mut ids = vec![0i32; t * ke];
+    for tt in 0..t {
+        let mut picked: Vec<i32> = Vec::new();
+        while picked.len() < ke {
+            st ^= st << 13;
+            st ^= st >> 17;
+            st ^= st << 5;
+            let e = (st % ne as u32) as i32;
+            if !picked.contains(&e) {
+                picked.push(e);
+            }
+        }
+        ids[tt * ke..(tt + 1) * ke].copy_from_slice(&picked);
+    }
+    let dids = upload(&s, &ids);
+    const COPIES: usize = 3; // 3 x 1.6 GB of expert weights
+    let w: Vec<_> = (0..COPIES).map(|_| (zeroed(ne * eh * lat / 2), zeroed(ne * eh * lat / 32), zeroed(ne * lat * eh / 2), zeroed(ne * lat * eh / 32))).collect();
+    let pairs = t * ke;
+    let (xc, xe) = (zeroed(t * lat), zeroed(t * lat / 32));
+    let (hc, he, y) = (zeroed(pairs * eh), zeroed(pairs * eh / 32), zeroed(pairs * lat * 4));
+    let plan = zeroed(m5::plan_len(t) * 4);
+    let (pt, po) = (zeroed(pairs * 4), zeroed(pairs * 4));
+    let tiles = zeroed(m5::em_tiles_len(pairs) * 4);
+    m5::moe_plan(&s, dids.addr(), t, plan.addr(), pt.addr(), po.addr()).unwrap();
+    m5::em_tiles(&s, plan.addr(), tiles.addr()).unwrap();
+    let ev: Vec<_> = (0..4).map(|_| quench6k_cuda::Event::timing().unwrap()).collect();
+    let (mut t1, mut t2) = (Vec::new(), Vec::new());
+    for it in 0..24 {
+        let (w1c, w1s, w2c, w2s) = &w[it % COPIES];
+        ev[0].record(&s).unwrap();
+        m5::expert_mma(&s, true, xc.addr(), xe.addr(), pt.addr(), tiles.addr(), pairs, w1c.addr(), w1s.addr(), eh, lat, 16.0, 0, 0, hc.addr(), he.addr()).unwrap();
+        ev[1].record(&s).unwrap();
+        m5::expert_mma(&s, false, hc.addr(), he.addr(), 0, tiles.addr(), pairs, w2c.addr(), w2s.addr(), lat, eh, 16.0, y.addr(), lat, 0, 0).unwrap();
+        ev[2].record(&s).unwrap();
+        s.synchronize().unwrap();
+        if it >= 4 {
+            t1.push(quench6k_cuda::Event::elapsed_ms(&ev[0], &ev[1]).unwrap());
+            t2.push(quench6k_cuda::Event::elapsed_ms(&ev[1], &ev[2]).unwrap());
+        }
+    }
+    t1.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    t2.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let fl = 2.0 * pairs as f64 * eh as f64 * lat as f64;
+    let (m1, m2) = (t1[t1.len() / 2] as f64, t2[t2.len() / 2] as f64);
+    println!("T {t}: fc1 {m1:.3} ms ({:.0} TFLOPS, {:.0} GB/s weights), fc2 {m2:.3} ms ({:.0} TFLOPS, {:.0} GB/s weights)",
+        fl / m1 / 1e9, (ne * eh * lat / 2) as f64 / m1 / 1e6, fl / m2 / 1e9, (ne * eh * lat / 2) as f64 / m2 / 1e6);
+}
+
+/// Random MXFP8 operands: codes (no NaN) and E8M0 exponents around `e0`.
+fn mx8_rand(rng: &mut Rng, rows: usize, k: usize, e0: f32) -> (Vec<u8>, Vec<u8>) {
+    let codes: Vec<u8> = (0..rows * k).map(|_| ((rng.next().abs() * 127.0) as u8).min(0x7e) | if rng.next() < 0.0 { 0x80 } else { 0 }).collect();
+    let exps: Vec<u8> = (0..rows * k / 32).map(|_| (e0 + rng.next() * 4.0) as u8).collect();
+    (codes, exps)
+}
+
+/// The dense MXFP8 tensor-core GEMM against FP64 on the same operands (odd M and N, N not a multiple of 8).
+#[test]
+fn mx8_gemm_matches_cpu() {
+    quench6k_cuda::set_device(0).unwrap();
+    let s = Stream::new().unwrap();
+    let mut rng = Rng(0x0dd5_eed5_c0ff_ee11);
+    for &(m, n, kk) in &[(37usize, 260usize, 3072usize), (300, 4740, 3072), (130, 3072, 12288)] {
+        let (xc, xe) = mx8_rand(&mut rng, m, kk, 120.0);
+        let (wc, we) = mx8_rand(&mut rng, n, kk, 115.0);
+        let ldy = n + 6;
+        let (dxc, dxe, dwc, dwe) = (upload(&s, &xc), upload(&s, &xe), upload(&s, &wc), upload(&s, &we));
+        let y = zeroed(m * ldy * 4);
+        m5::mx8_gemm(&s, dxc.addr(), dxe.addr(), dwc.addr(), dwe.addr(), y.addr(), ldy, m, n, kk).unwrap();
+        let got = s.download::<f32>(y.addr(), m * ldy).unwrap();
+        let deq = |c: &[u8], e: &[u8], i: usize| e4m3(c[i]) as f64 * 2f64.powi(e[i / 32] as i32 - 127);
+        let wd: Vec<f64> = (0..n * kk).map(|i| deq(&wc, &we, i)).collect();
+        let rows: Vec<usize> = (0..m).step_by(7).chain([m - 1]).collect();
+        let res: Vec<(f64, f64)> = std::thread::scope(|sc| {
+            let hs: Vec<_> = rows
+                .chunks(4)
+                .map(|c| {
+                    let (wd, xc, xe, got) = (&wd, &xc, &xe, &got);
+                    sc.spawn(move || {
+                        let (mut worst, mut mean) = (0f64, 0f64);
+                        for &r in c {
+                            let x: Vec<f64> = (0..kk).map(|i| deq(xc, xe, r * kk + i)).collect();
+                            for col in 0..n {
+                                let (mut a, mut mag) = (0f64, 0f64);
+                                for i in 0..kk {
+                                    a += x[i] * wd[col * kk + i];
+                                    mag += (x[i] * wd[col * kk + i]).abs();
+                                }
+                                let e = (got[r * ldy + col] as f64 - a).abs() / mag.max(1e-300);
+                                worst = worst.max(e);
+                                mean += e;
+                            }
+                        }
+                        (worst, mean / (c.len() * n) as f64)
+                    })
+                })
+                .collect();
+            hs.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        let worst = res.iter().fold(0f64, |a, r| a.max(r.0));
+        let mean = res.iter().map(|r| r.1).sum::<f64>() / res.len() as f64;
+        println!("mx8_gemm {m}x{n}x{kk}: error / sum|products| worst {worst:e}, mean {mean:e}");
+        // FP32 sums of 32-value block partials: a few ulps of the magnitude.
+        assert!(worst < 2e-6, "worst {worst:e}");
+        // Columns past n untouched.
+        assert!((0..m).all(|r| (n..ldy).all(|c| got[r * ldy + c] == 0.0)));
+    }
+}
+
+/// Dense prefill GEMMs at 2048 rows: MXFP8 tensor cores vs the shared GEMM (hi + lo BF16, MXFP8 weights).
+#[test]
+#[ignore]
+fn mx8_gemm_bench() {
+    use quench6k_cuda::kernels::{self as k, WeightFormat};
+    quench6k_cuda::set_device(0).unwrap();
+    let s = Stream::new().unwrap();
+    let m = 2048usize;
+    let ev: Vec<_> = (0..3).map(|_| quench6k_cuda::Event::timing().unwrap()).collect();
+    for &(n, kk) in &[(4096usize, 3072usize), (3072, 4096), (12288, 3072), (3072, 12288), (4740, 3072), (18528, 3072)] {
+        let (xc, xe) = (zeroed(m * kk), zeroed(m * kk / 32));
+        let (xh, xl) = (zeroed(m * kk * 2), zeroed(m * kk * 2));
+        let (wc, we) = (zeroed(n * kk), zeroed(n * kk / 32));
+        let wb = zeroed(n * kk * 2);
+        let y = zeroed(m * n * 4);
+        let (mut a, mut b, mut c) = (Vec::new(), Vec::new(), Vec::new());
+        for it in 0..12 {
+            ev[0].record(&s).unwrap();
+            m5::mx8_gemm(&s, xc.addr(), xe.addr(), wc.addr(), we.addr(), y.addr(), n, m, n, kk).unwrap();
+            ev[1].record(&s).unwrap();
+            k::gemm_f32(&s, xh.addr(), kk, WeightFormat::Mxfp8, wc.addr(), kk, we.addr(), y.addr(), n, m, n, kk, 1.0, false).unwrap();
+            k::gemm_f32(&s, xl.addr(), kk, WeightFormat::Mxfp8, wc.addr(), kk, we.addr(), y.addr(), n, m, n, kk, 1.0, true).unwrap();
+            ev[2].record(&s).unwrap();
+            s.synchronize().unwrap();
+            let t0 = quench6k_cuda::Event::elapsed_ms(&ev[0], &ev[1]).unwrap();
+            let t1 = quench6k_cuda::Event::elapsed_ms(&ev[1], &ev[2]).unwrap();
+            ev[0].record(&s).unwrap();
+            k::gemm_f32(&s, xh.addr(), kk, WeightFormat::Bf16, wb.addr(), kk, 0, y.addr(), n, m, n, kk, 1.0, false).unwrap();
+            ev[1].record(&s).unwrap();
+            s.synchronize().unwrap();
+            if it >= 2 {
+                a.push(t0);
+                b.push(t1);
+                c.push(quench6k_cuda::Event::elapsed_ms(&ev[0], &ev[1]).unwrap());
+            }
+        }
+        for v in [&mut a, &mut b, &mut c] {
+            v.sort_by(|x, y| x.partial_cmp(y).unwrap());
+        }
+        let fl = 2.0 * (m * n * kk) as f64;
+        let (ta, tb, tc) = (a[a.len() / 2] as f64, b[b.len() / 2] as f64, c[c.len() / 2] as f64);
+        println!("{m}x{n}x{kk}: mx8 {ta:.3} ms ({:.0} TFLOPS) | hi+lo mxfp8 {tb:.3} ms | bf16 one pass {tc:.3} ms ({:.0} TFLOPS)", fl / ta / 1e9, fl / tc / 1e9);
+    }
+}
+
+/// The fused-update GDP scan (long chunks) against the FP64 recurrence, and chunk-invariant among long chunks.
+#[test]
+fn gdp_fused_matches_cpu() {
+    quench6k_cuda::set_device(0).unwrap();
+    let s = Stream::new().unwrap();
+    let mut rng = Rng(0x0fed_cba9_8765_4321);
+    let t = 400;
+    let ld = m5::G_PROJ;
+    let proj: Vec<f32> = rng.vec(t * ld).iter().map(|x| x * 2.0).collect();
+    let w: Vec<f32> = rng.vec(m5::GCONV * 4).iter().map(|x| x * 0.8).collect();
+    let a_log: Vec<f32> = rng.vec(m5::GH).iter().map(|x| x * 0.5).collect();
+    let dt_bias: Vec<f32> = rng.vec(m5::GH);
+    let want = gdp_cpu(&proj, t, &w, &a_log, &dt_bias);
+    let (dw, da, db) = (upload(&s, &w), upload(&s, &a_log), upload(&s, &dt_bias));
+    let run = |splits: &[usize], fused: bool| -> Vec<f32> {
+        let dp = upload(&s, &proj);
+        let state = zeroed(m5::GH * m5::GV * m5::GK * 4);
+        let conv_state = zeroed(3 * m5::GCONV * 4);
+        let conv = zeroed(t * m5::GCONV * 4);
+        let gk = zeroed(t * m5::GH * m5::GK_ROW * 4);
+        let out = zeroed(t * m5::GZ * 4);
+        let mut at = 0;
+        for &n in splits {
+            let p = dp.addr() + (at * ld * 4) as u64;
+            m5::gdp_conv(&s, p, ld, n, dw.addr(), conv_state.addr(), conv.addr()).unwrap();
+            let o = out.addr() + (at * m5::GZ * 4) as u64;
+            if fused {
+                m5::gdp_scan_fused(&s, conv.addr(), p, ld, da.addr(), db.addr(), gk.addr(), state.addr(), n, o, m5::GZ).unwrap();
+            } else {
+                m5::gdp_scan(&s, conv.addr(), p, ld, da.addr(), db.addr(), state.addr(), n, o, m5::GZ).unwrap();
+            }
+            at += n;
+        }
+        s.download::<f32>(out.addr(), t * m5::GZ).unwrap()
+    };
+    let scale = want.iter().fold(0f64, |m, x| m.max(x.abs()));
+    let err = |got: &[f32]| -> (f64, f64) {
+        let mut worst = 0f64;
+        let mut sum = 0f64;
+        for (g, w) in got.iter().zip(&want) {
+            let e = (*g as f64 - w).abs() / scale;
+            worst = worst.max(e);
+            sum += e;
+        }
+        (worst, sum / want.len() as f64)
+    };
+    let fused = run(&[t], true);
+    let step = run(&[t], false);
+    let (fw, fm) = err(&fused);
+    let (sw, sm) = err(&step);
+    println!("GDP vs FP64 (of the largest output): fused worst {fw:e} mean {fm:e}; step-by-step worst {sw:e} mean {sm:e}");
+    assert!(fw < 1e-5 && fm < 2.0 * sm.max(1e-9), "fused scan error worst {fw:e} mean {fm:e} (step-by-step {sw:e} / {sm:e})");
+    let pieces = run(&[65, 200, 135], true);
+    assert!(fused.iter().zip(&pieces).all(|(a, b)| a.to_bits() == b.to_bits()), "long chunking changes the fused scan");
+}
+
+/// The router for long chunks (tensor cores, exact three-term split of u): sigmoid scores against FP64, and the
+/// same bits for any split into chunks of more than 64 tokens.
+#[test]
+fn router_tc_matches_cpu() {
+    quench6k_cuda::set_device(0).unwrap();
+    let s = Stream::new().unwrap();
+    let mut rng = Rng(0x7777_1111_2222_4444);
+    let (ne, ke, d) = (m5::NE, m5::KE, 3072usize);
+    let t = 300usize;
+    let ldu = d + 64;
+    // u with a wide exponent range (as the residual stream has), gate BF16.
+    let u: Vec<f32> = rng.vec(t * ldu).iter().map(|x| x * 2f32.powi(((x * 1e4).abs() as i32 % 9) - 4)).collect();
+    let gate: Vec<u16> = (0..ne * d).map(|_| half_bits(rng.next() * 0.05)).collect();
+    let bias: Vec<f32> = rng.vec(ne).iter().map(|x| x * 0.01).collect();
+    let (du, dg, db) = (upload(&s, &u), upload(&s, &gate), upload(&s, &bias));
+    let run = |pieces: &[usize]| {
+        let (ids, wts, sk) = (zeroed(t * ke * 4), zeroed(t * ke * 4), zeroed(m5::router_scratch_bytes(t)));
+        let mut sc = vec![0f32; t * ne];
+        let mut at = 0;
+        for &n in pieces {
+            let o = (at * ke * 4) as u64;
+            m5::router(&s, du.addr() + (at * ldu * 4) as u64, ldu, dg.addr(), db.addr(), 2.5, n, ids.addr() + o, wts.addr() + o, sk.addr()).unwrap();
+            let k = s.download::<f32>(sk.addr(), n * 2 * ne).unwrap();
+            for r in 0..n {
+                sc[(at + r) * ne..(at + r + 1) * ne].copy_from_slice(&k[r * 2 * ne..r * 2 * ne + ne]);
+            }
+            at += n;
+        }
+        (s.download::<i32>(ids.addr(), t * ke).unwrap(), s.download::<u32>(wts.addr(), t * ke).unwrap(), sc)
+    };
+    let whole = run(&[t]);
+    let gf: Vec<f64> = gate.iter().map(|&b| f32::from_bits((b as u32) << 16) as f64).collect();
+    let (mut worst, mut worst_old) = (0f64, 0f64);
+    let old = run(&[50, 50, 50, 50, 50, 50]);  // the FP32 kernels (64 tokens or fewer)
+    for r in 0..t {
+        for e in 0..ne {
+            let z: f64 = (0..d).map(|k| u[r * ldu + k] as f64 * gf[e * d + k]).sum();
+            let want = 1.0 / (1.0 + (-z).exp());
+            worst = worst.max((whole.2[r * ne + e] as f64 - want).abs());
+            worst_old = worst_old.max((old.2[r * ne + e] as f64 - want).abs());
+        }
+    }
+    println!("router scores vs FP64: tensor cores worst {worst:e}, FP32 kernels worst {worst_old:e}");
+    assert!(worst <= worst_old * 1.5, "router scores off by {worst:e} (FP32 kernels {worst_old:e})");
+    let pieces = run(&[65, 170, 65]);
+    assert_eq!(whole.0, pieces.0, "ids");
+    assert_eq!(whole.1, pieces.1, "weights");
+}
+
+/// Bench (ignored): the GDP scan step by step and fused, GDP_T tokens (default 2048).
+#[test]
+#[ignore]
+fn gdp_scan_bench() {
+    quench6k_cuda::set_device(0).unwrap();
+    let s = Stream::new().unwrap();
+    let mut rng = Rng(0x0fed_cba9_8765_4322);
+    let t: usize = std::env::var("GDP_T").ok().and_then(|v| v.parse().ok()).unwrap_or(2048);
+    let ld = m5::G_PROJ;
+    let proj: Vec<f32> = rng.vec(t * ld);
+    let w: Vec<f32> = rng.vec(m5::GCONV * 4).iter().map(|x| x * 0.8).collect();
+    let a_log: Vec<f32> = rng.vec(m5::GH).iter().map(|x| x * 0.5).collect();
+    let dt_bias: Vec<f32> = rng.vec(m5::GH);
+    let (dp, dw, da, db) = (upload(&s, &proj), upload(&s, &w), upload(&s, &a_log), upload(&s, &dt_bias));
+    let state = zeroed(m5::GH * m5::GV * m5::GK * 4);
+    let conv_state = zeroed(3 * m5::GCONV * 4);
+    let conv = zeroed(t * m5::GCONV * 4);
+    let gk = zeroed(t * m5::GH * m5::GK_ROW * 4);
+    let out = zeroed(t * m5::GZ * 4);
+    let ev: Vec<_> = (0..4).map(|_| quench6k_cuda::Event::timing().unwrap()).collect();
+    let (mut t0, mut t1, mut t2) = (Vec::new(), Vec::new(), Vec::new());
+    for it in 0..12 {
+        ev[0].record(&s).unwrap();
+        m5::gdp_conv(&s, dp.addr(), ld, t, dw.addr(), conv_state.addr(), conv.addr()).unwrap();
+        ev[1].record(&s).unwrap();
+        m5::gdp_scan(&s, conv.addr(), dp.addr(), ld, da.addr(), db.addr(), state.addr(), t, out.addr(), m5::GZ).unwrap();
+        ev[2].record(&s).unwrap();
+        m5::gdp_scan_fused(&s, conv.addr(), dp.addr(), ld, da.addr(), db.addr(), gk.addr(), state.addr(), t, out.addr(), m5::GZ).unwrap();
+        ev[3].record(&s).unwrap();
+        s.synchronize().unwrap();
+        if it >= 2 {
+            t0.push(quench6k_cuda::Event::elapsed_ms(&ev[0], &ev[1]).unwrap());
+            t1.push(quench6k_cuda::Event::elapsed_ms(&ev[1], &ev[2]).unwrap());
+            t2.push(quench6k_cuda::Event::elapsed_ms(&ev[2], &ev[3]).unwrap());
+        }
+    }
+    for v in [&mut t0, &mut t1, &mut t2] {
+        v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    }
+    println!("T {t}: conv {:.3} ms, scan step by step {:.3} ms, fused {:.3} ms", t0[t0.len() / 2], t1[t1.len() / 2], t2[t2.len() / 2]);
+}
+
+/// Long sequences with slow decays (ignored; GDP_LONG_T tokens, default 4096, in chunks of 512): the error of the
+/// step-by-step and the fused scan against FP64, per window of 512 tokens, to see whether either grows.
+#[test]
+#[ignore]
+fn gdp_long_error_growth() {
+    quench6k_cuda::set_device(0).unwrap();
+    let s = Stream::new().unwrap();
+    let mut rng = Rng(0x0fed_cba9_8765_4323);
+    let t: usize = std::env::var("GDP_LONG_T").ok().and_then(|v| v.parse().ok()).unwrap_or(4096);
+    let ld = m5::G_PROJ;
+    let mut proj: Vec<f32> = rng.vec(t * ld).iter().map(|x| x * 2.0).collect();
+    // Slow decays (a_log from -4.5 to -9 by head) and betas near 1 for a third of the steps.
+    for r in 0..t {
+        for h in 0..m5::GH {
+            proj[r * ld + m5::G_DECAY_COL + h] *= 0.5;
+        }
+        for j in (0..m5::GH * m5::GNH).step_by(3) {
+            proj[r * ld + m5::G_BETA_COL + j] += 4.0;
+        }
+    }
+    let w: Vec<f32> = rng.vec(m5::GCONV * 4).iter().map(|x| x * 0.8).collect();
+    let a_log: Vec<f32> = (0..m5::GH).map(|h| -4.5 - 4.5 * h as f32 / m5::GH as f32).collect();
+    let dt_bias: Vec<f32> = rng.vec(m5::GH);
+    let want = gdp_cpu(&proj, t, &w, &a_log, &dt_bias);
+    let (dw, da, db) = (upload(&s, &w), upload(&s, &a_log), upload(&s, &dt_bias));
+    let run = |fused: bool| -> Vec<f32> {
+        let dp = upload(&s, &proj);
+        let state = zeroed(m5::GH * m5::GV * m5::GK * 4);
+        let conv_state = zeroed(3 * m5::GCONV * 4);
+        let conv = zeroed(512 * m5::GCONV * 4);
+        let gk = zeroed(512 * m5::GH * m5::GK_ROW * 4);
+        let out = zeroed(t * m5::GZ * 4);
+        for at in (0..t).step_by(512) {
+            let n = 512.min(t - at);
+            let p = dp.addr() + (at * ld * 4) as u64;
+            m5::gdp_conv(&s, p, ld, n, dw.addr(), conv_state.addr(), conv.addr()).unwrap();
+            let o = out.addr() + (at * m5::GZ * 4) as u64;
+            if fused {
+                m5::gdp_scan_fused(&s, conv.addr(), p, ld, da.addr(), db.addr(), gk.addr(), state.addr(), n, o, m5::GZ).unwrap();
+            } else {
+                m5::gdp_scan(&s, conv.addr(), p, ld, da.addr(), db.addr(), state.addr(), n, o, m5::GZ).unwrap();
+            }
+        }
+        s.download::<f32>(out.addr(), t * m5::GZ).unwrap()
+    };
+    let (fused, step) = (run(true), run(false));
+    let row = m5::GZ;
+    for at in (0..t).step_by(512) {
+        let r = at * row..(at + 512).min(t) * row;
+        let rms = (want[r.clone()].iter().map(|x| x * x).sum::<f64>() / r.len() as f64).sqrt();
+        let err = |got: &[f32]| (got[r.clone()].iter().zip(&want[r.clone()]).map(|(g, w)| (*g as f64 - w).powi(2)).sum::<f64>() / r.len() as f64).sqrt() / rms;
+        println!("tokens {at:6}..: rms error / rms: step-by-step {:.3e}, fused {:.3e}", err(&step), err(&fused));
+    }
+}
+
+/// The BF16 tensor-core GEMM (long steps) against FP64 and no less precise than the generic BF16 GEMM.
+#[test]
+fn bf_gemm_matches_cpu() {
+    use quench6k_cuda::kernels::{self as k, WeightFormat};
+    quench6k_cuda::set_device(0).unwrap();
+    let s = Stream::new().unwrap();
+    let mut rng = Rng(0x0dd5_eed5_c0ff_ee12);
+    let bf = |v: u16| f32::from_bits((v as u32) << 16) as f64;
+    for &(m, n, kk) in &[(37usize, 260usize, 3072usize), (300, 4740, 3072), (130, 3072, 1536)] {
+        let ldx = kk + 8;
+        let x: Vec<u16> = (0..m * ldx).map(|i| half_bits(rng.next() * 2f32.powi((i % 7) as i32 - 3))).collect();
+        let w: Vec<u16> = (0..n * kk).map(|_| half_bits(rng.next() * 0.05)).collect();
+        let ldy = n + 6;
+        let (dx, dw) = (upload(&s, &x), upload(&s, &w));
+        let (y, y0) = (zeroed(m * ldy * 4), zeroed(m * ldy * 4));
+        m5::bf_gemm(&s, dx.addr(), ldx, dw.addr(), y.addr(), ldy, m, n, kk).unwrap();
+        k::gemm_f32(&s, dx.addr(), ldx, WeightFormat::Bf16, dw.addr(), kk, 0, y0.addr(), ldy, m, n, kk, 1.0, false).unwrap();
+        let got = s.download::<f32>(y.addr(), m * ldy).unwrap();
+        let old = s.download::<f32>(y0.addr(), m * ldy).unwrap();
+        let (mut worst, mut mean, mut worst0, mut mean0, mut cnt) = (0f64, 0f64, 0f64, 0f64, 0usize);
+        for r in (0..m).step_by(7).chain([m - 1]) {
+            for col in (0..n).step_by(3) {
+                let (mut a, mut mag) = (0f64, 0f64);
+                for i in 0..kk {
+                    let p = bf(x[r * ldx + i]) * bf(w[col * kk + i]);
+                    a += p;
+                    mag += p.abs();
+                }
+                let e = (got[r * ldy + col] as f64 - a).abs() / mag.max(1e-300);
+                let e0 = (old[r * ldy + col] as f64 - a).abs() / mag.max(1e-300);
+                worst = worst.max(e);
+                worst0 = worst0.max(e0);
+                mean += e;
+                mean0 += e0;
+                cnt += 1;
+            }
+        }
+        let (mean, mean0) = (mean / cnt as f64, mean0 / cnt as f64);
+        println!("bf_gemm {m}x{n}x{kk}: error / sum|products| worst {worst:e} mean {mean:e}; generic GEMM worst {worst0:e} mean {mean0:e}");
+        assert!(worst < 2e-6 && mean <= mean0 * 1.05, "bf_gemm worst {worst:e} mean {mean:e} (generic {worst0:e} / {mean0:e})");
+        assert!((0..m).all(|r| (n..ldy).all(|c| got[r * ldy + c] == 0.0)));
+    }
+}
+
+/// Bench (ignored): the BF16 tensor-core GEMM against the generic BF16 GEMM, 2048 rows.
+#[test]
+#[ignore]
+fn bf_gemm_bench() {
+    use quench6k_cuda::kernels::{self as k, WeightFormat};
+    quench6k_cuda::set_device(0).unwrap();
+    let s = Stream::new().unwrap();
+    let m = 2048usize;
+    let ev: Vec<_> = (0..3).map(|_| quench6k_cuda::Event::timing().unwrap()).collect();
+    for &(n, kk) in &[(18528usize, 3072usize), (3072, 1536), (4096, 3072), (3072, 4096), (12288, 3072), (3072, 12288)] {
+        let x = zeroed(m * kk * 2);
+        let w = zeroed(n * kk * 2);
+        let y = zeroed(m * n * 4);
+        let (mut a, mut b) = (Vec::new(), Vec::new());
+        for it in 0..14 {
+            ev[0].record(&s).unwrap();
+            m5::bf_gemm(&s, x.addr(), kk, w.addr(), y.addr(), n, m, n, kk).unwrap();
+            ev[1].record(&s).unwrap();
+            k::gemm_f32(&s, x.addr(), kk, WeightFormat::Bf16, w.addr(), kk, 0, y.addr(), n, m, n, kk, 1.0, false).unwrap();
+            ev[2].record(&s).unwrap();
+            s.synchronize().unwrap();
+            if it >= 4 {
+                a.push(quench6k_cuda::Event::elapsed_ms(&ev[0], &ev[1]).unwrap());
+                b.push(quench6k_cuda::Event::elapsed_ms(&ev[1], &ev[2]).unwrap());
+            }
+        }
+        a.sort_by(|x, y| x.partial_cmp(y).unwrap());
+        b.sort_by(|x, y| x.partial_cmp(y).unwrap());
+        let fl = 2.0 * (m * n * kk) as f64;
+        let (ta, tb) = (a[a.len() / 2] as f64, b[b.len() / 2] as f64);
+        println!("{m}x{n}x{kk}: bf_gemm {ta:.3} ms ({:.0} TFLOPS) | generic {tb:.3} ms ({:.0} TFLOPS)", fl / ta / 1e9, fl / tb / 1e9);
+    }
 }

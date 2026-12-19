@@ -327,13 +327,27 @@ fixtures), at about the same acceptance.
 Formats and precision: the routed experts stay MXFP4 as stored and run W4A8 (MXFP8 activations with the
 scale rounded up, the fc1 output rounded to BF16 before the clamp, as served); the FP8 projections are
 quantized at load from their BF16 masters with the checkpoint's scales (exact in BF16) and kept as BF16;
-everything else is BF16 as stored. The residual streams, the gated DeltaProduct recurrence (the exact
-sequential one) and the router are FP32; the key/value cache and the indexer are FP8 with a power-of-two
-scale per 128 values, as trained; projection inputs go to the GEMMs as two BF16 parts, hi + lo
-(`QUENCH6K_M5_ACT=bf16` rounds them to BF16 instead; `QUENCH6K_M5_HEAD=bf16` likewise for the head).
-Results do not depend on how a sequence is split into chunks. `tools/ref/mistral5_gate.py` checks an
-engine's distributions against the reference's precise mode and the vLLM fork the model was published
-with, using the fork's run-to-run spread as the noise floor.
+everything else is BF16 as stored. The residual streams, the gated DeltaProduct recurrence and the router
+are FP32; the key/value cache and the indexer are FP8 with a power-of-two scale per 128 values, as trained.
+
+Steps of up to 64 rows (decode, MTP verification) and longer steps (prefill) use two sets of kernels. Up to
+64 rows: projection inputs go to the GEMMs as two BF16 parts, hi + lo (`QUENCH6K_M5_ACT=bf16` rounds them to
+BF16 instead; `QUENCH6K_M5_HEAD=bf16` likewise for the head) and the experts run on FP32 cores. Longer steps
+run the experts on the tensor cores as block-scaled MXFP8 x MXFP4 MMAs, each 32-value block's product sum added
+to an FP32 sum in order, and give the projections BF16 inputs (one part), which is at least as precise as the
+reference's MXFP8 inputs to its FP8 projections. The router and the recurrence (each Householder update in
+turn) are the same in both. `QUENCH6K_M5_MMA=0` runs long steps with the short steps' kernels. Experimental,
+for long steps: `QUENCH6K_M5_ROUTER_TC=1` runs the router on the tensor cores (its FP32 input split exactly into
+three BF16 parts); `QUENCH6K_M5_GDP_FUSED=1` fuses each token's three recurrence updates (the state enters only
+through four dot products); `QUENCH6K_M5_W8A8=1` gives the FP8 projections MXFP8 inputs as the reference does
+(measurably less precise).
+Within each set, results do not depend on how a sequence is split into chunks. A chunk of more than 64
+tokens and the same tokens in chunks of at most 64 differ in rounding.
+
+`tools/ref/mistral5_gate.py` checks an engine's distributions against the reference's precise mode and the
+vLLM fork the model was published with. `--policy ref` requires each fixture to be at least as close to the
+precise mode as the fork is, and with `--base` the total over all fixtures to stay within 5% of an earlier
+build; the default policy also bounds the distance to the fork by the fork's run-to-run spread.
 
 ### Nemotron 3 Super / Munin 2.0
 

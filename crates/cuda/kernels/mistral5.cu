@@ -372,6 +372,41 @@ __global__ void gdp_conv_kernel(const float* __restrict__ proj, int ld, int T, c
     state[2 * GCONV + c] = x2;
 }
 
+// gdp_conv_kernel for long chunks without records: grid (channel blocks, token segments of CV_SEG), each output
+// with the same taps and FMA order (the same bits). A segment's first inputs are the proj rows before it (or the
+// state before row 0); segment 0's threads, which alone read the state, write the new state (the last three raw
+// inputs) after reading it.
+constexpr int CV_SEG = 64;
+__global__ void __launch_bounds__(256) gdp_conv_seg_kernel(const float* __restrict__ proj, int ld, int T, const float* __restrict__ w,
+                                                           float* state, float* out) {
+    pdl_wait();
+    pdl_launch_dependents();
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= GCONV) return;
+    const int t0 = blockIdx.y * CV_SEG, t1 = min(T, t0 + CV_SEG);
+    auto raw = [&](int t) { return t >= 0 ? __ldcg(proj + (size_t)t * ld + c) : __ldcg(state + (size_t)(3 + t) * GCONV + c); };
+    float x0 = raw(t0 - 3), x1 = raw(t0 - 2), x2 = raw(t0 - 1);
+    const float w0 = w[c * 4], w1 = w[c * 4 + 1], w2 = w[c * 4 + 2], w3 = w[c * 4 + 3];
+    float n0 = 0.0f, n1 = 0.0f, n2 = 0.0f;
+    if (blockIdx.y == 0) n0 = raw(T - 3), n1 = raw(T - 2), n2 = raw(T - 1);
+    for (int t = t0; t < t1; ++t) {
+        const float x3 = __ldcg(proj + (size_t)t * ld + c);
+        float y = w0 * x0;
+        y = fmaf(w1, x1, y);
+        y = fmaf(w2, x2, y);
+        y = fmaf(w3, x3, y);
+        out[(size_t)t * GCONV + c] = silu_p(y);
+        x0 = x1;
+        x1 = x2;
+        x2 = x3;
+    }
+    if (blockIdx.y == 0) {
+        state[c] = n0;
+        state[GCONV + c] = n1;
+        state[2 * GCONV + c] = n2;
+    }
+}
+
 // The exact sequential gated DeltaProduct recurrence, one block (256 threads) per head. State [GV x GK]
 // FP32 per head: thread (v = tid / 4, quarter = tid % 4) holds S[v][quarter * 32 .. + 32].
 // Per token: S *= exp(g); for j < 3: S += beta_j (v_j - S k_j) k_j^T (k_j l2-normalized); o = S q / sqrt(GK).
@@ -601,6 +636,160 @@ __global__ void __launch_bounds__(32) gdp_scan_seq_kernel(const float* __restric
     cp_async_wait<0>();
 #pragma unroll
     for (int i = 0; i < 32; ++i) st[i] = S[i];
+}
+
+// ---- Fused-update GDP scan (long chunks) ---------------------------------------------------------------------
+//
+// The three Householder updates of a token need the state only through dot products: with S0 = exp(g) S,
+//   d1 = S0 k1, d2 = S0 k2 + delta1 (k1 . k2), d3 = S0 k3 + delta1 (k1 . k3) + delta2 (k2 . k3),
+//   delta_j = beta_j (v_j - d_j), S' = S0 + sum_j delta_j k_j^T, o = S0 q + sum_j delta_j (k_j . q),
+// the same function as gdp_scan_kernel's sequential steps (FP32 throughout; different rounding). The four dot
+// products on S0 are independent, which shortens the per-token dependency chain about threefold.
+//
+// gdp_prep2_kernel: per (token, head) q and k_j l2-normalized in place in conv (as gdp_prep_kernel), and
+// gk[t][h] = {exp(g), beta_1..3, k1.k2, k1.k3, k2.k3, q.k1, q.k2, q.k3, 0, 0} (FP32, GK_ROW floats).
+constexpr int GK_ROW = 12;
+__global__ void __launch_bounds__(128) gdp_prep2_kernel(float* conv, const float* __restrict__ proj, int ld, int dcol, int bcol,
+                                                        const float* __restrict__ a_log, const float* __restrict__ dt_bias, float* gk) {
+    pdl_wait();
+    pdl_launch_dependents();
+    __shared__ float nv[4][GK];
+    const int t = blockIdx.x, h = blockIdx.y, lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    float* row = conv + (size_t)t * GCONV;
+    float* src = warp == 0 ? row + h * GK : row + GQ + (h * GNH + (warp - 1)) * GK;
+    float x[4];
+    float ss = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        x[j] = __ldcg(src + lane * 4 + j);
+        ss = fmaf(x[j], x[j], ss);
+    }
+    ss = warp_sum_p(ss);
+    const float inv = 1.0f / sqrtf(ss + 1e-6f);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        src[lane * 4 + j] = x[j] * inv;
+        nv[warp][lane * 4 + j] = x[j] * inv;
+    }
+    __syncthreads();
+    float* out = gk + ((size_t)t * GH + h) * GK_ROW;
+    // Warps 0, 1: three dot products each ({k1.k2, k1.k3, k2.k3}, {q.k1, q.k2, q.k3}).
+    if (warp < 2) {
+#pragma unroll
+        for (int p = 0; p < 3; ++p) {
+            const int a = warp == 0 ? (p < 2 ? 1 : 2) : 0, b = warp == 0 ? (p == 0 ? 2 : 3) : p + 1;
+            float d = 0.0f;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) d = fmaf(nv[a][lane * 4 + j], nv[b][lane * 4 + j], d);
+            d = warp_sum_p(d);
+            if (lane == 0) out[4 + 3 * warp + p] = d;
+        }
+    } else if (warp == 3 && lane == 0) {
+        const float* pr = proj + (size_t)t * ld;
+        const float A = -expf(a_log[h]);
+        const float xg = __ldcg(pr + dcol + h) + dt_bias[h];
+        const float sp = xg > 20.0f ? xg : log1pf(expf(xg));
+        out[0] = expf(A * sp);
+#pragma unroll
+        for (int j = 0; j < GNH; ++j) out[1 + j] = sigmoid_p(__ldcg(pr + bcol + h * GNH + j));
+        out[10] = 0.0f;
+        out[11] = 0.0f;
+    }
+}
+
+// The recurrence: block = (head, GF_R value rows), one warp per row, lane l holding the row's k elements 4 l .. 4 l + 3.
+// Each token's q, k_1..3, the block's v_j and its gk row are staged GF_D tokens ahead with cp.async; the block syncs
+// once per GF_G tokens. (One row per warp keeps every scheduler of the 188 SMs busy with short per-token chains.)
+constexpr int GF_R = 8, GF_D = 16, GF_G = 4, GF_SLOT = 4 * GK + 3 * GF_R + GK_ROW + 4;  // 552 floats per token
+static_assert(GF_SLOT % 4 == 0, "16-byte slots");
+__global__ void __launch_bounds__(GF_R * 32) gdp_scan_fused_kernel(const float* conv, const float* gk, float* state, int T, float* out, int ldo) {
+    pdl_wait();
+    pdl_launch_dependents();
+    __shared__ __align__(16) float ring[GF_D][GF_SLOT];
+    const int h = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int v = blockIdx.y * GF_R + warp;
+    float* st = state + ((size_t)h * GV + v) * GK;
+    auto issue = [&](int t) {
+        float* slot = ring[t % GF_D];
+        const bool ok = t < T;
+        const float* row = conv + (size_t)(ok ? t : 0) * GCONV;
+        if (tid < 128) {  // q, k1..3: 128 chunks of 16 B
+            const int vec = tid >> 5, piece = tid & 31;
+            cp_async16(slot + vec * GK + piece * 4, (vec == 0 ? row + h * GK : row + GQ + (h * GNH + vec - 1) * GK) + piece * 4, ok);
+        } else if (tid < 128 + 3 * GF_R / 4) {  // v_j of the block's rows
+            const int c = tid - 128, j = c / (GF_R / 4), q = c % (GF_R / 4);
+            cp_async16(slot + 4 * GK + j * GF_R + q * 4, row + GQ + GKW + (h * GNH + j) * GV + blockIdx.y * GF_R + q * 4, ok);
+        } else if (tid < 128 + 3 * GF_R / 4 + 3) {
+            const int c = tid - 128 - 3 * GF_R / 4;
+            cp_async16(slot + 4 * GK + 3 * GF_R + c * 4, gk + ((size_t)(ok ? t : 0) * GH + h) * GK_ROW + c * 4, ok);
+        }
+    };
+#pragma unroll 1
+    for (int t = 0; t < GF_D - GF_G; ++t) {
+        issue(t);
+        cp_async_commit();
+    }
+    float4 S = *reinterpret_cast<const float4*>(st + 4 * lane);
+    const float scale = 1.0f / sqrtf((float)GK);
+#pragma unroll 1
+    for (int t = 0; t < T; ++t) {
+        if (t % GF_G == 0) {
+            cp_async_wait<GF_D - 2 * GF_G>();
+            __syncthreads();
+#pragma unroll 1
+            for (int u = 0; u < GF_G; ++u) {
+                issue(t + GF_D - GF_G + u);
+                cp_async_commit();
+            }
+        }
+        const float* slot = ring[t % GF_D];
+        const float4 g0 = *reinterpret_cast<const float4*>(slot + 4 * GK + 3 * GF_R);
+        const float4 g1 = *reinterpret_cast<const float4*>(slot + 4 * GK + 3 * GF_R + 4);
+        const float4 g2 = *reinterpret_cast<const float4*>(slot + 4 * GK + 3 * GF_R + 8);
+        const float4 kq = *reinterpret_cast<const float4*>(slot + 4 * lane);
+        const float4 k1 = *reinterpret_cast<const float4*>(slot + GK + 4 * lane);
+        const float4 k2 = *reinterpret_cast<const float4*>(slot + 2 * GK + 4 * lane);
+        const float4 k3 = *reinterpret_cast<const float4*>(slot + 3 * GK + 4 * lane);
+        const float v1 = slot[4 * GK + warp], v2 = slot[4 * GK + GF_R + warp], v3 = slot[4 * GK + 2 * GF_R + warp];
+        S.x *= g0.x;
+        S.y *= g0.x;
+        S.z *= g0.x;
+        S.w *= g0.x;
+        float dq = fmaf(S.w, kq.w, fmaf(S.z, kq.z, fmaf(S.y, kq.y, S.x * kq.x)));
+        float d1 = fmaf(S.w, k1.w, fmaf(S.z, k1.z, fmaf(S.y, k1.y, S.x * k1.x)));
+        float e2 = fmaf(S.w, k2.w, fmaf(S.z, k2.z, fmaf(S.y, k2.y, S.x * k2.x)));
+        float e3 = fmaf(S.w, k3.w, fmaf(S.z, k3.z, fmaf(S.y, k3.y, S.x * k3.x)));
+        {
+            // The four warp sums with 9 shuffles: the first two rounds halve the values each lane carries (lanes
+            // 8 j .. 8 j + 7 end with sum j), then the three that every lane needs are broadcast; dq stays in lane 0.
+            const bool hi = lane & 16, b3 = lane & 8;
+            const float r0 = __shfl_xor_sync(0xffffffffu, hi ? dq : e2, 16);
+            const float r1 = __shfl_xor_sync(0xffffffffu, hi ? d1 : e3, 16);
+            const float p0 = (hi ? e2 : dq) + r0, p1 = (hi ? e3 : d1) + r1;
+            float c = (b3 ? p1 : p0) + __shfl_xor_sync(0xffffffffu, b3 ? p0 : p1, 8);
+            c += __shfl_xor_sync(0xffffffffu, c, 4);
+            c += __shfl_xor_sync(0xffffffffu, c, 2);
+            c += __shfl_xor_sync(0xffffffffu, c, 1);
+            dq = c;
+            d1 = __shfl_sync(0xffffffffu, c, 8);
+            e2 = __shfl_sync(0xffffffffu, c, 16);
+            e3 = __shfl_sync(0xffffffffu, c, 24);
+        }
+        // g0 = {exp(g), beta_1..3}, g1 = {k1.k2, k1.k3, k2.k3, q.k1}, g2 = {q.k2, q.k3, 0, 0}
+        const float dl1 = g0.y * (v1 - d1);
+        const float d2 = fmaf(dl1, g1.x, e2);
+        const float dl2 = g0.z * (v2 - d2);
+        const float d3 = fmaf(dl2, g1.z, fmaf(dl1, g1.y, e3));
+        const float dl3 = g0.w * (v3 - d3);
+        const float o = fmaf(dl3, g2.y, fmaf(dl2, g2.x, fmaf(dl1, g1.w, dq)));
+        S.x = fmaf(dl3, k3.x, fmaf(dl2, k2.x, fmaf(dl1, k1.x, S.x)));
+        S.y = fmaf(dl3, k3.y, fmaf(dl2, k2.y, fmaf(dl1, k1.y, S.y)));
+        S.z = fmaf(dl3, k3.z, fmaf(dl2, k2.z, fmaf(dl1, k1.z, S.z)));
+        S.w = fmaf(dl3, k3.w, fmaf(dl2, k2.w, fmaf(dl1, k1.w, S.w)));
+        if (lane == 0) out[(size_t)t * ldo + h * GV + v] = o * scale;
+    }
+    cp_async_wait<0>();
+    *reinterpret_cast<float4*>(st + 4 * lane) = S;
 }
 
 // y = RMSNorm_64(o * silu(z)) * w per (token, head): BF16 [T, GH * GV]. One warp per (token, head).
@@ -2534,10 +2723,21 @@ cudaError_t quench6k_m5_fp8_group(const float* x, int ldx, int rows, int n, uint
 cudaError_t quench6k_m5_gdp_conv(const float* proj, int ld, int T, const float* w, float* state, float* out, float* rec, long rec_ld,
                                  cudaStream_t st) {
     if (T == 0) return cudaSuccess;
+    // Long chunks: token segments in parallel (the same bits).
+    if (!rec && T > CV_SEG)
+        M5_LAUNCH(sq_launch(gdp_conv_seg_kernel, dim3((GCONV + 255) / 256, (T + CV_SEG - 1) / CV_SEG), 256, 0, st, proj, ld, T, w, state, out));
     M5_LAUNCH(sq_launch(gdp_conv_kernel, (GCONV + 255) / 256, 256, 0, st, proj, ld, T, w, state, out, rec, rec_ld));
 }
 
 constexpr int GDP_SPLIT_T = 64;
+
+// The fused-update scan for long chunks (T > GDP_SPLIT_T): gk scratch FP32 [T, GH, GK_ROW].
+extern "C" cudaError_t quench6k_m5_gdp_scan_fused(float* conv, const float* proj, int ld, int dcol, int bcol, const float* a_log,
+                                                  const float* dt_bias, float* gk, float* state, int T, float* out, int ldo, cudaStream_t st) {
+    if (T == 0) return cudaSuccess;
+    SQ_CHECK_LAUNCH(sq_launch(gdp_prep2_kernel, dim3(T, GH), 128, 0, st, conv, proj, ld, dcol, bcol, a_log, dt_bias, gk));
+    M5_LAUNCH(sq_launch(gdp_scan_fused_kernel, dim3(GH, GV / GF_R), GF_R * 32, 0, st, (const float*)conv, (const float*)gk, state, T, out, ldo));
+}
 
 // QUENCH6K_M5_GDP_SEQ=0: long chunks use gdp_scan_kernel<64> (the same bits; for A/B timing).
 static bool gdp_seq_on() {
@@ -2647,10 +2847,24 @@ cudaError_t quench6k_m5_combine_norm(const float* y, int ldy, const int* pair_of
     M5_LAUNCH(sq_launch(combine_norm_kernel, T, CB_T, 0, st, y, ldy, pair_of, wts, w, eps, out_f, ldo));
 }
 
+cudaError_t quench6k_m5_router_logits_tc(const float* u, int ldu, const void* gate, const float* bias, int T, float* sk, cudaStream_t st);
+
+// QUENCH6K_M5_ROUTER_TC=1: the router logits of long steps on the tensor cores (experimental).
+static bool router_tc_on() {
+    static const bool on = [] {
+        const char* e = getenv("QUENCH6K_M5_ROUTER_TC");
+        return e && e[0] == '1';
+    }();
+    return on;
+}
+
 cudaError_t quench6k_m5_router(const float* u, int ldu, const void* gate, const float* bias, float rscale, int T, int* ids,
                                float* wts, float* sk, cudaStream_t st) {
     if (T == 0) return cudaSuccess;
-    if (T >= RT_T && ldu % 4 == 0 && (uintptr_t)u % 16 == 0)
+    // Long steps (more than 64 tokens), opt-in: the logits on the tensor cores (exact three-term split of u, FP32 sums).
+    if (T > 64 && router_tc_on() && ldu % 4 == 0 && (uintptr_t)u % 16 == 0)
+        SQ_CHECK_LAUNCH(quench6k_m5_router_logits_tc(u, ldu, gate, bias, T, sk, st));
+    else if (T >= RT_T && ldu % 4 == 0 && (uintptr_t)u % 16 == 0)
         SQ_CHECK_LAUNCH(sq_launch(router_logits_tiled_kernel, dim3(NE / RT_E, (T + RT_T - 1) / RT_T), RT_E * 32, 0, st, u, ldu,
                                   (const __nv_bfloat16*)gate, bias, T, sk));
     else if (const cudaError_t e = sq_launch(router_logits_kernel, dim3(NE / 8, T), 256, 0, st, u, ldu, (const __nv_bfloat16*)gate, bias, sk); e != cudaSuccess) return e;

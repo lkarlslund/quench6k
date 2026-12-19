@@ -519,6 +519,14 @@ pub struct Workspace {
     pair_tok: u64,
     pair_of: u64,
     lat: u64,
+    /// MXFP8 GEMM inputs for the tensor-core paths: E4M3 codes [chunk, widest K] and E8M0 exponents [chunk, widest K / 32].
+    mxc: u64,
+    mxe: u64,
+    /// The tensor-core expert GEMMs' tile list ([`m5::em_tiles`]).
+    tiles: u64,
+    /// The fused GDP scan's per-token scalars ([`m5::gdp_scan_fused`]).
+    gk: u64,
+    /// fc1 output: FP32 [chunk * KE, EH], or as MXFP8 codes [pairs, EH] then exponents [pairs, EH / 32].
     eh: u64,
     ey: u64,
     acc: u64,
@@ -642,6 +650,10 @@ impl Workspace {
             pair_tok: alloc(c * m5::KE * 4)?,
             pair_of: alloc(c * m5::KE * 4)?,
             lat: alloc(c * m5::LAT * F32)?,
+            mxc: alloc(c * hidden.max(m5::AH * m5::AD).max(2 * d))?,
+            mxe: alloc(c * hidden.max(m5::AH * m5::AD).max(2 * d) / 32)?,
+            tiles: alloc(m5::em_tiles_len(c * m5::KE) * 4)?,
+            gk: alloc(c * m5::GH * m5::GK_ROW * F32)?,
             eh: alloc(c * m5::KE * m5::EH * F32)?,
             ey: alloc(c * m5::KE * m5::LAT * F32)?,
             acc: alloc(c * m5::LAT * F32)?,
@@ -715,6 +727,26 @@ fn overlap_on() -> bool {
     *ON.get_or_init(|| std::env::var("QUENCH6K_M5_OVERLAP").map_or(true, |v| v != "0")) && !prof::on()
 }
 
+/// Steps of more than GEMV_TOKENS rows (prefill): the routed experts on the block-scaled tensor cores (MXFP8
+/// activations x MXFP4 weights as the recipe has them, FP32 sums), BF16 activations into the linears
+/// (QUENCH6K_M5_MMA=0: the FP32 expert kernels and hi + lo activations, the numerics of decode).
+fn mma_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("QUENCH6K_M5_MMA").map_or(true, |v| v != "0"))
+}
+
+/// QUENCH6K_M5_GDP_FUSED=1: long chunks (more than GEMV_TOKENS rows) run the GDP recurrence with the three
+/// Householder updates fused (opt-in until its error over long sequences is measured against FP64).
+fn gdp_fused_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("QUENCH6K_M5_GDP_FUSED").is_ok_and(|v| v == "1"))
+}
+
+fn w8a8_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("QUENCH6K_M5_W8A8").is_ok_and(|v| v == "1"))
+}
+
 fn fuse_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("QUENCH6K_M5_FUSE").map_or(true, |v| v != "0"))
@@ -754,6 +786,21 @@ fn lin_act(f8: &F8Map, s: &Stream, ws: &Workspace, x: u64, ldx: usize, w: u64, y
 fn lin(f8: &F8Map, s: &Stream, ws: &Workspace, x: u64, ldx: usize, w: u64, y: u64, ldy: usize, m: usize, n: usize, kk: usize) -> Result<()> {
     // MXFP8-stored matrices (`f8`): the same bits as their BF16 values, read from the codes.
     let mx = f8.get(&w).copied();
+    if m > GEMV_TOKENS && mma_on() {
+        // Prefill: BF16 activations (one pass) into every linear, at least as precise as the reference (MXFP8
+        // activations into its MXFP8 linears). QUENCH6K_M5_W8A8=1: the reference's MXFP8 activations there
+        // (tensor cores, FP32 sums of the 32-value block partials; measurably less precise, for comparison).
+        if let Some(e) = mx.filter(|_| kk.is_multiple_of(128) && w8a8_on()) {
+            m5::mx8q(s, x, ldx, m, kk, ws.mxc, kk, ws.mxe, kk / 32)?;
+            return m5::mx8_gemm(s, ws.mxc, ws.mxe, w, e, y, ldy, m, n, kk);
+        }
+        m5::split(s, x, ldx, m, kk, ws.xhi, 0, kk)?;
+        let (fmt, sc) = match mx {
+            Some(e) => (WeightFormat::Mxfp8, e),
+            None => (WeightFormat::Bf16, 0),
+        };
+        return k::gemm_f32(s, ws.xhi, kk, fmt, w, kk, sc, y, ldy, m, n, kk, 1.0, false);
+    }
     if let Some(e) = mx.filter(|_| m > SKINNY_ROWS && skinny_lin(true, m, kk)) {
         // Two halves: each row's bits as in a step of its own.
         m5::skinny8(s, x, ldx, w, e, n, kk, y, ldy, SKINNY_ROWS, ws.split)?;
@@ -1319,7 +1366,11 @@ impl Model {
                         };
                         let (proj, cv, o) = (ws.proj + at(seg.row0, ld), ws.conv + at(seg.row0, m5::GCONV), ws.o + at(seg.row0, m5::GZ));
                         op!(s, "gdp.conv", m5::gdp_conv_rec(s, proj, ld, seg.t, g.conv, conv, cv, rc, rld))?;
-                        op!(s, "gdp.scan", m5::gdp_scan_rec(s, cv, proj, ld, g.a_log, g.dt_bias, state, seg.t, o, m5::GZ, rs, rld))?;
+                        if seg.t > GEMV_TOKENS && rs == 0 && gdp_fused_on() {
+                            op!(s, "gdp.scan", m5::gdp_scan_fused(s, cv, proj, ld, g.a_log, g.dt_bias, ws.gk, state, seg.t, o, m5::GZ))?;
+                        } else {
+                            op!(s, "gdp.scan", m5::gdp_scan_rec(s, cv, proj, ld, g.a_log, g.dt_bias, state, seg.t, o, m5::GZ, rs, rld))?;
+                        }
                     }
                     gdp_i += 1;
                     op!(s, "gdp.norm", m5::gdp_gated_norm(s, ws.o, m5::GZ, ws.proj + (m5::G_Z_COL * F32) as u64, ld, g.o_norm, eps, t, 0, ws.x_f))?;
@@ -1490,18 +1541,34 @@ impl Model {
         // kernel quantizes its input and output rows (MXFP8) itself.
         let gemv = t <= GEMV_TOKENS;
         let mx_fused = fuse && gemv;
+        // Many tokens: MXFP8 activations x MXFP4 weights on the tensor cores (the operands of the FP32 kernels;
+        // fc1 writes fc2's MXFP8 input in place of its FP32 output).
+        let tc = !gemv && mma_on();
+        let pairs = t * ke;
+        let (ehc, ehe) = (ws.eh, ws.eh + (pairs * eh) as u64);
         op!(s, "moe.down", {
             lin(&self.f8, s, ws, ws.u_f, d, m.down, ws.lat, lat, t, lat, d)?;
-            if mx_fused { Ok(()) } else { m5::mxfp8_rows(s, ws.lat, lat, t, lat, ws.lat, lat) }
+            if mx_fused {
+                Ok(())
+            } else if tc {
+                m5::mx8q(s, ws.lat, lat, t, lat, ws.mxc, lat, ws.mxe, lat / 32)
+            } else {
+                m5::mxfp8_rows(s, ws.lat, lat, t, lat, ws.lat, lat)
+            }
         })?;
-        op!(s, "moe.fc1", if mx_fused {
+        op!(s, "moe.fc1", if tc {
+            m5::em_tiles(s, ws.offsets, ws.tiles)?;
+            m5::expert_mma(s, true, ws.mxc, ws.mxe, ws.pair_tok, ws.tiles, pairs, m.w1c, m.w1s, eh, lat, cfg.clamp, 0, 0, ehc, ehe)
+        } else if mx_fused {
             m5::expert_gemv_fc1_mx(s, ws.lat, lat, ws.pair_tok, ws.offsets, t * ke, m.w1c, m.w1s, eh, lat, cfg.clamp, ws.eh, eh)
         } else if gemv {
             m5::expert_gemv(s, true, ws.lat, lat, ws.pair_tok, ws.offsets, t * ke, m.w1c, m.w1s, eh, lat, cfg.clamp, ws.eh, eh)
         } else {
             m5::expert_gemm(s, true, ws.lat, lat, ws.pair_tok, ws.offsets, t * ke, m.w1c, m.w1s, eh, lat, cfg.clamp, ws.eh, eh)
         })?;
-        op!(s, "moe.fc2", {
+        op!(s, "moe.fc2", if tc {
+            m5::expert_mma(s, false, ehc, ehe, 0, ws.tiles, pairs, m.w2c, m.w2s, lat, eh, cfg.clamp, ws.ey, lat, 0, 0)
+        } else {
             if !mx_fused {
                 m5::mxfp8_rows(s, ws.eh, eh, t * ke, eh, ws.eh, eh)?;
             }
