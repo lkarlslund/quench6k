@@ -308,6 +308,10 @@ cells as `mistral_common` does (PNG decodes to the same pixels; other formats ma
 decoding), and the vision tower (FP32) encodes each image alone, so an image's embeddings do not depend
 on the request's other images; recent images' embeddings are kept for the next turn.
 
+The server prefills in steps of 8192 tokens (`QUENCH6K_M5_CHUNK`): its workspace takes 6.1 GiB, 4 GiB more
+than with steps of 2048, for about 10% faster prefill; requests that decode meanwhile wait up to about 0.9 s
+for a step (0.5 s with 2048).
+
 The MTP layer drafts up to `QUENCH6K_M5_DRAFTS` tokens per pass (default 2), stopping once the drafts'
 stated probabilities multiply to less than `QUENCH6K_M5_STOP_CONF` (default 0.7); `QUENCH6K_M5_MTP=0`
 does not load the layer. Verification steps keep each row's GDP states as records and commit the
@@ -933,6 +937,7 @@ the inspector's edits.
 | `QUENCH6K_NEM_DUMP=DIR`, `QUENCH6K_NEM_LOG_PREFILL=1`, `QUENCH6K_NEM_PROFILE=1\|decode` | Nemotron-H debugging: hidden states after each layer; the server logs each prefill call's tokens and position; `bench` puts its prefills (or decode steps 9 on) in a profiler capture range |
 | `QUENCH6K_NEM_VC_DUMP=DIR`, `QUENCH6K_NEM_VC_BISECT=1` | Nemotron-H `batch-check --verify`: the first step's per-layer states alone and batched; the first batched step again with a device wait before each kind of launch in turn |
 | `QUENCH6K_NEM_TIME_ROWS=N` | Nemotron-H kernel tests (`time_experts`, `time_dense`): the prefill rows timed |
+| `QUENCH6K_M5_CHUNK=N` | Mistral 5 server: tokens per prefill step (default 8192; the workspace takes about 0.65 GiB per 1024) |
 | `QUENCH6K_M5_DRAFTS=N` | Mistral 5 server: most MTP drafts per pass (default 2, at most 3) |
 | `QUENCH6K_M5_STOP_CONF=P` | Mistral 5: no further draft once the drafts' stated probabilities multiply below P (default 0.7) |
 | `QUENCH6K_M5_MTP=0` | Mistral 5: do not load the MTP layer (no drafts) |

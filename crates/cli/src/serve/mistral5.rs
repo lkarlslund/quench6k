@@ -21,8 +21,9 @@ use quench6k_engine::session::ImageInput;
 
 use super::slots::{After, Draft, Drafter, Drafting, Fed, GpuSampler, Shared, SlotEngine, SlotSampler, StepCandidates};
 
-/// Tokens per prefill call (the workspace's step size).
-const CHUNK: usize = 2048;
+/// Tokens per prefill call (the workspace's step size) by default (QUENCH6K_M5_CHUNK). The workspace grows
+/// by about 0.65 GiB per 1024 tokens; long steps run faster with more rows (8192: +11% prefill at 8K over 2048).
+const CHUNK: usize = 8192;
 /// Drafts per pass by default (QUENCH6K_M5_DRAFTS).
 const DRAFTS: usize = 2;
 /// Drafting stops once the drafts' stated probabilities multiply below this (QUENCH6K_M5_STOP_CONF).
@@ -35,6 +36,7 @@ pub(super) struct Engine<'m> {
     s: &'m Stream,
     vision: Option<&'m Vision>,
     ws: Workspace,
+    chunk: usize,
     drafts: usize,
     stop_conf: f32,
     /// Sampling candidates of the last batched step.
@@ -59,15 +61,16 @@ impl<'m> Engine<'m> {
         };
         let stop_conf = std::env::var("QUENCH6K_M5_STOP_CONF").ok().and_then(|v| v.parse().ok()).unwrap_or(STOP_CONF);
         let rows = 1 + drafts;
-        let ws = Workspace::with_seqs(model, CHUNK, seqs * rows, context + 8, seqs, rows.max(2))?;
+        let chunk = std::env::var("QUENCH6K_M5_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(CHUNK).max(seqs * rows);
+        let ws = Workspace::with_seqs(model, chunk, seqs * rows, context + 8, seqs, rows.max(2))?;
         eprintln!(
-            "mistral5 worker: workspace {:.2} GiB; {} bytes per position, {:.0} MiB of recurrent state per sequence (and per snapshot); {drafts} drafts, stop at {stop_conf}",
+            "mistral5 worker: workspace {:.2} GiB ({chunk}-token prefill steps); {} bytes per position, {:.0} MiB of recurrent state per sequence (and per snapshot); {drafts} drafts, stop at {stop_conf}",
             free.saturating_sub(quench6k_cuda::mem_info().map_or(0, |(f, _)| f)) as f64 / (1u64 << 30) as f64,
             State::position_bytes(model, drafts > 0),
             State::state_bytes(model) as f64 / (1u64 << 20) as f64
         );
         let cand = StepCandidates::shared("mistral5", model.cfg.vocab, seqs * rows)?;
-        Ok(Self { model, s, vision, ws, drafts, stop_conf, cand, eos, keys: Vec::new(), cache: Vec::new() })
+        Ok(Self { model, s, vision, ws, chunk, drafts, stop_conf, cand, eos, keys: Vec::new(), cache: Vec::new() })
     }
 }
 
@@ -95,7 +98,7 @@ impl<'m> SlotEngine for Engine<'m> {
         "mistral5"
     }
     fn chunk(&self) -> usize {
-        CHUNK
+        self.chunk
     }
     fn max_step(&self) -> usize {
         1 + self.drafts
@@ -178,7 +181,7 @@ impl<'m> SlotEngine for Engine<'m> {
         let find = |k: u64| self.cache.iter().chain(&fresh).find(|(c, _)| *c == k).map(|(_, e)| e).unwrap();
         let parts: Vec<&Embeddings> = order.iter().map(|&k| find(k)).collect();
         let emb = Embeddings::concat(self.s, &parts)?;
-        st.images = Some(ImageRows::new(emb, prompt, CHUNK)?);
+        st.images = Some(ImageRows::new(emb, prompt, self.chunk)?);
         // The cache: this request's images most recent.
         let mut used: Vec<(u64, Embeddings)> = fresh;
         for &k in &order {
