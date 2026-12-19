@@ -10,6 +10,16 @@ Per fixture (completion positions only; KL is the top-k estimate of mistral5_com
 - engine vs fork: mean KL <= max(floor KL, B-vs-fork KL) x (1 + margin) and top-1 >= min(floor, B-vs-fork) top-1;
 - no NLL drift: |NLL(engine) - NLL(B)| <= max(|NLL(fork) - NLL(B)|, 0.005) x 1.5.
 
+Policy `--policy ref` (the reference as the bar: the engine against the precise mode B no worse than the fork):
+- engine vs B: mean KL <= B-vs-fork KL x (1 + margin) and top-1 >= B-vs-fork top-1;
+- the same NLL check;
+- with `--base DIR` (an earlier engine's scores): over all the fixtures given, position-weighted, the engine-vs-B
+  mean KL <= the earlier engine's x (1 + --agg-margin, default 0.05), so the engine does not drift toward the fork's
+  distance;
+- engine vs fork and the floor are printed but advisory: the fork is as far from B as the noise of its own reruns
+  allows, so an engine that is closer to B fails them on near-ties whenever its bits change.
+The default policy (`fork`) keeps the checks above for comparisons with earlier runs.
+
 Top-1 slack: where the floor is measured on few completion positions (<= --few, default 256), one position of a
 fixture is a large step in its top-1 rate, and a single near-tie that flips between runs decides the check. There
 the top-1 checks allow one position (1 / positions) below the floor; longer fixtures get no slack.
@@ -50,8 +60,12 @@ def main():
     ap.add_argument("--few", type=int, default=256, help="floors on at most this many positions get one position of top-1 slack")
     ap.add_argument("--fork-embeds", help="directory of <fixture>.{bin,json}: engine runs on the fork's image embeddings")
     ap.add_argument("--json", help="write the per-fixture numbers here")
+    ap.add_argument("--policy", choices=("fork", "ref"), default="fork", help="fork: the floor and the fork bound the engine; ref: the fork's distance to B does")
+    ap.add_argument("--base", help="policy ref: directory of an earlier engine's <fixture>.{bin,json} for the aggregate check")
+    ap.add_argument("--agg-margin", type=float, default=0.05)
     args = ap.parse_args()
     out, failed = {}, []
+    agg = {"pos": 0, "kl": 0.0, "base_kl": 0.0}
     hdr = (f"{'fixture':16s} {'pos':>5s} | {'eng-B top1':>10s} {'KL':>8s} | {'eng-fork top1':>13s} {'KL':>8s} | "
            f"{'B-fork top1':>11s} {'KL':>8s} | {'floor top1':>10s} {'KL':>8s} | {'dNLL':>7s} | verdict")
     print(hdr)
@@ -74,13 +88,26 @@ def main():
             floor = bf
         m = 1 + args.margin
         slack = 1.0 / floor["positions"] if 0 < floor["positions"] <= args.few else 0.0
-        checks = {
-            "eng-B KL": eb["mean_kl"] <= floor["mean_kl"] * m,
-            "eng-B top1": eb["top1_agree_ties"] >= floor["top1_agree_ties"] - slack - 1e-9,
-            "eng-fork KL": ef["mean_kl"] <= max(floor["mean_kl"], bf["mean_kl"]) * m,
-            "eng-fork top1": ef["top1_agree_ties"] >= min(floor["top1_agree_ties"], bf["top1_agree_ties"]) - slack - 1e-9,
-            "NLL drift": abs(eb["nll_b"] - eb["nll_a"]) <= max(abs(bf["nll_b"] - bf["nll_a"]), 0.005) * 1.5,
-        }
+        nll_ok = abs(eb["nll_b"] - eb["nll_a"]) <= max(abs(bf["nll_b"] - bf["nll_a"]), 0.005) * 1.5
+        if args.policy == "ref":
+            slack = 1.0 / bf["positions"] if 0 < bf["positions"] <= args.few else 0.0
+            checks = {
+                "eng-B KL": eb["mean_kl"] <= bf["mean_kl"] * m,
+                "eng-B top1": eb["top1_agree_ties"] >= bf["top1_agree_ties"] - slack - 1e-9,
+                "NLL drift": nll_ok,
+            }
+            agg["pos"] += eb["positions"]
+            agg["kl"] += eb["mean_kl"] * eb["positions"]
+            if args.base:
+                agg["base_kl"] += comp(b, load(pathlib.Path(args.base) / f"{fx}{args.suffix}"))["mean_kl"] * eb["positions"]
+        else:
+            checks = {
+                "eng-B KL": eb["mean_kl"] <= floor["mean_kl"] * m,
+                "eng-B top1": eb["top1_agree_ties"] >= floor["top1_agree_ties"] - slack - 1e-9,
+                "eng-fork KL": ef["mean_kl"] <= max(floor["mean_kl"], bf["mean_kl"]) * m,
+                "eng-fork top1": ef["top1_agree_ties"] >= min(floor["top1_agree_ties"], bf["top1_agree_ties"]) - slack - 1e-9,
+                "NLL drift": nll_ok,
+            }
         ok = all(checks.values())
         if not ok:
             failed.append(fx)
@@ -93,7 +120,16 @@ def main():
     if args.json:
         pathlib.Path(args.json).write_text(json.dumps(out, indent=1, default=float) + "\n")
     print(f"{len(args.fixtures) - len(failed)}/{len(args.fixtures)} pass" + (f"; failed: {' '.join(failed)}" if failed else ""))
-    return 1 if failed else 0
+    agg_ok = True
+    if args.policy == "ref" and agg["pos"]:
+        kl = agg["kl"] / agg["pos"]
+        line = f"aggregate eng-B KL {kl:.3e} over {agg['pos']} positions"
+        if args.base:
+            bk = agg["base_kl"] / agg["pos"]
+            agg_ok = kl <= bk * (1 + args.agg_margin)
+            line += f"; base {bk:.3e} (limit {bk * (1 + args.agg_margin):.3e}): {'PASS' if agg_ok else 'FAIL'}"
+        print(line)
+    return 1 if failed or not agg_ok else 0
 
 
 if __name__ == "__main__":

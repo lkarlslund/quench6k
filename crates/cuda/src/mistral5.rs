@@ -89,6 +89,13 @@ pub mod ffi {
         pub fn quench6k_m5_combine_norm(y: *const f32, ldy: c_int, pair_of: *const i32, wts: *const f32, t: c_int, w: *const f32, eps: f32, out_f: *mut f32, ldo: c_int, st: Stream) -> Error;
         pub fn quench6k_m5_skinny_act(x: *const f32, ldx: c_int, w: *const c_void, n: c_int, k: c_int, y: *mut f32, ldy: c_int, m: c_int, split: c_int, act_c: f32, st: Stream) -> Error;
         pub fn quench6k_m5_skinny8_act(x: *const f32, ldx: c_int, w: *const u8, we: *const u8, n: c_int, k: c_int, y: *mut f32, ldy: c_int, m: c_int, split: c_int, act_c: f32, st: Stream) -> Error;
+        pub fn quench6k_m5_mx8q(x: *const f32, ldx: c_int, rows: c_int, n: c_int, codes: *mut u8, ldc: c_int, exps: *mut u8, lde: c_int, st: Stream) -> Error;
+        pub fn quench6k_m5_em_max_tiles(pairs: c_int) -> c_int;
+        pub fn quench6k_m5_em_tiles(plan: *const i32, tiles: *mut i32, st: Stream) -> Error;
+        pub fn quench6k_m5_expert_mma(mode: c_int, xc: *const u8, xe: *const u8, pair_tok: *const i32, tiles: *const i32, pairs: c_int, wc: *const u8, ws: *const u8, n: c_int, k: c_int, clamp_c: f32, y: *mut f32, ldy: c_int, yc: *mut u8, ye: *mut u8, st: Stream) -> Error;
+        pub fn quench6k_m5_mx8_gemm(xc: *const u8, xe: *const u8, wc: *const u8, we: *const u8, y: *mut f32, ldy: c_int, m: c_int, n: c_int, k: c_int, st: Stream) -> Error;
+        pub fn quench6k_m5_gdp_scan_fused(conv: *mut f32, proj: *const f32, ld: c_int, dcol: c_int, bcol: c_int, a_log: *const f32, dt_bias: *const f32, gk: *mut f32, state: *mut f32, t: c_int, out: *mut f32, ldo: c_int, st: Stream) -> Error;
+        pub fn quench6k_m5_bf_gemm(x: *const c_void, ldx: c_int, w: *const c_void, y: *mut f32, ldy: c_int, m: c_int, n: c_int, k: c_int, st: Stream) -> Error;
         pub fn quench6k_m5_mxfp4_decode(wc: *const u8, ws: *const u8, n: c_int, k: c_int, out: *mut f32, st: Stream) -> Error;
     }
 }
@@ -527,4 +534,61 @@ pub fn expert_gemv(
             s.raw()
         )
     )
+}
+
+/// Dynamic MXFP8 of FP32 rows x [rows, cols] as E4M3 codes [rows, cols] (row stride `ldc`) and E8M0 exponents
+/// [rows, cols / 32] (row stride `lde`): the values of [`mxfp8_rows`] (code x 2^(exponent - 127)).
+pub fn mx8q(s: &Stream, x: u64, ldx: usize, rows: usize, cols: usize, codes: u64, ldc: usize, exps: u64, lde: usize) -> Result<()> {
+    go!("m5_mx8q", ffi::quench6k_m5_mx8q(f(x), n(ldx), n(rows), n(cols), bm(codes), n(ldc), bm(exps), n(lde), s.raw()))
+}
+
+/// Length (i32) of the tile list [`em_tiles`] writes for `pairs` pairs.
+pub fn em_tiles_len(pairs: usize) -> usize {
+    4 + 4 * unsafe { ffi::quench6k_m5_em_max_tiles(n(pairs)) as usize }
+}
+
+/// The tensor-core expert GEMMs' tile list from the MoE plan ([`moe_plan`]).
+pub fn em_tiles(s: &Stream, plan: u64, tiles: u64) -> Result<()> {
+    go!("m5_em_tiles", ffi::quench6k_m5_em_tiles(i(plan), im(tiles), s.raw()))
+}
+
+/// Grouped expert GEMM on the block-scaled tensor cores: MXFP8 activations (codes `xc` [rows, k], E8M0 exponents
+/// `xe` [rows, k / 32]) x the MXFP4 weights, FP32 accumulation; tiles from [`em_tiles`]. fc1 (`fc1` true): x rows by
+/// pair_tok, output BF16-rounded, relu(c tanh(y / c))^2, then MXFP8 per 32 as codes `yc` [pairs, rows] and exponents
+/// `ye` [pairs, rows / 32]; fc2: x rows = pairs, FP32 output y [pairs, rows] (row stride `ldy`).
+#[allow(clippy::too_many_arguments)]
+pub fn expert_mma(s: &Stream, fc1: bool, xc: u64, xe: u64, pair_tok: u64, tiles: u64, pairs: usize, wc: u64, ws: u64, rows: usize, k: usize, clamp_c: f32, y: u64, ldy: usize, yc: u64, ye: u64) -> Result<()> {
+    go!(
+        "m5_expert_mma",
+        ffi::quench6k_m5_expert_mma(if fc1 { 0 } else { 1 }, b(xc), b(xe), i(pair_tok), i(tiles), n(pairs), b(wc), b(ws), n(rows), n(k), clamp_c, fm(y), n(ldy), bm(yc), bm(ye), s.raw())
+    )
+}
+
+/// Y [m, n] FP32 (row stride `ldy`) = X . W^T on the block-scaled tensor cores: X as MXFP8 ([`mx8q`]: codes [m, k],
+/// exponents [m, k / 32]), W as the stored MXFP8 codes [n, k] and exponents `we` [n, k / 32]; FP32 sums.
+/// k % 128 == 0.
+#[allow(clippy::too_many_arguments)]
+pub fn mx8_gemm(s: &Stream, xc: u64, xe: u64, w: u64, we: u64, y: u64, ldy: usize, m: usize, cols: usize, k: usize) -> Result<()> {
+    go!("m5_mx8_gemm", ffi::quench6k_m5_mx8_gemm(b(xc), b(xe), b(w), b(we), fm(y), n(ldy), n(m), n(cols), n(k), s.raw()))
+}
+
+/// Floats of the [`gdp_scan_fused`] scratch per token.
+pub const GK_ROW: usize = 12;
+
+/// The GDP recurrence for long chunks with the three Householder updates fused (the state is needed only through
+/// four dot products per token; the same function as [`gdp_scan`], FP32, different rounding). Normalizes q and k
+/// in place in `conv` (as gdp_scan does for long chunks); `gk`: scratch FP32 [t, GH, GK_ROW].
+#[allow(clippy::too_many_arguments)]
+pub fn gdp_scan_fused(s: &Stream, conv: u64, proj: u64, ld: usize, a_log: u64, dt_bias: u64, gk: u64, state: u64, t: usize, out: u64, ldo: usize) -> Result<()> {
+    go!(
+        "m5_gdp_scan_fused",
+        ffi::quench6k_m5_gdp_scan_fused(fm(conv), f(proj), n(ld), n(G_DECAY_COL), n(G_BETA_COL), f(a_log), f(dt_bias), fm(gk), fm(state), n(t), fm(out), n(ldo), s.raw())
+    )
+}
+
+/// `y` [m, cols] FP32 (row stride ldy) = x . w^T on the BF16 tensor cores, x BF16 [m, k] (row stride ldx), w BF16
+/// [cols, k]; each 64-k tile's partial is added to the FP32 sum in order. k a multiple of 64.
+#[allow(clippy::too_many_arguments)]
+pub fn bf_gemm(s: &Stream, x: u64, ldx: usize, w: u64, y: u64, ldy: usize, m: usize, cols: usize, k: usize) -> Result<()> {
+    go!("m5_bf_gemm", ffi::quench6k_m5_bf_gemm(p(x), n(ldx), p(w), fm(y), n(ldy), n(m), n(cols), n(k), s.raw()))
 }
