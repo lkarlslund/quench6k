@@ -15,7 +15,7 @@ use quench6k_cuda::kernels::{self as k, WeightFormat};
 use quench6k_cuda::mistral5 as m5;
 use quench6k_cuda::{DeviceBuffer, Event, Graph, Stream, VmBuffer};
 
-use super::{F8Map, Ffn, Mixer, MixerKind, Model};
+use super::{DraftHead, F8Map, Ffn, Mixer, MixerKind, Model, draft};
 
 const F32: usize = 4;
 const BF: usize = 2;
@@ -569,8 +569,8 @@ pub struct Workspace {
     pub mout: u64,
     /// The last MTP pass's last output row (the next draft's hidden input).
     mout_last: std::cell::Cell<u64>,
-    /// Captured MTP passes by (rows, key-count bucket, cache, heads).
-    mgraphs: std::cell::RefCell<std::collections::HashMap<(usize, usize, u64, bool), Graph>>,
+    /// Captured MTP passes by (rows, key-count bucket, cache, heads, draft head).
+    mgraphs: std::cell::RefCell<std::collections::HashMap<(usize, usize, u64, bool, usize), Graph>>,
 
     _buffers: Vec<DeviceBuffer>,
 }
@@ -947,16 +947,13 @@ impl Model {
         }
         // The pass's last row drafts; each further draft is one row (the previous draft's MTP output as the
         // hidden input, the draft as the token).
-        let vocab = self.cfg.vocab;
+        let width = self.draft_width();
         let mut pos = st.pos;
         loop {
-            k::argmax(s, ws.logits, 1, vocab, vocab, ws.argmax_scratch, ws.argmax_out)?;
-            k::row_lse(s, ws.logits, 1, vocab, vocab, ws.argmax_out, ws.lse, ws.target)?;
-            let tok = s.download::<i32>(ws.argmax_out, 1)?[0];
-            let lse = s.download::<f32>(ws.lse, 1)?[0];
-            let tgt = s.download::<f32>(ws.target, 1)?[0];
+            let (toks, conf) = self.draft_picks(ws, s, 1, width)?;
+            let tok = toks[0];
             out.tokens.push(tok);
-            out.conf.push((tgt - lse).exp());
+            out.conf.push(conf[0]);
             if out.tokens.len() >= want || !more(&out.conf) {
                 break;
             }
@@ -1064,23 +1061,18 @@ impl Model {
             let g = segs[seg_of[j].unwrap()];
             ws.mout + row(g.row0 + g.n - 1)
         }).collect();
-        let vocab = self.cfg.vocab;
         while !drafting.is_empty() {
             let k = drafting.len();
             ensure!(k <= ws.head_rows, "{k} drafting sequences (head rows {})", ws.head_rows);
             for (i, &src) in last_rows.iter().enumerate() {
                 s.copy_d2d(ws.gath + row(i), src, d * F32)?;
             }
-            self.logits_to(ws, s, ws.gath, k, ws.logits)?;
-            k::argmax(s, ws.logits, k, vocab, vocab, ws.argmax_scratch, ws.argmax_out)?;
-            k::row_lse(s, ws.logits, k, vocab, vocab, ws.argmax_out, ws.lse, ws.target)?;
-            let toks = s.download::<i32>(ws.argmax_out, k)?;
-            let lse = s.download::<f32>(ws.lse, k)?;
-            let tgt = s.download::<f32>(ws.target, k)?;
+            let width = self.draft_logits(ws, s, ws.gath, k)?;
+            let (toks, conf) = self.draft_picks(ws, s, k, width)?;
             let mut cont = Vec::new();
             for (i, &j) in drafting.iter().enumerate() {
                 out[j].tokens.push(toks[i]);
-                out[j].conf.push((tgt[i] - lse[i]).exp());
+                out[j].conf.push(conf[i]);
                 if out[j].tokens.len() < wants[j] && more(j, &out[j].conf) {
                     cont.push(i);
                 }
@@ -1178,7 +1170,7 @@ impl Model {
         let head = if heads { Some(n - 1) } else { None };
         if img == 0 && n <= GRAPH_ROWS && graphs_on(ws) {
             let kmax = (pos + n).div_ceil(GRAPH_KEYS) * GRAPH_KEYS;
-            let key = (n, kmax, c.kv, heads);
+            let key = (n, kmax, c.kv, heads, if heads { self.draft_sel.load(std::sync::atomic::Ordering::Relaxed).min(self.draft.len()) } else { 0 });
             let mut graphs = ws.mgraphs.borrow_mut();
             if !graphs.contains_key(&key) {
                 if graphs.len() >= MAX_GRAPHS {
@@ -1223,7 +1215,7 @@ impl Model {
             m5::rmsnorm(s, ws.mx, d, n, d, m.out_norm, eps, 0, d, ws.mout)
         })?;
         if let Some(r) = head {
-            self.logits_at(ws, s, ws.mout + (r * d * F32) as u64, 1)?;
+            self.draft_logits(ws, s, ws.mout + (r * d * F32) as u64, 1)?;
         }
         Ok(())
     }
@@ -1575,6 +1567,57 @@ impl Model {
             op!(s, "head", m5::skinny(s, h + (r0 * d * F32) as u64, d, self.head, v, d, out + (r0 * v * F32) as u64, v, n, split))?;
         }
         Ok(())
+    }
+
+    /// The draft head drafts use now ([`Model::draft`] at `draft_sel`), or None for the full head.
+    pub fn draft_head(&self) -> Option<&DraftHead> {
+        self.draft.get(self.draft_sel.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// Columns of the draft logits ([`Model::draft_logits`]).
+    fn draft_width(&self) -> usize {
+        self.draft_head().map_or(self.cfg.vocab, |h| h.rows)
+    }
+
+    /// Draft logits FP32 [rows, width] in `ws.logits` for the MTP layer's FP32 output rows [rows, D] at `h`, in
+    /// groups of up to SKINNY_ROWS rows: the draft head's rows (width its row count) or the full head's (width
+    /// vocab). Returns the width. Enqueues only (capturable).
+    fn draft_logits(&self, ws: &Workspace, s: &Stream, h: u64, rows: usize) -> Result<usize> {
+        let Some(dh) = self.draft_head() else {
+            self.logits_to(ws, s, h, rows, ws.logits)?;
+            return Ok(self.cfg.vocab);
+        };
+        ensure!(rows <= ws.head_rows, "{rows} draft rows (workspace {})", ws.head_rows);
+        let d = m5::D;
+        let n = dh.rows;
+        let split = std::env::var("QUENCH6K_M5_HEAD").map(|v| v != "bf16").unwrap_or(true);
+        for r0 in (0..rows).step_by(SKINNY_ROWS) {
+            let m = SKINNY_ROWS.min(rows - r0);
+            let (x, y) = (h + (r0 * d * F32) as u64, ws.logits + (r0 * n * F32) as u64);
+            op!(s, "draft.head", match dh.format {
+                draft::Format::Bf16 => m5::skinny(s, x, d, dh.w, n, d, y, n, m, split),
+                draft::Format::Mx => m5::skinny8(s, x, d, dh.w, dh.we, n, d, y, n, m, split),
+            })?;
+        }
+        Ok(n)
+    }
+
+    /// The greedy draft of each of `rows` rows of draft logits (`width` columns, [`Model::draft_logits`]) and
+    /// its stated probability: the softmax over those columns.
+    fn draft_picks(&self, ws: &Workspace, s: &Stream, rows: usize, width: usize) -> Result<(Vec<i32>, Vec<f32>)> {
+        k::argmax(s, ws.logits, rows, width, width, ws.argmax_scratch, ws.argmax_out)?;
+        k::row_lse(s, ws.logits, rows, width, width, ws.argmax_out, ws.lse, ws.target)?;
+        let idx = s.download::<i32>(ws.argmax_out, rows)?;
+        let lse = s.download::<f32>(ws.lse, rows)?;
+        let tgt = s.download::<f32>(ws.target, rows)?;
+        let toks = match self.draft_head() {
+            Some(dh) if !dh.ids.is_empty() => {
+                ensure!(width == dh.rows, "draft logits of {width} columns, the draft head has {}", dh.rows);
+                idx.iter().map(|&i| dh.ids[i as usize]).collect()
+            }
+            _ => idx,
+        };
+        Ok((toks, tgt.iter().zip(&lse).map(|(t, l)| (t - l).exp()).collect()))
     }
 
     /// The logits of rows 0 .. rows of `ws.hf` (a batched step's) into `ws.logits` ([`Model::logits_to`]).

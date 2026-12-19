@@ -11,12 +11,15 @@
 //! - BF16 projections as stored; the "FP8" projections (BF16 masters with an F32 power-of-two scale per 1 x 32
 //!   block) quantized at load to E4M3 x scale, which is exact in BF16, and kept as BF16;
 //! - routed experts MXFP4 as stored (E2M1 codes, E8M0 scale per 32), stacked per layer;
-//! - the embedding and the head BF16; norms and other small vectors FP32.
+//! - the embedding and the head BF16; norms and other small vectors FP32;
+//! - with the MTP layer, a draft head for its drafts: the head's rows of the most frequent tokens as MXFP8
+//!   ([`draft`]).
 //!
 //! The MTP layer (`mtp_*`, when params.json has an `mtp` block) is loaded with the text model: one single-stream
 //! block (sparse MQA with its own indexer and a BF16 KV cache, a shortcut latent MoE) applied up to `mtp.depth`
 //! times in a chain ([`forward`]). Vision tensors are loaded by [`vision`].
 
+pub mod draft;
 pub mod forward;
 pub mod image;
 pub mod vision;
@@ -571,6 +574,17 @@ pub struct Block {
     pub ffn: Option<(Read, Write, Ffn)>,
 }
 
+/// The draft head ([`draft`]): rows of the head for the token ids `ids`, BF16 or MXFP8.
+pub struct DraftHead {
+    /// Row r's token id, ascending; empty: row r is token r (every token).
+    pub ids: Vec<i32>,
+    pub rows: usize,
+    /// BF16 [rows, D], or MXFP8 E4M3 codes [rows, D] with E8M0 exponents `we` [rows, D / 32].
+    pub w: u64,
+    pub we: u64,
+    pub format: draft::Format,
+}
+
 /// Matrices stored as MXFP8 (see `Loader::linear_mx`): the codes' address to the exponents' address.
 pub type F8Map = std::collections::HashMap<u64, u64>;
 
@@ -583,6 +597,10 @@ pub struct Model {
     pub head: u64,
     pub readout: Read,
     pub mtp: Option<Mtp>,
+    /// The MTP layer's draft heads ([`draft`]; usually one); none: drafts use `head`.
+    pub draft: Vec<DraftHead>,
+    /// The draft head drafts use: an index into `draft`, or past its end for `head` (A/B timing).
+    pub draft_sel: std::sync::atomic::AtomicUsize,
     pub device_bytes: usize,
     /// Device bytes by part, in load order.
     pub parts: Vec<(String, usize)>,
@@ -742,6 +760,59 @@ impl<'a> Loader<'a> {
         }
         self.read_bytes += bytes;
         Ok(dst)
+    }
+
+    /// [`Self::big_bf16`] for the head, and a draft head for each of `drafts` (format, the ids of its rows or
+    /// None for all), read again from the checkpoint.
+    fn head(&mut self, name: &str, shape: &[usize], drafts: Vec<(draft::Format, Option<Vec<i32>>)>) -> Result<(u64, Vec<DraftHead>)> {
+        let head = self.big_bf16("head", name, shape)?;
+        let mut out = Vec::with_capacity(drafts.len());
+        for (format, ids) in drafts {
+            out.push(self.draft_head(name, shape, format, ids)?);
+        }
+        Ok((head, out))
+    }
+
+    fn draft_head(&mut self, name: &str, shape: &[usize], format: draft::Format, ids: Option<Vec<i32>>) -> Result<DraftHead> {
+        let (vocab, k) = (shape[0], shape[1]);
+        let rows = ids.as_ref().map_or(vocab, |v| v.len());
+        ensure!(rows.is_multiple_of(8) && k.is_multiple_of(128), "draft head of {rows} rows");
+        let ids = ids.unwrap_or_default();
+        if self.s.is_none() {
+            self.alloc("draft head", match format {
+                draft::Format::Bf16 => rows * k * 2,
+                draft::Format::Mx => rows * k + rows * k / 32,
+            })?;
+            return Ok(DraftHead { ids, rows, w: 0, we: 0, format });
+        }
+        // Whole runs of consecutive ids at a time.
+        let info = self.ck.get(name)?.clone();
+        let file = &self.ck.files[info.file].file;
+        let row = k * 2;
+        let mut sel = vec![0u16; rows * k];
+        let mut runs: Vec<(usize, usize, usize)> = Vec::new(); // (first id, count, first row)
+        if ids.is_empty() {
+            runs.push((0, vocab, 0));
+        }
+        for (r, &id) in ids.iter().enumerate() {
+            match runs.last_mut() {
+                Some(last) if last.0 + last.1 == id as usize => last.1 += 1,
+                _ => runs.push((id as usize, 1, r)),
+            }
+        }
+        for (id0, n, r0) in runs {
+            let dst = unsafe { std::slice::from_raw_parts_mut(sel[r0 * k..(r0 + n) * k].as_mut_ptr().cast::<u8>(), n * row) };
+            crate::fileio::read_exact_at(file, dst, info.offset + (id0 * row) as u64)?;
+        }
+        self.read_bytes += rows * row;
+        let (w, we) = match format {
+            draft::Format::Bf16 => (self.upload("draft head", &sel)?, 0),
+            draft::Format::Mx => {
+                let (codes, exps) = draft::mxfp8_quantize(&sel, k);
+                (self.upload("draft head", &codes)?, self.upload("draft head", &exps)?)
+            }
+        };
+        Ok(DraftHead { ids, rows, w, we, format })
     }
 
     /// The 512 experts' tensor `suffix` (U8 [rows, cols] each) stacked into one device buffer, read in parallel.
@@ -933,10 +1004,16 @@ impl Model {
             eprintln!();
         }
         let embed = l.big_bf16("embedding", "tok_embeddings.weight", &[cfg.vocab, d])?;
-        let head = l.big_bf16("head", "output.weight", &[cfg.vocab, d])?;
+        // The draft head only with the MTP layer.
+        let mtp_on = cfg.mtp_depth > 0 && std::env::var("QUENCH6K_M5_MTP").map_or(true, |v| v != "0");
+        let mut drafts = Vec::new();
+        for (f, rows) in if mtp_on { draft::from_env()? } else { Vec::new() } {
+            drafts.push((f, rows.map(|r| draft::vocab(r, cfg.vocab)).transpose()?));
+        }
+        let (head, draft) = l.head("output.weight", &[cfg.vocab, d], drafts)?;
         let readout = l.read_conn("norms", "wide_residual_readout.read_logit", "norm.weight")?;
         // QUENCH6K_M5_MTP=0: without the MTP layer.
-        let mtp = if cfg.mtp_depth > 0 && std::env::var("QUENCH6K_M5_MTP").map_or(true, |v| v != "0") {
+        let mtp = if mtp_on {
             let pre = "mtp_layers.0.";
             let shortcut = Read { fac: [1.0, 0.0, 0.0], norm: l.vec_f32("mtp", &format!("{pre}shortcut_moe_pre_norm.weight"), d)? };
             Some(Mtp {
@@ -961,7 +1038,7 @@ impl Model {
         }
         eprintln!("loaded in {:.1}s: {:.2} GiB on the device", t0.elapsed().as_secs_f64(), device_bytes as f64 / (1u64 << 30) as f64);
         let pc = parts.clone();
-        Ok((cov, pc, Some(Model { cfg, f8, blocks, embed, head, readout, mtp, device_bytes, parts, _buffers: buffers })))
+        Ok((cov, pc, Some(Model { cfg, f8, blocks, embed, head, readout, mtp, draft, draft_sel: 0.into(), device_bytes, parts, _buffers: buffers })))
     }
 }
 
