@@ -117,13 +117,14 @@ __global__ void bf16_rows_kernel(const float* __restrict__ x, int ldx, int n, __
 }
 
 // out = (a + b) + c (c optional), FP32, n values.
+// Through L2: an input can come from a side stream joined into a PDL launch (the routed experts' output).
 __global__ void add3_kernel(const float* a, const float* b, const float* c, float* out, long n) {
     pdl_wait();
     pdl_launch_dependents();
     const long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
-    float v = a[i] + b[i];
-    if (c) v += c[i];
+    float v = __ldcg(a + i) + __ldcg(b + i);
+    if (c) v += __ldcg(c + i);
     out[i] = v;
 }
 
@@ -169,8 +170,9 @@ __global__ void write_kernel(float* S, Factors3 ret, Factors3 wr, const float* _
     const int t = blockIdx.x;
     float* s = S + (size_t)t * 3 * D;
     for (int c = threadIdx.x; c < D; c += blockDim.x) {
-        float u = u1[(size_t)t * ldu + c];
-        if (u2) u += u2[(size_t)t * ldu + c];
+        // u through L2, as in write_read_kernel (an input can come from a side stream joined into a PDL launch).
+        float u = __ldcg(u1 + (size_t)t * ldu + c);
+        if (u2) u += __ldcg(u2 + (size_t)t * ldu + c);
 #pragma unroll
         for (int i = 0; i < 3; ++i) s[i * D + c] = wr_update(s[i * D + c], ret.f[i], wr.f[i], u);
     }

@@ -348,12 +348,12 @@ results have the same bits as from the BF16 matrices. `QUENCH6K_M5_B12=0` keeps 
 Steps of up to 64 rows (decode, MTP verification) and longer steps (prefill) use two sets of kernels. Up to
 64 rows: projection inputs go to the GEMMs as two BF16 parts, hi + lo (`QUENCH6K_M5_ACT=bf16` rounds them to
 BF16 instead; `QUENCH6K_M5_HEAD=bf16` likewise for the head), the experts, the router and the sparse attention
-run on FP32 cores. Most projections of these steps (all but the head, the mixers' output projections and the
+run on FP32 cores. Most projections of these steps (all but the head, the GDP output projection and the
 latent expansion, whose shapes suit the tensor cores' skinny GEMM better) run on a narrow GEMV: FP32 FMAs of
 the weights' exact values (BF16, MXFP8 or B12) with the inputs' hi + lo sums, each output summed over its lanes
 and slices of K in a fixed order, so a row's bits do not depend on the step's other rows. The router logits
-(FP32 inputs) and the latent compression share one launch (`QUENCH6K_M5_NV=0`: the skinny GEMM and the
-separate router for all, with other rounding).
+run on it too, with FP32 inputs (`QUENCH6K_M5_NV=0`: the skinny GEMM and the separate router for all, with
+other rounding).
 Longer steps run on the tensor cores: the experts as block-scaled MXFP8 x MXFP4 MMAs, each 32-value block's
 product sum added to an FP32 sum in order; the router with its FP32 input split exactly into three BF16 parts
 (`QUENCH6K_M5_ROUTER_TC=0`: on FP32 cores); the sparse attention with the FP8 keys and values widened exactly
