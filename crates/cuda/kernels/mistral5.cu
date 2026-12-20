@@ -195,18 +195,48 @@ __global__ void rmsnorm_kernel(const float* __restrict__ x, int ldx, int n, cons
     }
 }
 
+// block_sum_p of two values at once (each with block_sum_p's order, so the same bits), one barrier round.
+SQ_DEVICE float2 block_sum2_p(float a, float b, float2* scratch) {
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, warps = (blockDim.x + 31) >> 5;
+    a = warp_sum_p(a);
+    b = warp_sum_p(b);
+    __syncthreads();
+    if (lane == 0) scratch[warp] = make_float2(a, b);
+    __syncthreads();
+    const float2 v = lane < warps ? scratch[lane] : make_float2(0.0f, 0.0f);
+    a = warp_sum_p(v.x);
+    b = warp_sum_p(v.y);
+    __syncthreads();
+    return make_float2(a, b);
+}
+
 // write_kernel then up to two read_kernels (FP32 outputs) in one block per row (512 threads: the column order
-// of both, so the same bits).
+// of both, so the same bits). The norm weights (constants) and S load before the PDL wait: S is written only by
+// the write kernels, never by the launch just before one (each kernel waits for its predecessor before it lets
+// its dependents start, so everything two launches back has finished); through L2 (in place). Both norms' sums
+// take one reduction.
 constexpr int WR_T = 512, WR_PER = D / WR_T;
 __global__ void __launch_bounds__(WR_T) write_read_kernel(float* S, Factors3 ret, Factors3 wr, const float* __restrict__ u1,
                                                           const float* __restrict__ u2, int ldu, int reads, Factors3 fa,
                                                           const float* __restrict__ wa, float* outa, Factors3 fb,
                                                           const float* __restrict__ wb, float* outb, float eps) {
-    pdl_wait();
-    pdl_launch_dependents();
-    __shared__ float scratch[32];
+    float wav[WR_PER], wbv[WR_PER];
+#pragma unroll
+    for (int j = 0; j < WR_PER; ++j) {
+        const int c = threadIdx.x + j * WR_T;
+        wav[j] = reads > 0 ? wa[c] : 0.0f;
+        wbv[j] = reads > 1 ? wb[c] : 0.0f;
+    }
     const int t = blockIdx.x;
     float* s = S + (size_t)t * 3 * D;
+    float sv[WR_PER][3];
+#pragma unroll
+    for (int j = 0; j < WR_PER; ++j)
+#pragma unroll
+        for (int i = 0; i < 3; ++i) sv[j][i] = __ldcg(s + i * D + threadIdx.x + j * WR_T);
+    pdl_wait();
+    pdl_launch_dependents();
+    __shared__ float2 scratch[32];
     float ma[WR_PER], mb[WR_PER];
     float ssa = 0.0f, ssb = 0.0f;
 #pragma unroll
@@ -217,7 +247,7 @@ __global__ void __launch_bounds__(WR_T) write_read_kernel(float* S, Factors3 ret
         float v[3];
 #pragma unroll
         for (int i = 0; i < 3; ++i) {
-            v[i] = wr_update(__ldcg(s + i * D + c), ret.f[i], wr.f[i], u);
+            v[i] = wr_update(sv[j][i], ret.f[i], wr.f[i], u);
             s[i * D + c] = v[i];
         }
         ma[j] = rd_mix(fa, v[0], v[1], v[2]);
@@ -228,20 +258,19 @@ __global__ void __launch_bounds__(WR_T) write_read_kernel(float* S, Factors3 ret
         }
     }
     if (reads == 0) return;
-    ssa = block_sum_p(ssa, scratch);
-    const float ia = 1.0f / sqrtf(ssa / D + eps);
+    const float2 ss = block_sum2_p(ssa, ssb, scratch);
+    const float ia = 1.0f / sqrtf(ss.x / D + eps);
 #pragma unroll
     for (int j = 0; j < WR_PER; ++j) {
         const int c = threadIdx.x + j * WR_T;
-        outa[(size_t)t * D + c] = ma[j] * ia * wa[c];
+        outa[(size_t)t * D + c] = ma[j] * ia * wav[j];
     }
     if (reads < 2) return;
-    ssb = block_sum_p(ssb, scratch);
-    const float ib = 1.0f / sqrtf(ssb / D + eps);
+    const float ib = 1.0f / sqrtf(ss.y / D + eps);
 #pragma unroll
     for (int j = 0; j < WR_PER; ++j) {
         const int c = threadIdx.x + j * WR_T;
-        outb[(size_t)t * D + c] = mb[j] * ib * wb[c];
+        outb[(size_t)t * D + c] = mb[j] * ib * wbv[j];
     }
 }
 
@@ -419,9 +448,7 @@ __global__ void __launch_bounds__(ROWS * 4) gdp_scan_kernel(const float* __restr
                                                             int dcol, int bcol, const float* __restrict__ a_log,
                                                             const float* __restrict__ dt_bias, float* state, int T, float* out,
                                                             int ldo, float* rec, long rec_ld) {
-    pdl_wait();
-    pdl_launch_dependents();
-    constexpr int NW = ROWS * 4 / 32;
+    constexpr int NW = ROWS * 4 / 32, RPW = 8 / NW;  // warps, roles per warp
     const int h = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp0 = tid >> 5;
     const int v = blockIdx.y * ROWS + (tid >> 2), qr = tid & 3;
     __shared__ float sq[GK];
@@ -429,45 +456,78 @@ __global__ void __launch_bounds__(ROWS * 4) gdp_scan_kernel(const float* __restr
     __shared__ float sv[GNH][GV];
     __shared__ float sb[GNH];
     __shared__ float seg;
+    // The state (written by this kernel in an earlier step, at least two launches back) and the constants load
+    // before the PDL wait; through L2 (an in-place buffer).
     float* st = state + (size_t)h * GV * GK + v * GK + qr * 32;
     float S[32];
 #pragma unroll
-    for (int i = 0; i < 32; ++i) S[i] = st[i];
+    for (int i = 0; i < 32; i += 4) {
+        const float4 q4 = __ldcg(reinterpret_cast<const float4*>(st + i));
+        S[i] = q4.x, S[i + 1] = q4.y, S[i + 2] = q4.z, S[i + 3] = q4.w;
+    }
     const float A = -expf(a_log[h]);
     const float dtb = dt_bias[h];
     const float scale = 1.0f / sqrtf((float)GK);
+    // The gates of token 0 too: proj is at least two launches back (the convolution runs between).
+    const bool gater = warp0 == 7 % NW && lane == 0;
+    auto gates = [&](float gx, const float* gbx) {
+        const float x = gx + dtb;
+        const float sp = x > 20.0f ? x : log1pf(expf(x));
+        seg = expf(A * sp);
+#pragma unroll
+        for (int j = 0; j < GNH; ++j) sb[j] = sigmoid_p(gbx[j]);
+    };
+    if (gater && T > 0) {
+        float gbx[GNH];
+#pragma unroll
+        for (int j = 0; j < GNH; ++j) gbx[j] = __ldcg(proj + bcol + h * GNH + j);
+        gates(__ldcg(proj + dcol + h), gbx);
+    }
+    pdl_wait();
+    pdl_launch_dependents();
     for (int t = 0; t < T; ++t) {
         const float* row = conv + (size_t)t * GCONV;
         // Roles 0..3 load and l2-normalize q and k_0..k_2 (128 values each, 4 per lane); 4..6 load v_j; 7 gates.
-#pragma unroll 1
-        for (int warp = warp0; warp < 8; warp += NW) {
-        if (warp < 4) {
-            const float* src = warp == 0 ? row + h * GK : row + GQ + (h * GNH + (warp - 1)) * GK;
-            float x[4];
-            float ss = 0.0f;
+        // A warp's roles (warp0, warp0 + NW, ...) issue all their loads first.
+        float xr[RPW][4];
+        float gx = 0.0f, gbx[GNH] = {};
 #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                x[j] = src[lane * 4 + j];
-                ss = fmaf(x[j], x[j], ss);
+        for (int i = 0; i < RPW; ++i) {
+            const int warp = warp0 + NW * i;
+            if (warp < 4) {
+                const float* src = warp == 0 ? row + h * GK : row + GQ + (h * GNH + (warp - 1)) * GK;
+                const float4 q4 = *reinterpret_cast<const float4*>(src + lane * 4);
+                xr[i][0] = q4.x, xr[i][1] = q4.y, xr[i][2] = q4.z, xr[i][3] = q4.w;
+            } else if (warp < 7) {
+                const float* src = row + GQ + GKW + (h * GNH + (warp - 4)) * GV;
+                xr[i][0] = src[lane];
+                xr[i][1] = src[lane + 32];
+            } else if (lane == 0 && t > 0) {
+                const float* pr = proj + (size_t)t * ld;
+                gx = pr[dcol + h];
+#pragma unroll
+                for (int j = 0; j < GNH; ++j) gbx[j] = pr[bcol + h * GNH + j];
             }
-            ss = warp_sum_p(ss);
-            const float inv = 1.0f / sqrtf(ss + 1e-6f);
-            float* dst = warp == 0 ? sq : sk[warp - 1];
-#pragma unroll
-            for (int j = 0; j < 4; ++j) dst[lane * 4 + j] = x[j] * inv;
-        } else if (warp < 7) {
-            const int j = warp - 4;
-            const float* src = row + GQ + GKW + (h * GNH + j) * GV;
-            sv[j][lane] = src[lane];
-            sv[j][lane + 32] = src[lane + 32];
-        } else if (lane == 0) {
-            const float* pr = proj + (size_t)t * ld;
-            const float x = pr[dcol + h] + dtb;
-            const float sp = x > 20.0f ? x : log1pf(expf(x));
-            seg = expf(A * sp);
-#pragma unroll
-            for (int j = 0; j < GNH; ++j) sb[j] = sigmoid_p(pr[bcol + h * GNH + j]);
         }
+#pragma unroll
+        for (int i = 0; i < RPW; ++i) {
+            const int warp = warp0 + NW * i;
+            if (warp < 4) {
+                float ss = 0.0f;
+#pragma unroll
+                for (int j = 0; j < 4; ++j) ss = fmaf(xr[i][j], xr[i][j], ss);
+                ss = warp_sum_p(ss);
+                const float inv = 1.0f / sqrtf(ss + 1e-6f);
+                float* dst = warp == 0 ? sq : sk[warp - 1];
+#pragma unroll
+                for (int j = 0; j < 4; ++j) dst[lane * 4 + j] = xr[i][j] * inv;
+            } else if (warp < 7) {
+                const int j = warp - 4;
+                sv[j][lane] = xr[i][0];
+                sv[j][lane + 32] = xr[i][1];
+            } else if (lane == 0 && t > 0) {
+                gates(gx, gbx);
+            }
         }
         __syncthreads();
         const float eg = seg;
@@ -1004,17 +1064,27 @@ __global__ void __launch_bounds__(GF_R * 32) gdp_scan_fused_kernel(const float* 
 // y = RMSNorm_64(o * silu(z)) * w per (token, head): BF16 [T, GH * GV]. One warp per (token, head).
 __global__ void gdp_gated_norm_kernel(const float* __restrict__ o, int ldo, const float* __restrict__ z, int ldz,
                                       const float* __restrict__ w, float eps, int T, __nv_bfloat16* out, float* out_f) {
+    const long g = (long)blockIdx.x * (blockDim.x / 32) + (threadIdx.x >> 5);
+    const bool live = g < (long)T * GH;
+    const int t = live ? (int)(g / GH) : 0, h = live ? (int)(g % GH) : 0, lane = threadIdx.x & 31;
+    // The weights and silu(z) before the PDL wait: z comes from the projections, at least two launches back
+    // (through L2: the workspace is reused).
+    float zs[2], wv[2];
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        const int c = h * GV + lane + 32 * j;
+        zs[j] = silu_p(__ldcg(z + (size_t)t * ldz + c));
+        wv[j] = w[c];
+    }
     pdl_wait();
     pdl_launch_dependents();
-    const long g = (long)blockIdx.x * (blockDim.x / 32) + (threadIdx.x >> 5);
-    if (g >= (long)T * GH) return;
-    const int t = (int)(g / GH), h = (int)(g % GH), lane = threadIdx.x & 31;
+    if (!live) return;
     float x[2];
     float ss = 0.0f;
 #pragma unroll
     for (int j = 0; j < 2; ++j) {
         const int c = h * GV + lane + 32 * j;
-        x[j] = o[(size_t)t * ldo + c] * silu_p(z[(size_t)t * ldz + c]);
+        x[j] = o[(size_t)t * ldo + c] * zs[j];
         ss = fmaf(x[j], x[j], ss);
     }
     ss = warp_sum_p(ss);
@@ -1022,7 +1092,7 @@ __global__ void gdp_gated_norm_kernel(const float* __restrict__ o, int ldo, cons
 #pragma unroll
     for (int j = 0; j < 2; ++j) {
         const int c = h * GV + lane + 32 * j;
-        const float y = x[j] * inv * w[c];
+        const float y = x[j] * inv * wv[j];
         if (out) out[(size_t)t * GH * GV + c] = f2bf(y);
         if (out_f) out_f[(size_t)t * GH * GV + c] = y;
     }
