@@ -2351,3 +2351,210 @@ fn attention_tc_matches_cpu() {
     println!("attention vs FP64 (of sum |p v| / l): tensor cores worst {wt:e} mean {mt:e}; FP32 kernel worst {wo:e} mean {mo:e}");
     assert!(mt <= mo * 1.5 && wt <= wo * 2.0, "tensor-core attention less precise: worst {wt:e} mean {mt:e} vs {wo:e} / {mo:e}");
 }
+
+/// The value (k within the record) at position q of half h of a B12 record (kernels/b12.cuh).
+fn b12_k(h: usize, q: usize) -> usize {
+    128 * h + ((q >> 2) & 7) * 16 + ((q >> 5) & 3) * 2 + (q & 1) + ((q >> 1) & 1) * 8
+}
+
+/// CPU decoder of B12 records as kernels/b12.cuh describes them (independent of the kernels' decoding).
+fn b12_cpu(rec: &[u8], side: &[u16], rows: usize, k: usize) -> Vec<u16> {
+    let nb = k / m5::B12_BLOCK;
+    let mut out = vec![0u16; rows * k];
+    for r in 0..rows {
+        for b in 0..nb {
+            let rp = &rec[(r * nb + b) * m5::B12_REC..][..m5::B12_REC];
+            let t = &rp[0..16];
+            for h in 0..2 {
+                let half = &rp[16 + 192 * h..][..192];
+                for q in 0..128 {
+                    let kk = b12_k(h, q);
+                    out[r * k + b * 256 + kk] = if t[15] == 0xff {
+                        side[u32::from_le_bytes([t[0], t[1], t[2], t[3]]) as usize * 256 + kk]
+                    } else {
+                        let code = (half[128 + q / 2] >> (4 * (q & 1))) & 15;
+                        ((t[code as usize] as u16) << 8) | half[q] as u16
+                    };
+                }
+            }
+        }
+    }
+    out
+}
+
+/// BF16 test matrices for B12: mostly weight-like values (a few hundredths, nonzero), with some records of more
+/// than 16 distinct high bytes and, if `ff`, one value with the high byte 0xFF (exception records).
+fn b12_matrix(rng: &mut Rng, rows: usize, k: usize, ff: bool) -> Vec<u16> {
+    let mut w: Vec<u16> = (0..rows * k).map(|_| half_bits(rng.next() * 0.05 + 1e-6)).collect();
+    for r in (0..rows).step_by(7) {
+        let b = r % (k / 256);
+        for i in 0..40 {
+            w[r * k + b * 256 + i * 6] = half_bits(rng.next() * (2f32).powi(-(i as i32)));
+        }
+    }
+    if ff {
+        w[k + 300.min(k - 1)] = 0xff00 | 0x12;
+    }
+    w
+}
+
+/// B12 records decode exactly to the BF16 matrix they encode (CPU decoder and the kernels' check), with exception
+/// records where more than 16 high bytes (or 0xFF) occur.
+#[test]
+fn b12_round_trips_exactly() {
+    quench6k_cuda::set_device(0).unwrap();
+    let s = Stream::new().unwrap();
+    let mut rng = Rng(0x51ab_93e2_0c47_d6f1);
+    for &(rows, k, ff) in &[(1usize, 256usize, false), (9, 1536, true), (64, 3072, true), (520, 3072, false)] {
+        let w = b12_matrix(&mut rng, rows, k, ff);
+        // Exception records on the CPU: more than 16 distinct high bytes, or 0xFF.
+        let mut want_exc = 0;
+        for r in 0..rows {
+            for b in 0..k / 256 {
+                let set: std::collections::BTreeSet<u16> = w[r * k + b * 256..][..256].iter().map(|v| v >> 8).collect();
+                want_exc += (set.len() > 16 || set.contains(&0xff)) as i32;
+            }
+        }
+        let cap = 512;
+        let (dw, rec, side, ctr) = (upload(&s, &w), zeroed(m5::b12_bytes(rows, k)), zeroed(cap * 512), zeroed(8));
+        m5::b12_encode(&s, dw.addr(), rows, k, rec.addr(), side.addr(), cap, ctr.addr()).unwrap();
+        m5::b12_check(&s, rec.addr(), side.addr(), cap, dw.addr(), rows, k, ctr.addr() + 4).unwrap();
+        let c = s.download::<i32>(ctr.addr(), 2).unwrap();
+        assert_eq!(c, vec![want_exc, 0], "rows {rows} k {k}: exceptions, values decoded differently");
+        assert!(want_exc > 0 || rows < 7, "the test matrix should have exception records");
+        let got = b12_cpu(&s.download::<u8>(rec.addr(), m5::b12_bytes(rows, k)).unwrap(), &s.download::<u16>(side.addr(), cap * 256).unwrap(), rows, k);
+        assert!(got == w, "rows {rows} k {k}: the CPU decoder differs");
+    }
+}
+
+/// The B12 GEMMs (skinny for up to 16 rows, the shared GEMM's B12 format beyond) give the bits of the same GEMMs on
+/// the BF16 matrix, exception records included.
+#[test]
+fn b12_gemms_match_bf16_bitwise() {
+    use quench6k_cuda::kernels::{self as k, WeightFormat};
+    quench6k_cuda::set_device(0).unwrap();
+    let s = Stream::new().unwrap();
+    let mut rng = Rng(0x0d1e_57a9_c3b8_2f64);
+    let cases = [(1usize, 8usize, 256usize), (1, 72, 3072), (2, 200, 1536), (3, 136, 3072), (4, 64, 12288), (6, 520, 3072), (9, 336, 1536), (16, 64, 3072), (20, 136, 3072), (64, 200, 1536), (300, 264, 3072)];
+    for &(m, n, kk) in &cases {
+        let x: Vec<f32> = (0..m * kk).map(|_| rng.next() * (2f32).powi((rng.next() * 12.0) as i32)).collect();
+        let w = b12_matrix(&mut rng, n, kk, false);
+        let cap = 512;
+        let (dx, dw, rec, side, ctr) = (upload(&s, &x), upload(&s, &w), zeroed(m5::b12_bytes(n, kk)), zeroed(cap * 512), zeroed(8));
+        m5::b12_encode(&s, dw.addr(), n, kk, rec.addr(), side.addr(), cap, ctr.addr()).unwrap();
+        assert!(s.download::<i32>(ctr.addr(), 1).unwrap()[0] > 0 || n < 7);
+        let want = zeroed(m * n * 4);
+        let got = zeroed(m * n * 4);
+        for split in [true, false] {
+            if m <= 16 {
+                m5::skinny(&s, dx.addr(), kk, dw.addr(), n, kk, want.addr(), n, m, split).unwrap();
+                m5::skinny12(&s, dx.addr(), kk, rec.addr(), side.addr(), n, kk, got.addr(), n, m, split).unwrap();
+            } else {
+                // Many rows: the matrix decoded to BF16, then the BF16 GEMMs.
+                let ldd = kk;
+                let dec = zeroed(n * ldd * 2);
+                m5::b12_decode(&s, rec.addr(), side.addr(), n, kk, dec.addr(), ldd).unwrap();
+                let dd = s.download::<u16>(dec.addr(), n * ldd).unwrap();
+                let bad = (0..n * kk).filter(|&i| dd[i / kk * ldd + i % kk] != w[i]).count();
+                assert_eq!(bad, 0, "n {n} k {kk}: {bad} decoded values differ");
+                let (hi, lo) = (zeroed(m * kk * 2), zeroed(m * kk * 2));
+                m5::split(&s, dx.addr(), kk, m, kk, hi.addr(), if split { lo.addr() } else { 0 }, kk).unwrap();
+                for (wa, ldw, y) in [(dw.addr(), kk, want.addr()), (dec.addr(), ldd, got.addr())] {
+                    k::gemm_f32(&s, hi.addr(), kk, WeightFormat::Bf16, wa, ldw, 0, y, n, m, n, kk, 1.0, false).unwrap();
+                    if split {
+                        k::gemm_f32(&s, lo.addr(), kk, WeightFormat::Bf16, wa, ldw, 0, y, n, m, n, kk, 1.0, true).unwrap();
+                    }
+                }
+            }
+            let a = s.download::<u32>(want.addr(), m * n).unwrap();
+            let b = s.download::<u32>(got.addr(), m * n).unwrap();
+            let bad = (0..m * n).filter(|&i| a[i] != b[i]).count();
+            assert_eq!(bad, 0, "m {m} n {n} k {kk} split {split}: {bad} of {} differ", m * n);
+        }
+    }
+}
+
+/// Timing of the skinny GEMM on BF16 and B12 weights of the model's BF16 shapes (GDP projections, GDP output,
+/// head) for 1 and 4 rows, interleaved (A B B A), weights rotated through copies past L2. B12=1 alone: env.
+#[test]
+#[ignore]
+fn b12_bench() {
+    quench6k_cuda::set_device(0).unwrap();
+    let s = Stream::new().unwrap();
+    for &(n, kk) in &[(18528usize, 3072usize), (3072, 1536), (262144, 3072)] {
+        let copies = (600usize << 20).div_ceil(n * kk * 2).max(2);
+        let wb: Vec<DeviceBuffer> = (0..copies).map(|_| zeroed(n * kk * 2)).collect();
+        let w12: Vec<DeviceBuffer> = (0..copies).map(|_| zeroed(m5::b12_bytes(n, kk))).collect();
+        let x = zeroed(16 * kk * 4);
+        let y = zeroed(16 * n * 4);
+        for m in [1usize, 4] {
+            let iters = if n > 100000 { 50 } else { 300 };
+            let run = |b12: bool| {
+                s.synchronize().unwrap();
+                let t0 = std::time::Instant::now();
+                for i in 0..iters {
+                    if b12 {
+                        m5::skinny12(&s, x.addr(), kk, w12[i % copies].addr(), 0, n, kk, y.addr(), n, m, true).unwrap();
+                    } else {
+                        m5::skinny(&s, x.addr(), kk, wb[i % copies].addr(), n, kk, y.addr(), n, m, true).unwrap();
+                    }
+                }
+                s.synchronize().unwrap();
+                t0.elapsed().as_secs_f64() * 1e6 / iters as f64
+            };
+            run(false);
+            run(true);
+            let (a0, b0, b1, a1) = (run(false), run(true), run(true), run(false));
+            let (a, b) = ((a0 + a1) / 2.0, (b0 + b1) / 2.0);
+            println!(
+                "n {n:6} k {kk:5} m {m:2}: bf16 {a:8.1} us ({:5.0} GB/s)  b12 {b:8.1} us ({:5.0} GB/s)  ratio {:.3}  (spread bf16 {:.1}% b12 {:.1}%)",
+                (n * kk * 2) as f64 / a / 1e3,
+                m5::b12_bytes(n, kk) as f64 / b / 1e3,
+                b / a,
+                100.0 * (a0 - a1).abs() / a,
+                100.0 * (b0 - b1).abs() / b
+            );
+        }
+    }
+}
+
+/// One skinny call on BF16 then on B12 weights (for ncu): shape from B12_N, B12_K (default the head), rows B12_M.
+#[test]
+#[ignore]
+fn b12_once() {
+    quench6k_cuda::set_device(0).unwrap();
+    let s = Stream::new().unwrap();
+    let env = |k: &str, d: usize| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+    let (n, kk, m) = (env("B12_N", 262144), env("B12_K", 3072), env("B12_M", 1));
+    let (wb, w12) = (zeroed(n * kk * 2), zeroed(m5::b12_bytes(n, kk)));
+    let (x, y) = (zeroed(16 * kk * 4), zeroed(16 * n * 4));
+    m5::skinny(&s, x.addr(), kk, wb.addr(), n, kk, y.addr(), n, m, true).unwrap();
+    m5::skinny12(&s, x.addr(), kk, w12.addr(), 0, n, kk, y.addr(), n, m, true).unwrap();
+    s.synchronize().unwrap();
+}
+
+/// Timing of b12_decode for the model's B12 shapes (GDP projections, GDP output, head), copies rotated past L2.
+#[test]
+#[ignore]
+fn b12_decode_bench() {
+    quench6k_cuda::set_device(0).unwrap();
+    let s = Stream::new().unwrap();
+    for &(n, kk) in &[(18528usize, 3072usize), (3072, 1536)] {
+        let copies = (600usize << 20).div_ceil(m5::b12_bytes(n, kk)).max(2);
+        let w12: Vec<DeviceBuffer> = (0..copies).map(|_| zeroed(m5::b12_bytes(n, kk))).collect();
+        let out = zeroed(n * kk * 2);
+        let iters = 50;
+        let run = || {
+            s.synchronize().unwrap();
+            let t0 = std::time::Instant::now();
+            for i in 0..iters {
+                m5::b12_decode(&s, w12[i % copies].addr(), 0, n, kk, out.addr(), kk).unwrap();
+            }
+            s.synchronize().unwrap();
+            t0.elapsed().as_secs_f64() * 1e6 / iters as f64
+        };
+        run();
+        let t = (run() + run()) / 2.0;
+        println!("decode n {n} k {kk}: {t:.1} us ({:.0} GB/s read + write)", (m5::b12_bytes(n, kk) + n * kk * 2) as f64 / t / 1e3);
+    }
+}

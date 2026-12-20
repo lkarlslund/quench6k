@@ -491,6 +491,9 @@ pub struct Workspace {
     /// BF16 hi / lo parts of a GEMM input [chunk, widest K].
     xhi: u64,
     xlo: u64,
+    /// A B12 matrix decoded to BF16 for the GEMMs of more than 2 SKINNY_ROWS rows (B12_SCRATCH bytes; 0 when
+    /// no step needs it).
+    b12w: u64,
     /// Whether GEMM inputs are split into hi + lo BF16 (near-FP32 activations) or rounded to BF16.
     pub split: bool,
     proj: u64,
@@ -628,6 +631,7 @@ impl Workspace {
             f_f: alloc(c * d * F32)?,
             xhi: alloc(c * hidden.max(m5::AH * m5::AD) * BF)?,
             xlo: alloc(c * hidden.max(m5::AH * m5::AD) * BF)?,
+            b12w: if !model.f8.b12.is_empty() && c.max(head_rows) > 2 * SKINNY_ROWS { alloc(B12_SCRATCH)? } else { 0 },
             split: std::env::var("QUENCH6K_M5_ACT").map(|v| v != "bf16").unwrap_or(true),
             proj: alloc(c * proj_w * F32)?,
             conv: alloc(c * m5::GCONV * F32)?,
@@ -707,6 +711,11 @@ fn gemm(s: &Stream, x: u64, ldx: usize, w: u64, y: u64, ldy: usize, m: usize, n:
 
 /// Chunks of up to this many rows use the skinny (decode) GEMM.
 const SKINNY_ROWS: usize = 16;
+/// Bytes of the BF16 matrix a GEMM of many rows decodes a B12 matrix to: the GDP projections, and the head in
+/// slices of HEAD_SLICE rows.
+const B12_SCRATCH: usize = m5::G_PROJ * m5::D * BF;
+const HEAD_SLICE: usize = 16384;
+const _: () = assert!(HEAD_SLICE <= m5::G_PROJ && m5::D * m5::GZ <= m5::G_PROJ * m5::D);
 /// Up to this many tokens the routed experts take the kernels over the active experts only (the same bits as the
 /// tiled GEMM): decode steps, batched ones included.
 const GEMV_TOKENS: usize = 64;
@@ -856,7 +865,7 @@ fn lin_act(f8: &F8Map, s: &Stream, ws: &Workspace, x: u64, ldx: usize, w: u64, y
             if kk.is_multiple_of(128) {
                 return m5::skinny8_act(s, x, ldx, w, e, n, kk, y, ldy, m, ws.split, c);
             }
-        } else {
+        } else if !f8.b12.contains_key(&w) {
             return m5::skinny_act(s, x, ldx, w, n, kk, y, ldy, m, ws.split, c);
         }
     }
@@ -867,7 +876,23 @@ fn lin_act(f8: &F8Map, s: &Stream, ws: &Workspace, x: u64, ldx: usize, w: u64, y
 /// Y [m, n] (FP32) = X [m, kk] (FP32) . W [n, kk]^T (BF16): X split into hi + lo BF16 (two GEMMs, about 16
 /// significant bits of the activation) or rounded to BF16 (`ws.split` false).
 #[allow(clippy::too_many_arguments)]
-fn lin(f8: &F8Map, s: &Stream, ws: &Workspace, x: u64, ldx: usize, w: u64, y: u64, ldy: usize, m: usize, n: usize, kk: usize) -> Result<()> {
+fn lin(f8: &F8Map, s: &Stream, ws: &Workspace, x: u64, ldx: usize, mut w: u64, y: u64, ldy: usize, m: usize, n: usize, kk: usize) -> Result<()> {
+    // B12 matrices (lossless 12-bit BF16): the skinny GEMM decodes them as it reads them (up to 2 SKINNY_ROWS rows:
+    // in two halves, the bits of each row as in a step of its own); more rows take the BF16 GEMMs on the matrix
+    // decoded to BF16. The same bits as the BF16 matrix either way.
+    if let Some(&side) = f8.b12.get(&w) {
+        if m <= 2 * SKINNY_ROWS {
+            let r = m.min(SKINNY_ROWS);
+            m5::skinny12(s, x, ldx, w, side, n, kk, y, ldy, r, ws.split)?;
+            if m > r {
+                m5::skinny12(s, x + (r * ldx * F32) as u64, ldx, w, side, n, kk, y + (r * ldy * F32) as u64, ldy, m - r, ws.split)?;
+            }
+            return Ok(());
+        }
+        ensure!(ws.b12w != 0 && n * kk * BF <= B12_SCRATCH, "B12 matrix [{n}, {kk}] without its decode scratch");
+        m5::b12_decode(s, w, side, n, kk, ws.b12w, kk)?;
+        w = ws.b12w;
+    }
     // MXFP8-stored matrices (`f8`): the same bits as their BF16 values, read from the codes.
     let mx = f8.get(&w).copied();
     if m > GEMV_TOKENS && mma_on() {
@@ -1704,13 +1729,40 @@ impl Model {
         let v = self.cfg.vocab;
         let split = std::env::var("QUENCH6K_M5_HEAD").map(|v| v != "bf16").unwrap_or(true);
         if rows <= SKINNY_ROWS {
-            return op!(s, "head", m5::skinny(s, h, d, self.head, v, d, ws.logits, v, rows, split));
+            return op!(s, "head", self.head_skinny(s, h, ws.logits, rows, split));
+        }
+        let b12 = self.f8.b12.get(&self.head).copied();
+        if b12.is_some() && rows <= 2 * SKINNY_ROWS {
+            // In two halves (each row's bits as in a step of its own, the bits of the GEMMs below).
+            let r = SKINNY_ROWS;
+            return op!(s, "head", {
+                self.head_skinny(s, h, ws.logits, r, split)?;
+                self.head_skinny(s, h + (r * d * F32) as u64, ws.logits + (r * v * F32) as u64, rows - r, split)
+            });
         }
         op!(s, "head", {
             m5::split(s, h, d, rows, d, ws.hhi, if split { ws.hlo } else { 0 }, d)?;
-            gemm(s, ws.hhi, d, self.head, ws.logits, v, rows, v, d, false)?;
-            if split {
-                gemm(s, ws.hlo, d, self.head, ws.logits, v, rows, v, d, true)?;
+            match b12 {
+                // B12: slices of HEAD_SLICE vocabulary rows decoded to BF16 (each logit's bits do not depend on the
+                // GEMM's N).
+                Some(side) => {
+                    ensure!(ws.b12w != 0, "B12 head without its decode scratch");
+                    for c0 in (0..v).step_by(HEAD_SLICE) {
+                        let nc = HEAD_SLICE.min(v - c0);
+                        m5::b12_decode(s, self.head + (c0 * (d / m5::B12_BLOCK) * m5::B12_REC) as u64, side, nc, d, ws.b12w, d)?;
+                        let y = ws.logits + (c0 * F32) as u64;
+                        k::gemm_f32(s, ws.hhi, d, WeightFormat::Bf16, ws.b12w, d, 0, y, v, rows, nc, d, 1.0, false)?;
+                        if split {
+                            k::gemm_f32(s, ws.hlo, d, WeightFormat::Bf16, ws.b12w, d, 0, y, v, rows, nc, d, 1.0, true)?;
+                        }
+                    }
+                }
+                None => {
+                    gemm(s, ws.hhi, d, self.head, ws.logits, v, rows, v, d, false)?;
+                    if split {
+                        gemm(s, ws.hlo, d, self.head, ws.logits, v, rows, v, d, true)?;
+                    }
+                }
             }
             Ok::<(), anyhow::Error>(())
         })
@@ -1725,9 +1777,18 @@ impl Model {
         let split = std::env::var("QUENCH6K_M5_HEAD").map(|v| v != "bf16").unwrap_or(true);
         for r0 in (0..rows).step_by(SKINNY_ROWS) {
             let n = SKINNY_ROWS.min(rows - r0);
-            op!(s, "head", m5::skinny(s, h + (r0 * d * F32) as u64, d, self.head, v, d, out + (r0 * v * F32) as u64, v, n, split))?;
+            op!(s, "head", self.head_skinny(s, h + (r0 * d * F32) as u64, out + (r0 * v * F32) as u64, n, split))?;
         }
         Ok(())
+    }
+
+    /// Logits FP32 [rows, vocab] at `y` of FP32 hidden rows [rows, D] at `h` through the skinny GEMM (rows <= 16).
+    fn head_skinny(&self, s: &Stream, h: u64, y: u64, rows: usize, split: bool) -> Result<()> {
+        let (d, v) = (m5::D, self.cfg.vocab);
+        match self.f8.b12.get(&self.head) {
+            Some(&side) => m5::skinny12(s, h, d, self.head, side, v, d, y, v, rows, split),
+            None => m5::skinny(s, h, d, self.head, v, d, y, v, rows, split),
+        }
     }
 
     /// The draft head drafts use now ([`Model::draft`] at `draft_sel`), or None for the full head.

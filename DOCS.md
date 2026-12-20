@@ -334,6 +334,17 @@ quantized at load from their BF16 masters with the checkpoint's scales (exact in
 everything else is BF16 as stored. The residual streams, the gated DeltaProduct recurrence and the router
 are FP32; the key/value cache and the indexer are FP8 with a power-of-two scale per 128 values, as trained.
 
+The BF16 matrices that decoding reads most, the gated DeltaProduct mixers' input and output projections and
+the head, are kept in a lossless 12-bit form, B12 (`kernels/b12.cuh`): per 256 values of a row, a sorted
+table of the distinct upper bytes (the sign and the exponent's upper seven bits; at most 16), each value's
+lower byte and a 4-bit index into the table, 400 bytes in place of 512. A record with more than 16 distinct
+upper bytes keeps its values as BF16 in a side area (2 of about 10.9 million records in this checkpoint).
+The matrices are encoded on the GPU at load and every value is decoded and compared with the original; a
+matrix that does not decode exactly stays BF16. This saves 1.13 GiB, and a decode step reads 22% less for
+those matrices: the skinny GEMM decodes the records as it reads them (steps of up to 32 rows), and longer
+steps decode each matrix to BF16 in a 109 MiB workspace buffer before their GEMMs (the head in slices). The
+results have the same bits as from the BF16 matrices. `QUENCH6K_M5_B12=0` keeps the matrices BF16.
+
 Steps of up to 64 rows (decode, MTP verification) and longer steps (prefill) use two sets of kernels. Up to
 64 rows: projection inputs go to the GEMMs as two BF16 parts, hi + lo (`QUENCH6K_M5_ACT=bf16` rounds them to
 BF16 instead; `QUENCH6K_M5_HEAD=bf16` likewise for the head), the experts, the router and the sparse attention
@@ -967,6 +978,7 @@ the inspector's edits.
 | `QUENCH6K_M5_MTP=0` | Mistral 5: do not load the MTP layer (no drafts) |
 | `QUENCH6K_M5_DRAFT_HEAD=full\|bf16\|mx` | Mistral 5: the head MTP drafts use: the full head, or a copy of the draft vocabulary's rows in BF16 or MXFP8 (default `mx`; drafted output is the same either way) |
 | `QUENCH6K_M5_DRAFT_VOCAB=N\|all` | Mistral 5: rows of the draft head: the N most frequent token ids (a multiple of 8192 up to 65536; default 65536) or every token |
+| `QUENCH6K_M5_B12=0` | Mistral 5: keep the mixers' projections and the head BF16 instead of B12 (lossless 12-bit; the same results, 1.13 GiB more) |
 | `QUENCH6K_M5_ACT=bf16`, `QUENCH6K_M5_HEAD=bf16` | Mistral 5: projection inputs (the head's) rounded to BF16 instead of split into hi + lo |
 | `QUENCH6K_M5_GRAPHS=0` | Mistral 5: run single-sequence steps and MTP passes eagerly instead of as CUDA graphs |
 | `QUENCH6K_M5_FUSE=0`, `QUENCH6K_M5_OVERLAP=0`, `QUENCH6K_M5_GDP_SEQ=0`, `QUENCH6K_M5_IS_ROWS=0`, `QUENCH6K_M5_SEL_CLUSTER=0` | Mistral 5 A/B timing: separate kernels instead of the fused ones, the shared expert in line, other kernel shapes (the same bits) |

@@ -100,6 +100,10 @@ pub mod ffi {
         pub fn quench6k_m5_gdp_scan_fused(conv: *mut f32, proj: *const f32, ld: c_int, dcol: c_int, bcol: c_int, a_log: *const f32, dt_bias: *const f32, gk: *mut f32, state: *mut f32, t: c_int, out: *mut f32, ldo: c_int, st: Stream) -> Error;
         pub fn quench6k_m5_bf_gemm(x: *const c_void, ldx: c_int, w: *const c_void, y: *mut f32, ldy: c_int, m: c_int, n: c_int, k: c_int, st: Stream) -> Error;
         pub fn quench6k_m5_mxfp4_decode(wc: *const u8, ws: *const u8, n: c_int, k: c_int, out: *mut f32, st: Stream) -> Error;
+        pub fn quench6k_m5_skinny12(x: *const f32, ldx: c_int, w: *const u8, side: *const u16, n: c_int, k: c_int, y: *mut f32, ldy: c_int, m: c_int, split: c_int, st: Stream) -> Error;
+        pub fn quench6k_m5_b12_encode(w: *const u16, rows: c_int, k: c_int, rec: *mut u8, side: *mut u16, cap: c_int, count: *mut c_int, st: Stream) -> Error;
+        pub fn quench6k_m5_b12_decode(rec: *const u8, side: *const u16, rows: c_int, k: c_int, out: *mut u16, ldo: c_int, st: Stream) -> Error;
+        pub fn quench6k_m5_b12_check(rec: *const u8, side: *const u16, cap: c_int, w: *const u16, rows: c_int, k: c_int, bad: *mut c_int, st: Stream) -> Error;
     }
 }
 
@@ -502,6 +506,42 @@ pub fn skinny(s: &Stream, x: u64, ldx: usize, w: u64, n: usize, k: usize, y: u64
 #[allow(clippy::too_many_arguments)]
 pub fn skinny8(s: &Stream, x: u64, ldx: usize, w: u64, we: u64, cols: usize, k: usize, y: u64, ldy: usize, m: usize, split: bool) -> Result<()> {
     go!("m5_skinny8", ffi::quench6k_m5_skinny8(f(x), n(ldx), b(w), b(we), n(cols), n(k), fm(y), n(ldy), n(m), split as c_int, s.raw()))
+}
+
+/// B12 storage of BF16 matrices (kernels/b12.cuh): records of 256 values of a row, this many bytes each.
+pub const B12_BLOCK: usize = 256;
+pub const B12_REC: usize = 400;
+
+/// Bytes of a BF16 matrix [rows, k] as B12 records (without the side area of exception records).
+pub fn b12_bytes(rows: usize, k: usize) -> usize {
+    rows * (k / B12_BLOCK) * B12_REC
+}
+
+/// [`skinny`] with W as B12 records `w` ([n, k / 256]; `side`: the exception records' BF16 values, 0 for none):
+/// the bits of the BF16 matrix they stand for. k % 256 == 0.
+#[allow(clippy::too_many_arguments)]
+pub fn skinny12(s: &Stream, x: u64, ldx: usize, w: u64, side: u64, cols: usize, k: usize, y: u64, ldy: usize, m: usize, split: bool) -> Result<()> {
+    go!("m5_skinny12", ffi::quench6k_m5_skinny12(f(x), n(ldx), b(w), side as *const u16, n(cols), n(k), fm(y), n(ldy), n(m), split as c_int, s.raw()))
+}
+
+/// B12 records of the BF16 matrix `w` [rows, k] into `rec` ([`b12_bytes`]); an exception record (more than 16
+/// distinct high bytes) takes the next index of the device i32 `count` (not reset) and its values go to `side`
+/// (BF16 [cap, 256]) when the index is below `cap`.
+#[allow(clippy::too_many_arguments)]
+pub fn b12_encode(s: &Stream, w: u64, rows: usize, k: usize, rec: u64, side: u64, cap: usize, count: u64) -> Result<()> {
+    go!("m5_b12_encode", ffi::quench6k_m5_b12_encode(w as *const u16, n(rows), n(k), rec as *mut u8, side as *mut u16, n(cap), im(count), s.raw()))
+}
+
+/// Adds to the device i32 `bad` the number of values of `w` (BF16 [rows, k]) that the B12 records `rec` (side
+/// area `side` of `cap` records) decode to differently, decoding as the GEMMs do.
+#[allow(clippy::too_many_arguments)]
+pub fn b12_check(s: &Stream, rec: u64, side: u64, cap: usize, w: u64, rows: usize, k: usize, bad: u64) -> Result<()> {
+    go!("m5_b12_check", ffi::quench6k_m5_b12_check(b(rec), side as *const u16, n(cap), w as *const u16, n(rows), n(k), im(bad), s.raw()))
+}
+
+/// B12 records [rows, k / 256] (with their side area) -> BF16 [rows, ldo] at `out` (16-byte aligned, ldo a multiple of 8).
+pub fn b12_decode(s: &Stream, rec: u64, side: u64, rows: usize, k: usize, out: u64, ldo: usize) -> Result<()> {
+    go!("m5_b12_decode", ffi::quench6k_m5_b12_decode(b(rec), side as *const u16, n(rows), n(k), out as *mut u16, n(ldo), s.raw()))
 }
 
 /// [`skinny`] with the dense FFN activation relu(c tanh(y / c))^2 applied to Y (the bits of [`act`] after it).
