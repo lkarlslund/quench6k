@@ -100,6 +100,13 @@ pub mod ffi {
         pub fn quench6k_m5_gdp_scan_fused(conv: *mut f32, proj: *const f32, ld: c_int, dcol: c_int, bcol: c_int, a_log: *const f32, dt_bias: *const f32, gk: *mut f32, state: *mut f32, t: c_int, out: *mut f32, ldo: c_int, st: Stream) -> Error;
         pub fn quench6k_m5_bf_gemm(x: *const c_void, ldx: c_int, w: *const c_void, y: *mut f32, ldy: c_int, m: c_int, n: c_int, k: c_int, st: Stream) -> Error;
         pub fn quench6k_m5_mxfp4_decode(wc: *const u8, ws: *const u8, n: c_int, k: c_int, out: *mut f32, st: Stream) -> Error;
+        pub fn quench6k_m5_skinny12(x: *const f32, ldx: c_int, w: *const u8, side: *const u16, n: c_int, k: c_int, y: *mut f32, ldy: c_int, m: c_int, split: c_int, st: Stream) -> Error;
+        pub fn quench6k_m5_b12_encode(w: *const u16, rows: c_int, k: c_int, rec: *mut u8, side: *mut u16, cap: c_int, count: *mut c_int, st: Stream) -> Error;
+        pub fn quench6k_m5_router_select(sk: *mut f32, rscale: f32, t: c_int, ids: *mut i32, wts: *mut f32, plan: *mut i32, pair_tok: *mut i32, pair_of: *mut i32, st: Stream) -> Error;
+        pub fn quench6k_m5_nv(x: *const f32, ldx: c_int, k: c_int, m: c_int, split: c_int, parts: *const NvPart, count: c_int, st: Stream) -> Error;
+        pub fn quench6k_m5_nv_ks(n: c_int, k: c_int) -> c_int;
+        pub fn quench6k_m5_b12_decode(rec: *const u8, side: *const u16, rows: c_int, k: c_int, out: *mut u16, ldo: c_int, st: Stream) -> Error;
+        pub fn quench6k_m5_b12_check(rec: *const u8, side: *const u16, cap: c_int, w: *const u16, rows: c_int, k: c_int, bad: *mut c_int, st: Stream) -> Error;
     }
 }
 
@@ -502,6 +509,95 @@ pub fn skinny(s: &Stream, x: u64, ldx: usize, w: u64, n: usize, k: usize, y: u64
 #[allow(clippy::too_many_arguments)]
 pub fn skinny8(s: &Stream, x: u64, ldx: usize, w: u64, we: u64, cols: usize, k: usize, y: u64, ldy: usize, m: usize, split: bool) -> Result<()> {
     go!("m5_skinny8", ffi::quench6k_m5_skinny8(f(x), n(ldx), b(w), b(we), n(cols), n(k), fm(y), n(ldy), n(m), split as c_int, s.raw()))
+}
+
+/// B12 storage of BF16 matrices (kernels/b12.cuh): records of 256 values of a row, this many bytes each.
+pub const B12_BLOCK: usize = 256;
+pub const B12_REC: usize = 400;
+
+/// Bytes of a BF16 matrix [rows, k] as B12 records (without the side area of exception records).
+pub fn b12_bytes(rows: usize, k: usize) -> usize {
+    rows * (k / B12_BLOCK) * B12_REC
+}
+
+/// [`skinny`] with W as B12 records `w` ([n, k / 256]; `side`: the exception records' BF16 values, 0 for none):
+/// the bits of the BF16 matrix they stand for. k % 256 == 0.
+#[allow(clippy::too_many_arguments)]
+pub fn skinny12(s: &Stream, x: u64, ldx: usize, w: u64, side: u64, cols: usize, k: usize, y: u64, ldy: usize, m: usize, split: bool) -> Result<()> {
+    go!("m5_skinny12", ffi::quench6k_m5_skinny12(f(x), n(ldx), b(w), side as *const u16, n(cols), n(k), fm(y), n(ldy), n(m), split as c_int, s.raw()))
+}
+
+/// B12 records of the BF16 matrix `w` [rows, k] into `rec` ([`b12_bytes`]); an exception record (more than 16
+/// distinct high bytes) takes the next index of the device i32 `count` (not reset) and its values go to `side`
+/// (BF16 [cap, 256]) when the index is below `cap`.
+#[allow(clippy::too_many_arguments)]
+pub fn b12_encode(s: &Stream, w: u64, rows: usize, k: usize, rec: u64, side: u64, cap: usize, count: u64) -> Result<()> {
+    go!("m5_b12_encode", ffi::quench6k_m5_b12_encode(w as *const u16, n(rows), n(k), rec as *mut u8, side as *mut u16, n(cap), im(count), s.raw()))
+}
+
+/// Adds to the device i32 `bad` the number of values of `w` (BF16 [rows, k]) that the B12 records `rec` (side
+/// area `side` of `cap` records) decode to differently, decoding as the GEMMs do.
+#[allow(clippy::too_many_arguments)]
+pub fn b12_check(s: &Stream, rec: u64, side: u64, cap: usize, w: u64, rows: usize, k: usize, bad: u64) -> Result<()> {
+    go!("m5_b12_check", ffi::quench6k_m5_b12_check(b(rec), side as *const u16, n(cap), w as *const u16, n(rows), n(k), im(bad), s.raw()))
+}
+
+/// A matrix of the narrow GEMV ([`nv`]): Y [m, n] at `y` (row stride `ldy`) = X . W^T, W in format `fmt`
+/// ([`NV_BF16`], [`NV_MX8`]: `we` the E8M0 exponents, [`NV_B12`]: `we` the side area), with epilogue `epi`
+/// ([`NV_STORE`], [`NV_ACT`]: relu(c tanh(y / c))^2, [`NV_ROUTER`]: the router's s = sigmoid(y) at y[t, e] and
+/// s + bias[e] at y[t, NE + e]; n = NE).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct NvPart {
+    pub w: u64,
+    pub we: u64,
+    pub bias: u64,
+    pub y: u64,
+    pub n: c_int,
+    pub ldy: c_int,
+    pub fmt: c_int,
+    pub epi: c_int,
+    /// X as it is (FP32), not as its hi + lo parts (the router).
+    pub raw: c_int,
+    pub c: f32,
+}
+
+pub const NV_BF16: c_int = 0;
+pub const NV_MX8: c_int = 1;
+pub const NV_B12: c_int = 2;
+pub const NV_STORE: c_int = 0;
+pub const NV_ACT: c_int = 1;
+pub const NV_ROUTER: c_int = 2;
+/// Most parts per [`nv`] launch.
+pub const NV_PARTS: usize = 4;
+
+impl NvPart {
+    pub fn new(w: u64, we: u64, fmt: c_int, n: usize, y: u64, ldy: usize) -> Self {
+        Self { w, we, bias: 0, y, n: n as c_int, ldy: ldy as c_int, fmt, epi: NV_STORE, raw: 0, c: 0.0 }
+    }
+}
+
+/// Narrow GEMV for decode-sized steps: each part's Y [m, n] = X [m, k] (FP32, 16-byte aligned rows; as BF16 hi + lo
+/// parts, `split` false: hi) . W^T with FP32 FMAs; k a multiple of 256. A row's bits do not depend on `m` or on the
+/// other parts (see `kernels/mistral5.cu`).
+pub fn nv(s: &Stream, x: u64, ldx: usize, k: usize, m: usize, split: bool, parts: &[NvPart]) -> Result<()> {
+    go!("m5_nv", ffi::quench6k_m5_nv(f(x), n(ldx), n(k), n(m), split as c_int, parts.as_ptr(), parts.len() as c_int, s.raw()))
+}
+
+/// The router's top-k from the logits `sk` ([`router_scratch_bytes`]: s and s + bias per row, e.g. [`nv`]'s router
+/// part) and, with `offsets` != 0, the MoE plan ([`moe_plan`]): what [`router`] / [`router_plan`] do after the logits.
+pub fn router_select(s: &Stream, sk: u64, rscale: f32, t: usize, ids: u64, wts: u64, offsets: u64, pair_tok: u64, pair_of: u64) -> Result<()> {
+    go!("m5_router_select", ffi::quench6k_m5_router_select(fm(sk), rscale, n(t), im(ids), fm(wts), im(offsets), im(pair_tok), im(pair_of), s.raw()))
+}
+
+/// The K slices [`nv`] splits a matrix [n, k] into (its sums' order).
+pub fn nv_ks(rows: usize, k: usize) -> usize {
+    unsafe { ffi::quench6k_m5_nv_ks(n(rows), n(k)) as usize }
+}
+
+/// B12 records [rows, k / 256] (with their side area) -> BF16 [rows, ldo] at `out` (16-byte aligned, ldo a multiple of 8).
+pub fn b12_decode(s: &Stream, rec: u64, side: u64, rows: usize, k: usize, out: u64, ldo: usize) -> Result<()> {
+    go!("m5_b12_decode", ffi::quench6k_m5_b12_decode(b(rec), side as *const u16, n(rows), n(k), out as *mut u16, n(ldo), s.raw()))
 }
 
 /// [`skinny`] with the dense FFN activation relu(c tanh(y / c))^2 applied to Y (the bits of [`act`] after it).

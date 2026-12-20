@@ -491,6 +491,9 @@ pub struct Workspace {
     /// BF16 hi / lo parts of a GEMM input [chunk, widest K].
     xhi: u64,
     xlo: u64,
+    /// A B12 matrix decoded to BF16 for the GEMMs of more than 2 SKINNY_ROWS rows (B12_SCRATCH bytes; 0 when
+    /// no step needs it).
+    b12w: u64,
     /// Whether GEMM inputs are split into hi + lo BF16 (near-FP32 activations) or rounded to BF16.
     pub split: bool,
     proj: u64,
@@ -636,6 +639,7 @@ impl Workspace {
             f_f: alloc(c * d * F32)?,
             xhi: alloc(c * hidden.max(m5::AH * m5::AD) * BF)?,
             xlo: alloc(c * hidden.max(m5::AH * m5::AD) * BF)?,
+            b12w: if !model.f8.b12.is_empty() && c.max(head_rows) > 2 * SKINNY_ROWS { alloc(B12_SCRATCH)? } else { 0 },
             split: std::env::var("QUENCH6K_M5_ACT").map(|v| v != "bf16").unwrap_or(true),
             proj: alloc(c * proj_w * F32)?,
             conv: alloc(c * m5::GCONV * F32)?,
@@ -719,6 +723,11 @@ fn gemm(s: &Stream, x: u64, ldx: usize, w: u64, y: u64, ldy: usize, m: usize, n:
 
 /// Chunks of up to this many rows use the skinny (decode) GEMM.
 const SKINNY_ROWS: usize = 16;
+/// Bytes of the BF16 matrix a GEMM of many rows decodes a B12 matrix to: the GDP projections, and the head in
+/// slices of HEAD_SLICE rows.
+const B12_SCRATCH: usize = m5::G_PROJ * m5::D * BF;
+const HEAD_SLICE: usize = 16384;
+const _: () = assert!(HEAD_SLICE <= m5::G_PROJ && m5::D * m5::GZ <= m5::G_PROJ * m5::D);
 /// Up to this many tokens the routed experts take the kernels over the active experts only (the same bits as the
 /// tiled GEMM): decode steps, batched ones included.
 const GEMV_TOKENS: usize = 64;
@@ -877,6 +886,43 @@ fn fuse_on() -> bool {
     *ON.get_or_init(|| std::env::var("QUENCH6K_M5_FUSE").map_or(true, |v| v != "0"))
 }
 
+/// Steps of up to GEMV_TOKENS rows: projections whose shape suits it (few rows of W, or enough of K per warp) on the
+/// narrow GEMV (FP32 FMAs, several matrices of one input per launch, `m5::nv`) instead of the skinny GEMM.
+/// QUENCH6K_M5_NV=0: the skinny GEMM for all (A/B timing; other bits).
+fn nv_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("QUENCH6K_M5_NV").map_or(true, |v| v != "0"))
+}
+
+/// Whether `m` rows of X (FP32 at `x`, row stride `ldx`) times W [n, kk] take the narrow GEMV: up to 1024 rows of W
+/// (the skinny GEMM's 8 rows per warp leave most of the GPU idle there), or at least 3 chunks of 256 of K per warp
+/// (fewer: the skinny GEMM is faster, e.g. the GDP output and the latent expansion).
+fn nv_lin(m: usize, n: usize, kk: usize, x: u64, ldx: usize) -> bool {
+    nv_on()
+        && m <= GEMV_TOKENS
+        && kk.is_multiple_of(256)
+        && x.is_multiple_of(16)
+        && ldx.is_multiple_of(4)
+        && (n <= 1024 || kk / 256 >= 3 * m5::nv_ks(n, kk))
+}
+
+/// The narrow GEMV's format of `w` and its second pointer (MXFP8 exponents, B12 side area).
+fn nv_fmt(f8: &F8Map, w: u64) -> (i32, u64) {
+    if let Some(&e) = f8.get(&w) {
+        (m5::NV_MX8, e)
+    } else if let Some(&side) = f8.b12.get(&w) {
+        (m5::NV_B12, side)
+    } else {
+        (m5::NV_BF16, 0)
+    }
+}
+
+/// The narrow GEMV's part for `w` [n, kk] into Y at `y` (row stride `ldy`).
+fn nv_part(f8: &F8Map, w: u64, n: usize, y: u64, ldy: usize) -> m5::NvPart {
+    let (fmt, we) = nv_fmt(f8, w);
+    m5::NvPart::new(w, we, fmt, n, y, ldy)
+}
+
 /// [`lin`] then the dense FFN activation in place (FP32): fused into the skinny GEMM's epilogue for few rows.
 #[allow(clippy::too_many_arguments)]
 /// Whether [`lin`] takes the skinny kernels for `m` rows (W read once per up to SKINNY_ROWS rows; no split
@@ -886,6 +932,12 @@ fn skinny_lin(mx: bool, m: usize, kk: usize) -> bool {
 }
 
 fn lin_act(f8: &F8Map, s: &Stream, ws: &Workspace, x: u64, ldx: usize, w: u64, y: u64, ldy: usize, m: usize, n: usize, kk: usize, c: f32) -> Result<()> {
+    if nv_lin(m, n, kk, x, ldx) {
+        let mut p = nv_part(f8, w, n, y, ldy);
+        p.epi = m5::NV_ACT;
+        p.c = c;
+        return m5::nv(s, x, ldx, kk, m, ws.split, &[p]);
+    }
     if let Some(&e) = f8.get(&w).filter(|_| fuse_on() && m > SKINNY_ROWS && skinny_lin(true, m, kk)) {
         // Two halves: each row's bits as in a step of its own.
         m5::skinny8_act(s, x, ldx, w, e, n, kk, y, ldy, SKINNY_ROWS, ws.split, c)?;
@@ -897,7 +949,7 @@ fn lin_act(f8: &F8Map, s: &Stream, ws: &Workspace, x: u64, ldx: usize, w: u64, y
             if kk.is_multiple_of(128) {
                 return m5::skinny8_act(s, x, ldx, w, e, n, kk, y, ldy, m, ws.split, c);
             }
-        } else {
+        } else if !f8.b12.contains_key(&w) {
             return m5::skinny_act(s, x, ldx, w, n, kk, y, ldy, m, ws.split, c);
         }
     }
@@ -908,7 +960,26 @@ fn lin_act(f8: &F8Map, s: &Stream, ws: &Workspace, x: u64, ldx: usize, w: u64, y
 /// Y [m, n] (FP32) = X [m, kk] (FP32) . W [n, kk]^T (BF16): X split into hi + lo BF16 (two GEMMs, about 16
 /// significant bits of the activation) or rounded to BF16 (`ws.split` false).
 #[allow(clippy::too_many_arguments)]
-fn lin(f8: &F8Map, s: &Stream, ws: &Workspace, x: u64, ldx: usize, w: u64, y: u64, ldy: usize, m: usize, n: usize, kk: usize) -> Result<()> {
+fn lin(f8: &F8Map, s: &Stream, ws: &Workspace, x: u64, ldx: usize, mut w: u64, y: u64, ldy: usize, m: usize, n: usize, kk: usize) -> Result<()> {
+    if nv_lin(m, n, kk, x, ldx) {
+        return m5::nv(s, x, ldx, kk, m, ws.split, &[nv_part(f8, w, n, y, ldy)]);
+    }
+    // B12 matrices (lossless 12-bit BF16): the skinny GEMM decodes them as it reads them (up to 2 SKINNY_ROWS rows:
+    // in two halves, the bits of each row as in a step of its own); more rows take the BF16 GEMMs on the matrix
+    // decoded to BF16. The same bits as the BF16 matrix either way.
+    if let Some(&side) = f8.b12.get(&w) {
+        if m <= 2 * SKINNY_ROWS {
+            let r = m.min(SKINNY_ROWS);
+            m5::skinny12(s, x, ldx, w, side, n, kk, y, ldy, r, ws.split)?;
+            if m > r {
+                m5::skinny12(s, x + (r * ldx * F32) as u64, ldx, w, side, n, kk, y + (r * ldy * F32) as u64, ldy, m - r, ws.split)?;
+            }
+            return Ok(());
+        }
+        ensure!(ws.b12w != 0 && n * kk * BF <= B12_SCRATCH, "B12 matrix [{n}, {kk}] without its decode scratch");
+        m5::b12_decode(s, w, side, n, kk, ws.b12w, kk)?;
+        w = ws.b12w;
+    }
     // MXFP8-stored matrices (`f8`): the same bits as their BF16 values, read from the codes.
     let mx = f8.get(&w).copied();
     if m > GEMV_TOKENS && mma_on() {
@@ -1381,7 +1452,7 @@ impl Model {
             m5::rmsnorm(s, ws.mx, d, n, d, m.moe.shortcut.norm, eps, 0, d, ws.u_f)
         })?;
         // The routed experts read only u: on the side stream beside the attention.
-        let early = self.routed_early(&m.moe, n);
+        let early = self.routed_early(&m.moe, ws, n);
         if early {
             self.moe_fork(&m.moe, ws, s, n)?;
         }
@@ -1476,7 +1547,7 @@ impl Model {
                 Ok::<(), anyhow::Error>(())
             })?; }
             // The routed experts read only the shortcut read (made before the mixer): on the side stream from here.
-            let early = moe.is_some_and(|m| self.routed_early(m, t));
+            let early = moe.is_some_and(|m| self.routed_early(m, ws, t));
             if let (true, Some(m)) = (early, moe) {
                 self.moe_fork(m, ws, s, t)?;
             }
@@ -1660,11 +1731,11 @@ impl Model {
     }
 
     /// Whether the routed experts of `m` run on the side stream from the block's start ([`Overlap::Routed`]):
-    /// only while their GEMMs are skinny ones and their experts the few-row kernels, so they share no scratch
+    /// only while their GEMMs are narrow GEMVs or skinny ones and their experts the few-row kernels, so they share no scratch
     /// with the mixer or the shared expert.
-    fn routed_early(&self, m: &super::Moe, t: usize) -> bool {
-        let skinny_fits = |w: u64, kk: usize| skinny_lin(self.f8.contains_key(&w), t, kk);
-        overlap() == Overlap::Routed && t <= GEMV_TOKENS && skinny_fits(m.down, m5::D) && skinny_fits(m.up, m5::LAT)
+    fn routed_early(&self, m: &super::Moe, ws: &Workspace, t: usize) -> bool {
+        let skinny_fits = |w: u64, x: u64, n: usize, kk: usize| nv_lin(t, n, kk, x, kk) || skinny_lin(self.f8.contains_key(&w), t, kk);
+        overlap() == Overlap::Routed && t <= GEMV_TOKENS && skinny_fits(m.down, ws.u_f, m5::LAT, m5::D) && skinny_fits(m.up, ws.acc_f, m5::D, m5::LAT)
     }
 
     /// Enqueues the routed experts of `m` (on `ws.u_f`, into `ws.yr`) on the side stream, forked from `s`;
@@ -1699,8 +1770,12 @@ impl Model {
         // The shared expert (on the FFN read) beside the routed path.
         // Only while every GEMM of both paths is a skinny one (MXFP8, k a multiple of 128): the others share the
         // split scratch.
-        let skinny_fits = |w: u64, kk: usize| skinny_lin(self.f8.contains_key(&w), t, kk);
-        let overlap = overlap() != Overlap::Off && skinny_fits(m.sh1, d) && skinny_fits(m.sh2, eh) && skinny_fits(m.down, d) && skinny_fits(m.up, m5::LAT);
+        let skinny_fits = |w: u64, x: u64, n: usize, kk: usize| nv_lin(t, n, kk, x, kk) || skinny_lin(self.f8.contains_key(&w), t, kk);
+        let overlap = overlap() != Overlap::Off
+            && skinny_fits(m.sh1, ws.f_f, eh, d)
+            && skinny_fits(m.sh2, ws.h, d, eh)
+            && skinny_fits(m.down, ws.u_f, m5::LAT, d)
+            && skinny_fits(m.up, ws.acc_f, d, m5::LAT);
         if overlap {
             ws.fork.record(s)?;
             ws.side.wait(&ws.fork)?;
@@ -1728,7 +1803,24 @@ impl Model {
         // The plan before the down projection: the expert kernels read it before their PDL wait.
         // (Router, plan and experts on one stream: a captured PDL launch turns every incoming edge, an event
         // join's too, into a programmatic one, and fc1 reads the plan before its wait.)
-        if fuse {
+        // Few rows: the router logits (FP32 inputs) on the narrow GEMV. Not in one launch with the latent
+        // compression (moe.down, which shares the input): fc1 reads the plan before its PDL wait, which is safe
+        // only with a launch between them (each kernel waits before it lets its dependents start).
+        if nv_lin(t, m5::NE, d, ws.u_f, d) {
+            op!(s, "moe.router", {
+                let mut r = m5::NvPart::new(m.gate, 0, m5::NV_BF16, m5::NE, ws.router_sk, 2 * m5::NE);
+                r.epi = m5::NV_ROUTER;
+                r.raw = 1;
+                r.bias = m.bias;
+                m5::nv(s, ws.u_f, d, d, t, ws.split, &[r])?;
+                if fuse {
+                    m5::router_select(s, ws.router_sk, cfg.routed_scale, t, ws.ids, ws.wts, ws.offsets, ws.pair_tok, ws.pair_of)
+                } else {
+                    m5::router_select(s, ws.router_sk, cfg.routed_scale, t, ws.ids, ws.wts, 0, 0, 0)?;
+                    m5::moe_plan(s, ws.ids, t, ws.offsets, ws.pair_tok, ws.pair_of)
+                }
+            })?;
+        } else if fuse {
             op!(s, "moe.router", m5::router_plan(s, ws.u_f, d, m.gate, m.bias, cfg.routed_scale, t, ws.ids, ws.wts, ws.router_sk, ws.offsets, ws.pair_tok, ws.pair_of))?;
         } else {
             op!(s, "moe.router", m5::router(s, ws.u_f, d, m.gate, m.bias, cfg.routed_scale, t, ws.ids, ws.wts, ws.router_sk))?;
@@ -1800,13 +1892,40 @@ impl Model {
         let v = self.cfg.vocab;
         let split = std::env::var("QUENCH6K_M5_HEAD").map(|v| v != "bf16").unwrap_or(true);
         if rows <= SKINNY_ROWS {
-            return op!(s, "head", m5::skinny(s, h, d, self.head, v, d, ws.logits, v, rows, split));
+            return op!(s, "head", self.head_skinny(s, h, ws.logits, rows, split));
+        }
+        let b12 = self.f8.b12.get(&self.head).copied();
+        if b12.is_some() && rows <= 2 * SKINNY_ROWS {
+            // In two halves (each row's bits as in a step of its own, the bits of the GEMMs below).
+            let r = SKINNY_ROWS;
+            return op!(s, "head", {
+                self.head_skinny(s, h, ws.logits, r, split)?;
+                self.head_skinny(s, h + (r * d * F32) as u64, ws.logits + (r * v * F32) as u64, rows - r, split)
+            });
         }
         op!(s, "head", {
             m5::split(s, h, d, rows, d, ws.hhi, if split { ws.hlo } else { 0 }, d)?;
-            gemm(s, ws.hhi, d, self.head, ws.logits, v, rows, v, d, false)?;
-            if split {
-                gemm(s, ws.hlo, d, self.head, ws.logits, v, rows, v, d, true)?;
+            match b12 {
+                // B12: slices of HEAD_SLICE vocabulary rows decoded to BF16 (each logit's bits do not depend on the
+                // GEMM's N).
+                Some(side) => {
+                    ensure!(ws.b12w != 0, "B12 head without its decode scratch");
+                    for c0 in (0..v).step_by(HEAD_SLICE) {
+                        let nc = HEAD_SLICE.min(v - c0);
+                        m5::b12_decode(s, self.head + (c0 * (d / m5::B12_BLOCK) * m5::B12_REC) as u64, side, nc, d, ws.b12w, d)?;
+                        let y = ws.logits + (c0 * F32) as u64;
+                        k::gemm_f32(s, ws.hhi, d, WeightFormat::Bf16, ws.b12w, d, 0, y, v, rows, nc, d, 1.0, false)?;
+                        if split {
+                            k::gemm_f32(s, ws.hlo, d, WeightFormat::Bf16, ws.b12w, d, 0, y, v, rows, nc, d, 1.0, true)?;
+                        }
+                    }
+                }
+                None => {
+                    gemm(s, ws.hhi, d, self.head, ws.logits, v, rows, v, d, false)?;
+                    if split {
+                        gemm(s, ws.hlo, d, self.head, ws.logits, v, rows, v, d, true)?;
+                    }
+                }
             }
             Ok::<(), anyhow::Error>(())
         })
@@ -1821,9 +1940,18 @@ impl Model {
         let split = std::env::var("QUENCH6K_M5_HEAD").map(|v| v != "bf16").unwrap_or(true);
         for r0 in (0..rows).step_by(SKINNY_ROWS) {
             let n = SKINNY_ROWS.min(rows - r0);
-            op!(s, "head", m5::skinny(s, h + (r0 * d * F32) as u64, d, self.head, v, d, out + (r0 * v * F32) as u64, v, n, split))?;
+            op!(s, "head", self.head_skinny(s, h + (r0 * d * F32) as u64, out + (r0 * v * F32) as u64, n, split))?;
         }
         Ok(())
+    }
+
+    /// Logits FP32 [rows, vocab] at `y` of FP32 hidden rows [rows, D] at `h` through the skinny GEMM (rows <= 16).
+    fn head_skinny(&self, s: &Stream, h: u64, y: u64, rows: usize, split: bool) -> Result<()> {
+        let (d, v) = (m5::D, self.cfg.vocab);
+        match self.f8.b12.get(&self.head) {
+            Some(&side) => m5::skinny12(s, h, d, self.head, side, v, d, y, v, rows, split),
+            None => m5::skinny(s, h, d, self.head, v, d, y, v, rows, split),
+        }
     }
 
     /// The draft head drafts use now ([`Model::draft`] at `draft_sel`), or None for the full head.

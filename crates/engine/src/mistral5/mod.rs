@@ -11,7 +11,9 @@
 //! - BF16 projections as stored; the "FP8" projections (BF16 masters with an F32 power-of-two scale per 1 x 32
 //!   block) quantized at load to E4M3 x scale, which is exact in BF16, and kept as BF16;
 //! - routed experts MXFP4 as stored (E2M1 codes, E8M0 scale per 32), stacked per layer;
-//! - the embedding and the head BF16; norms and other small vectors FP32;
+//! - the embedding BF16; the head and the GDP mixers' projections B12 (BF16 values losslessly in 12 bits,
+//!   `kernels/b12.cuh`; encoded and checked at load, BF16 where a matrix does not round-trip or with
+//!   `QUENCH6K_M5_B12=0`); norms and other small vectors FP32;
 //! - with the MTP layer, a draft head for its drafts: the head's rows of the most frequent tokens as MXFP8
 //!   ([`draft`]).
 //!
@@ -492,14 +494,14 @@ pub struct Write {
 }
 
 pub struct Gdp {
-    /// BF16 [G_PROJ, D]: q, k, v, z (wo_gate), decay, beta.
+    /// BF16 [G_PROJ, D]: q, k, v, z (wo_gate), decay, beta; B12 records when registered in `Model::f8.b12`.
     pub proj: u64,
     /// FP32 [GCONV, 4].
     pub conv: u64,
     pub a_log: u64,
     pub dt_bias: u64,
     pub o_norm: u64,
-    /// BF16 [D, GZ].
+    /// BF16 [D, GZ] (B12 like `proj`).
     pub wo: u64,
 }
 
@@ -585,8 +587,43 @@ pub struct DraftHead {
     pub format: draft::Format,
 }
 
-/// Matrices stored as MXFP8 (see `Loader::linear_mx`): the codes' address to the exponents' address.
-pub type F8Map = std::collections::HashMap<u64, u64>;
+/// Packed weight forms by the matrix's address: MXFP8 (see `Loader::linear_mx`; codes to exponents, `get` and
+/// `contains_key`) and B12 (see `Loader::b12_matrix`; records to the side area of exception records, `b12`).
+#[derive(Default)]
+pub struct F8Map {
+    mx: std::collections::HashMap<u64, u64>,
+    pub b12: std::collections::HashMap<u64, u64>,
+}
+
+impl F8Map {
+    /// The exponents of the MXFP8 matrix at `w`.
+    pub fn get(&self, w: &u64) -> Option<&u64> {
+        self.mx.get(w)
+    }
+
+    /// Whether `w` is an MXFP8 matrix.
+    pub fn contains_key(&self, w: &u64) -> bool {
+        self.mx.contains_key(w)
+    }
+}
+
+/// QUENCH6K_M5_B12=0: the GDP projections and the head stay BF16 (otherwise B12, the same values in about 0.78
+/// of the bytes).
+fn b12_on() -> bool {
+    std::env::var("QUENCH6K_M5_B12").map_or(true, |v| v != "0")
+}
+
+/// B12 encoding at load: BF16 bytes per piece of rows, and exception records a matrix may have (the published
+/// checkpoint has one, in the head).
+const B12_PIECE: usize = 256 << 20;
+const B12_CAP: usize = 4096;
+
+/// Device scratch of the B12 encoding: a piece of BF16 rows, exception records, counters (exceptions, wrong values).
+struct B12Scratch {
+    w: DeviceBuffer,
+    side: DeviceBuffer,
+    ctr: DeviceBuffer,
+}
 
 pub struct Model {
     pub cfg: Config,
@@ -594,6 +631,7 @@ pub struct Model {
     pub blocks: Vec<Block>,
     /// BF16 [vocab, D].
     pub embed: u64,
+    /// BF16 [vocab, D], or B12 records (registered in `f8.b12`).
     pub head: u64,
     pub readout: Read,
     pub mtp: Option<Mtp>,
@@ -615,6 +653,9 @@ struct Loader<'a> {
     parts: Vec<(String, usize)>,
     read_bytes: usize,
     f8: F8Map,
+    b12: Option<B12Scratch>,
+    /// B12 matrices, exception records, their BF16 bytes and their device bytes.
+    b12_stats: [usize; 4],
 }
 
 impl<'a> Loader<'a> {
@@ -627,11 +668,67 @@ impl<'a> Loader<'a> {
         } else {
             0
         };
+        self.account(part, bytes);
+        Ok(a)
+    }
+
+    fn account(&mut self, part: &str, bytes: usize) {
         match self.parts.iter_mut().find(|p| p.0 == part) {
             Some(p) => p.1 += bytes,
             None => self.parts.push((part.to_string(), bytes)),
         }
-        Ok(a)
+    }
+
+    /// A BF16 matrix [rows, k] (k a multiple of 256) as B12 records, its rows given piece by piece by `fill(first row,
+    /// rows, out)`: encoded on the device, then every value decoded as the GEMMs decode it and compared with the
+    /// BF16 value. Returns the records and the side area of exception records (0: none), or None (with a message)
+    /// if a value does not decode exactly or there are more than B12_CAP exception records.
+    fn b12_matrix(&mut self, part: &str, rows: usize, k: usize, mut fill: impl FnMut(usize, usize, &mut [u16]) -> Result<()>) -> Result<Option<(u64, u64)>> {
+        let s = self.s.context("B12 encoding without a stream")?;
+        if self.b12.is_none() {
+            self.b12 = Some(B12Scratch {
+                w: DeviceBuffer::new(B12_PIECE)?,
+                side: DeviceBuffer::new(B12_CAP * m5::B12_BLOCK * 2)?,
+                ctr: DeviceBuffer::new(8)?,
+            });
+        }
+        let sc = self.b12.as_ref().unwrap();
+        let (wtmp, side_tmp, ctr) = (sc.w.addr(), sc.side.addr(), sc.ctr.addr());
+        let row_bytes = m5::b12_bytes(1, k);
+        let rec = DeviceBuffer::new(m5::b12_bytes(rows, k)).with_context(|| format!("allocating B12 records for {part}"))?;
+        let per = (B12_PIECE / (2 * k)).clamp(1, rows.max(1));
+        let mut host = vec![0u16; per * k];
+        s.upload_to(ctr, &[0i32, 0])?;
+        for r0 in (0..rows).step_by(per) {
+            let n = per.min(rows - r0);
+            fill(r0, n, &mut host[..n * k])?;
+            s.upload_to(wtmp, &host[..n * k])?;
+            let at = rec.addr() + (r0 * row_bytes) as u64;
+            m5::b12_encode(s, wtmp, n, k, at, side_tmp, B12_CAP, ctr)?;
+            m5::b12_check(s, at, side_tmp, B12_CAP, wtmp, n, k, ctr + 4)?;
+        }
+        let c: Vec<i32> = s.download(ctr, 2)?;
+        if c[1] != 0 || c[0] as usize > B12_CAP {
+            eprintln!("{part}: B12 [{rows}, {k}] kept as BF16 ({} values decode differently, {} exception records)", c[1], c[0]);
+            return Ok(None);
+        }
+        let side = if c[0] > 0 {
+            let bytes = c[0] as usize * m5::B12_BLOCK * 2;
+            let a = self.alloc(part, bytes)?;
+            s.copy_d2d(a, side_tmp, bytes)?;
+            a
+        } else {
+            0
+        };
+        let w = rec.addr();
+        self.b12_stats[0] += 1;
+        self.b12_stats[1] += c[0] as usize;
+        self.b12_stats[2] += rows * k * 2;
+        self.b12_stats[3] += rec.bytes() + c[0] as usize * m5::B12_BLOCK * 2;
+        self.account(part, rec.bytes());
+        self.buffers.push(rec);
+        self.f8.b12.insert(w, side);
+        Ok(Some((w, side)))
     }
 
     fn info(&self, name: &str, dtype: DType, shape: &[usize]) -> Result<u64> {
@@ -734,13 +831,39 @@ impl<'a> Loader<'a> {
                 Some((codes, exps)) => {
                     let w = self.upload(part, &codes)?;
                     let e = self.upload(part, &exps)?;
-                    self.f8.insert(w, e);
+                    self.f8.mx.insert(w, e);
                     return Ok(w);
                 }
                 None => eprintln!("{}: not exactly MXFP8, kept as BF16", parts[0].0),
             }
         }
         self.upload(part, &all)
+    }
+
+    /// [`Self::linear`] stored as B12 (see [`Self::b12_matrix`]; QUENCH6K_M5_B12=0 or a matrix that does not encode
+    /// exactly: BF16), for matrices used only through the forward's `lin`.
+    fn linear_b12(&mut self, part: &str, parts: &[(&str, usize)], k: usize) -> Result<u64> {
+        if !b12_on() || !k.is_multiple_of(m5::B12_BLOCK) {
+            return self.linear(part, parts, k);
+        }
+        let rows: usize = parts.iter().map(|p| p.1).sum();
+        if self.s.is_none() {
+            for &(base, n) in parts {
+                self.info(&format!("{base}.weight"), DType::BF16, &[n, k])?;
+            }
+            return self.alloc(part, m5::b12_bytes(rows, k));
+        }
+        let mut all = Vec::with_capacity(rows * k);
+        for &(base, n) in parts {
+            all.extend(self.rows(base, n, k)?);
+        }
+        match self.b12_matrix(part, rows, k, |r0, n, out| {
+            out.copy_from_slice(&all[r0 * k..(r0 + n) * k]);
+            Ok(())
+        })? {
+            Some((w, _)) => Ok(w),
+            None => self.upload(part, &all),
+        }
     }
 
     /// A large BF16 tensor uploaded in pieces.
@@ -765,12 +888,39 @@ impl<'a> Loader<'a> {
     /// [`Self::big_bf16`] for the head, and a draft head for each of `drafts` (format, the ids of its rows or
     /// None for all), read again from the checkpoint.
     fn head(&mut self, name: &str, shape: &[usize], drafts: Vec<(draft::Format, Option<Vec<i32>>)>) -> Result<(u64, Vec<DraftHead>)> {
-        let head = self.big_bf16("head", name, shape)?;
+        let head = self.head_b12(name, shape)?;
         let mut out = Vec::with_capacity(drafts.len());
         for (format, ids) in drafts {
             out.push(self.draft_head(name, shape, format, ids)?);
         }
         Ok((head, out))
+    }
+
+    /// The head as B12 (see [`Self::b12_matrix`]), read in pieces; BF16 with QUENCH6K_M5_B12=0 or if it does not
+    /// encode exactly.
+    fn head_b12(&mut self, name: &str, shape: &[usize]) -> Result<u64> {
+        let (rows, k) = (shape[0], shape[1]);
+        if !b12_on() || !k.is_multiple_of(m5::B12_BLOCK) {
+            return self.big_bf16("head", name, shape);
+        }
+        self.info(name, DType::BF16, shape)?;
+        if self.s.is_none() {
+            return self.alloc("head", m5::b12_bytes(rows, k));
+        }
+        let info = self.ck.get(name)?.clone();
+        let ck = self.ck;
+        let mut read = 0usize;
+        let got = self.b12_matrix("head", rows, k, |r0, n, out| {
+            let dst = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<u8>(), n * k * 2) };
+            crate::fileio::read_exact_at(&ck.files[info.file].file, dst, info.offset + (r0 * k * 2) as u64)?;
+            read += n * k * 2;
+            Ok(())
+        })?;
+        self.read_bytes += read;
+        match got {
+            Some((w, _)) => Ok(w),
+            None => self.big_bf16("head", name, shape),
+        }
     }
 
     fn draft_head(&mut self, name: &str, shape: &[usize], format: draft::Format, ids: Option<Vec<i32>>) -> Result<DraftHead> {
@@ -937,7 +1087,7 @@ impl Model {
         ensure!(cov.unknown.is_empty(), "checkpoint has {} tensors of no known part, e.g. {}", cov.unknown.len(), cov.unknown[0]);
         ensure!(cov.unused.is_empty(), "checkpoint has {} unused text tensors, e.g. {}", cov.unused.len(), cov.unused[0]);
         let dry = s.is_none();
-        let mut l = Loader { ck: &ck, s, buffers: Vec::new(), parts: Vec::new(), read_bytes: 0, f8: F8Map::new() };
+        let mut l = Loader { ck: &ck, s, buffers: Vec::new(), parts: Vec::new(), read_bytes: 0, f8: F8Map::default(), b12: None, b12_stats: [0; 4] };
         let d = m5::D;
         let mf = cfg.max_forget;
         let mut blocks = Vec::with_capacity(cfg.blocks.len());
@@ -958,7 +1108,7 @@ impl Model {
                         (format!("{at}w_beta"), m5::GH * m5::GNH),
                     ];
                     let refs: Vec<(&str, usize)> = names.iter().map(|(a, b)| (a.as_str(), *b)).collect();
-                    let proj = l.linear("gdp projections", &refs, d)?;
+                    let proj = l.linear_b12("gdp projections", &refs, d)?;
                     let mut conv = l.f32s(&format!("{at}q_conv1d.weight"), m5::GQ * 4)?;
                     conv.extend(l.f32s(&format!("{at}k_conv1d.weight"), m5::GKW * 4)?);
                     conv.extend(l.f32s(&format!("{at}v_conv1d.weight"), m5::GVW * 4)?);
@@ -968,7 +1118,7 @@ impl Model {
                         a_log: l.vec_f32("gdp small", &format!("{at}decay.A_log"), m5::GH)?,
                         dt_bias: l.vec_f32("gdp small", &format!("{at}decay.dt_bias"), m5::GH)?,
                         o_norm: l.vec_f32("gdp small", &format!("{at}o_norm.weight"), m5::GZ)?,
-                        wo: l.linear("gdp projections", &[(&format!("{at}wo"), d)], m5::GZ)?,
+                        wo: l.linear_b12("gdp projections", &[(&format!("{at}wo"), d)], m5::GZ)?,
                     })
                 }
                 MixerKind::Dsa => Mixer::Dsa(l.dsa("dsa projections", &at)?),
@@ -1033,10 +1183,19 @@ impl Model {
         let parts = std::mem::take(&mut l.parts);
         let buffers = std::mem::take(&mut l.buffers);
         let f8 = std::mem::take(&mut l.f8);
+        l.b12 = None;
         if dry {
             return Ok((cov, parts, None));
         }
         eprintln!("loaded in {:.1}s: {:.2} GiB on the device", t0.elapsed().as_secs_f64(), device_bytes as f64 / (1u64 << 30) as f64);
+        let [n12, x12, b16, b12] = l.b12_stats;
+        if n12 > 0 {
+            eprintln!(
+                "B12: {n12} BF16 matrices in {:.2} GiB instead of {:.2} GiB, {x12} exception records",
+                b12 as f64 / (1u64 << 30) as f64,
+                b16 as f64 / (1u64 << 30) as f64
+            );
+        }
         let pc = parts.clone();
         Ok((cov, pc, Some(Model { cfg, f8, blocks, embed, head, readout, mtp, draft, draft_sel: 0.into(), device_bytes, parts, _buffers: buffers })))
     }

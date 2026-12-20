@@ -334,10 +334,26 @@ quantized at load from their BF16 masters with the checkpoint's scales (exact in
 everything else is BF16 as stored. The residual streams, the gated DeltaProduct recurrence and the router
 are FP32; the key/value cache and the indexer are FP8 with a power-of-two scale per 128 values, as trained.
 
+The BF16 matrices that decoding reads most, the gated DeltaProduct mixers' input and output projections and
+the head, are kept in a lossless 12-bit form, B12 (`kernels/b12.cuh`): per 256 values of a row, a sorted
+table of the distinct upper bytes (the sign and the exponent's upper seven bits; at most 16), each value's
+lower byte and a 4-bit index into the table, 400 bytes in place of 512. A record with more than 16 distinct
+upper bytes keeps its values as BF16 in a side area (2 of about 10.9 million records in this checkpoint).
+The matrices are encoded on the GPU at load and every value is decoded and compared with the original; a
+matrix that does not decode exactly stays BF16. This saves 1.13 GiB, and a decode step reads 22% less for
+those matrices: the skinny GEMM decodes the records as it reads them (steps of up to 32 rows), and longer
+steps decode each matrix to BF16 in a 109 MiB workspace buffer before their GEMMs (the head in slices). The
+results have the same bits as from the BF16 matrices. `QUENCH6K_M5_B12=0` keeps the matrices BF16.
+
 Steps of up to 64 rows (decode, MTP verification) and longer steps (prefill) use two sets of kernels. Up to
 64 rows: projection inputs go to the GEMMs as two BF16 parts, hi + lo (`QUENCH6K_M5_ACT=bf16` rounds them to
 BF16 instead; `QUENCH6K_M5_HEAD=bf16` likewise for the head), the experts, the router and the sparse attention
-run on FP32 cores.
+run on FP32 cores. Most projections of these steps (all but the head, the GDP output projection and the
+latent expansion, whose shapes suit the tensor cores' skinny GEMM better) run on a narrow GEMV: FP32 FMAs of
+the weights' exact values (BF16, MXFP8 or B12) with the inputs' hi + lo sums, each output summed over its lanes
+and slices of K in a fixed order, so a row's bits do not depend on the step's other rows. The router logits
+run on it too, with FP32 inputs (`QUENCH6K_M5_NV=0`: the skinny GEMM and the separate router for all, with
+other rounding).
 Longer steps run on the tensor cores: the experts as block-scaled MXFP8 x MXFP4 MMAs, each 32-value block's
 product sum added to an FP32 sum in order; the router with its FP32 input split exactly into three BF16 parts
 (`QUENCH6K_M5_ROUTER_TC=0`: on FP32 cores); the sparse attention with the FP8 keys and values widened exactly
@@ -357,9 +373,10 @@ write waits for them. The main path runs on a stream of the device's highest pri
 priority each kernel was captured with), so the block scheduler starts its blocks first and the routed experts
 use what is left; at the default priority the routed experts slowed the mixer about as much as they saved. The
 schedule changes no result. Against only the shared expert beside the routed experts (`QUENCH6K_M5_OVERLAP=1`),
-a plain decode step takes 6.77 instead of 7.01 ms after a short prompt, 7.08 instead of 7.31 ms at a 4K context
-and 7.19 instead of 7.43 ms at 64K (450 W); with two MTP drafts one request decodes 7-8% faster, and 8 requests
-in batched steps 12% faster without drafts (530 against 475 tok/s) and 3% with them. Reading the weights of the
+a plain decode step takes 5.16 instead of 5.72 ms after a short prompt, 5.52 instead of 6.03 ms at a 4K context
+and 5.62 instead of 6.16 ms at 64K (450 W); with two MTP drafts one request decodes 9-10% faster. Before the
+narrow GEMV and the 12-bit storage, 8 requests in batched steps were 12% faster without drafts (530 against
+475 tok/s) and 3% with them. Reading the weights of the
 projections after the mixer's into L2 on a third stream was slower (7.23 ms at 4K with the reads beside the
 recurrence, 7.40 ms beside the mixer's projection): those projections are bound by their instruction stream
 rather than by memory, and the reads take bandwidth from the routed experts.
@@ -981,6 +998,8 @@ the inspector's edits.
 | `QUENCH6K_M5_MTP=0` | Mistral 5: do not load the MTP layer (no drafts) |
 | `QUENCH6K_M5_DRAFT_HEAD=full\|bf16\|mx` | Mistral 5: the head MTP drafts use: the full head, or a copy of the draft vocabulary's rows in BF16 or MXFP8 (default `mx`; drafted output is the same either way) |
 | `QUENCH6K_M5_DRAFT_VOCAB=N\|all` | Mistral 5: rows of the draft head: the N most frequent token ids (a multiple of 8192 up to 65536; default 65536) or every token |
+| `QUENCH6K_M5_B12=0` | Mistral 5: keep the mixers' projections and the head BF16 instead of B12 (lossless 12-bit; the same results, 1.13 GiB more) |
+| `QUENCH6K_M5_NV=0` | Mistral 5: steps of up to 64 rows run every projection on the skinny GEMM (tensor cores) instead of the narrow GEMV (A/B timing; other rounding) |
 | `QUENCH6K_M5_ACT=bf16`, `QUENCH6K_M5_HEAD=bf16` | Mistral 5: projection inputs (the head's) rounded to BF16 instead of split into hi + lo |
 | `QUENCH6K_M5_GRAPHS=0` | Mistral 5: run single-sequence steps and MTP passes eagerly instead of as CUDA graphs |
 | `QUENCH6K_M5_FUSE=0`, `QUENCH6K_M5_OVERLAP=0\|1`, `QUENCH6K_M5_GDP_SEQ=0`, `QUENCH6K_M5_IS_ROWS=0`, `QUENCH6K_M5_SEL_CLUSTER=0` | Mistral 5 A/B timing: separate kernels instead of the fused ones, short steps on one stream (`0`) or with only the shared expert beside the routed experts (`1`), other kernel shapes (the same bits) |
