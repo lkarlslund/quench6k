@@ -503,6 +503,9 @@ pub struct Workspace {
     x_f: u64,
     y: u64,
     y2: u64,
+    /// The routed experts' output FP32 [min(chunk, GEMV_TOKENS), D] when they run beside the mixer
+    /// ([`Model::routed_early`]).
+    yr: u64,
     ik: u64,
     qin_f: u64,
     iq: u64,
@@ -558,6 +561,11 @@ pub struct Workspace {
     side: Stream,
     fork: Event,
     join: Event,
+    /// The main path of a step while the routed experts run on `side` ([`on_main`]): a stream of the device's
+    /// greatest priority.
+    hp: Stream,
+    hp_fork: Event,
+    hp_join: Event,
     /// GDP records of a verification step: per row but the last, every GDP block's state and conv state in the
     /// state block's layout ([`State`]'s gdp_bytes each).
     rec: u64,
@@ -639,6 +647,7 @@ impl Workspace {
             x_f: alloc(c * (m5::AH * m5::AD).max(m5::GZ).max(d) * F32)?,
             y: alloc(c * d * F32)?,
             y2: alloc(c * d * F32)?,
+            yr: alloc(c.min(GEMV_TOKENS) * d * F32)?,
             ik: alloc(c * m5::ID * F32)?,
             qin_f: alloc(c * d * F32)?,
             iq: alloc(c * m5::IH * m5::ID * F32)?,
@@ -682,6 +691,9 @@ impl Workspace {
             side: Stream::new()?,
             fork: Event::new()?,
             join: Event::new()?,
+            hp: Stream::high_priority()?,
+            hp_fork: Event::new()?,
+            hp_join: Event::new()?,
             rec: alloc(if c >= verify_rows { seqs * (verify_rows - 1) * rec_row } else { 0 })?,
             rec_row,
             seq_rec: (verify_rows - 1) * rec_row,
@@ -731,12 +743,39 @@ fn graphs_on(ws: &Workspace) -> bool {
     *ON.get_or_init(|| std::env::var("QUENCH6K_M5_GRAPHS").map_or(true, |v| v != "0")) && !prof::on() && ws.dump.is_none()
 }
 
-/// Fused small kernels (write + read, router + plan, combine + norm, activation and MXFP8 in the GEMM
-/// epilogues): the same bits as the separate kernels. QUENCH6K_M5_FUSE=0 runs the separate ones (A/B).
-/// The shared expert on the side stream (QUENCH6K_M5_OVERLAP=0: in line); never while profiling per op.
-fn overlap_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("QUENCH6K_M5_OVERLAP").map_or(true, |v| v != "0")) && !prof::on()
+/// Few-row steps on two streams (never while profiling per op): by default the routed experts run on the side
+/// stream from the block's start, beside the mixer, the residual write and the shared expert (they read only the
+/// shortcut read made before the mixer), and the main path runs on a high-priority stream ([`on_main`]).
+/// QUENCH6K_M5_OVERLAP=1: only the shared expert beside the routed experts; 0: everything in line.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Overlap {
+    Off,
+    Shared,
+    Routed,
+}
+
+/// Runs `f` (enqueues only) on the high-priority stream when the routed experts run beside the main path
+/// ([`Overlap::Routed`]): the block scheduler then starts the main path's blocks first and the routed experts take
+/// what is left. Joined back into `s`.
+fn on_main(ws: &Workspace, s: &Stream, f: impl FnOnce(&Stream) -> Result<()>) -> Result<()> {
+    if overlap() != Overlap::Routed {
+        return f(s);
+    }
+    ws.hp_fork.record(s)?;
+    ws.hp.wait(&ws.hp_fork)?;
+    f(&ws.hp)?;
+    ws.hp_join.record(&ws.hp)?;
+    s.wait(&ws.hp_join)
+}
+
+fn overlap() -> Overlap {
+    static ON: std::sync::OnceLock<Overlap> = std::sync::OnceLock::new();
+    let o = *ON.get_or_init(|| match std::env::var("QUENCH6K_M5_OVERLAP").as_deref() {
+        Ok("0") => Overlap::Off,
+        Ok("1") => Overlap::Shared,
+        _ => Overlap::Routed,
+    });
+    if prof::on() { Overlap::Off } else { o }
 }
 
 /// Steps of more than GEMV_TOKENS rows (prefill): the routed experts on the block-scaled tensor cores (MXFP8
@@ -840,6 +879,8 @@ fn w8a8_on() -> bool {
     *ON.get_or_init(|| std::env::var("QUENCH6K_M5_W8A8").is_ok_and(|v| v == "1"))
 }
 
+/// Fused small kernels (write + read, router + plan, combine + norm, activation and MXFP8 in the GEMM
+/// epilogues): the same bits as the separate kernels. QUENCH6K_M5_FUSE=0 runs the separate ones (A/B).
 fn fuse_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("QUENCH6K_M5_FUSE").map_or(true, |v| v != "0"))
@@ -1378,7 +1419,8 @@ impl Model {
                 if graphs.len() >= MAX_GRAPHS {
                     graphs.clear();
                 }
-                let g = Graph::capture(s, |s| self.mtp_body(&[seg(kmax)], ws, s, n, head, 0, 0))?;
+                // The kernels keep the priority of the stream they were captured on ([`on_main`]).
+                let g = Graph::capture_prio(s, |s| self.mtp_body(&[seg(kmax)], ws, s, n, head, 0, 0))?;
                 graphs.insert(key, g);
             }
             graphs[&key].launch(s)?;
@@ -1393,6 +1435,10 @@ impl Model {
     /// `head`: the logits of that row into `ws.logits`; `img`, `emb`: image rows (see [`Model::mtp_pass`]).
     /// Enqueues only.
     fn mtp_body(&self, segs: &[MSeg], ws: &Workspace, s: &Stream, n: usize, head: Option<usize>, img: u64, emb: u64) -> Result<()> {
+        on_main(ws, s, |s| self.mtp_body_on(segs, ws, s, n, head, img, emb))
+    }
+
+    fn mtp_body_on(&self, segs: &[MSeg], ws: &Workspace, s: &Stream, n: usize, head: Option<usize>, img: u64, emb: u64) -> Result<()> {
         let m = self.mtp.as_ref().expect("MTP layer");
         let cfg = &self.cfg;
         let d = m5::D;
@@ -1405,15 +1451,20 @@ impl Model {
             m5::rmsnorm(s, ws.mx, d, n, d, m.att_norm, eps, 0, d, ws.a_f)?;
             m5::rmsnorm(s, ws.mx, d, n, d, m.moe.shortcut.norm, eps, 0, d, ws.u_f)
         })?;
+        // The routed experts read only u: on the side stream beside the attention.
+        let early = self.routed_early(&m.moe, ws, n);
+        if early {
+            self.moe_fork(&m.moe, ws, s, n)?;
+        }
         let parts: Vec<Part> = segs.iter().map(|g| Part { row0: g.row0, t: g.n, kmax: g.kmax, dpos: g.dpos, cache: (g.kv, 0, g.ikc, g.iks) }).collect();
         self.dsa(&m.dsa, &parts, true, ws, s, n, cfg.mtp_ieps)?;
         op!(s, "mtp", {
             m5::add3(s, ws.mx, ws.y, 0, ws.mr2, n * d)?;
             m5::rmsnorm(s, ws.mr2, d, n, d, m.ffn_norm, eps, 0, d, ws.f_f)
         })?;
-        self.moe(&m.moe, ws, s, n)?;
+        let yr = self.moe(&m.moe, ws, s, n, early)?;
         op!(s, "mtp", {
-            m5::add3(s, ws.y, ws.y2, ws.mr2, ws.mx, n * d)?;
+            m5::add3(s, yr, ws.y2, ws.mr2, ws.mx, n * d)?;
             m5::rmsnorm(s, ws.mx, d, n, d, m.out_norm, eps, 0, d, ws.mout)
         })?;
         if let Some(r) = head {
@@ -1450,7 +1501,8 @@ impl Model {
                     graphs.clear();
                 }
                 let seg = Seg { st, row0: 0, t, kmax, dpos: ws.tok, rec };
-                let g = Graph::capture(s, |s| self.body(&[seg], ws, s, t, false))?;
+                // The kernels keep the priority of the stream they were captured on ([`on_main`]).
+                let g = Graph::capture_prio(s, |s| self.body(&[seg], ws, s, t, false))?;
                 graphs.insert(key, g);
             }
             graphs[&key].launch(s)?;
@@ -1466,6 +1518,10 @@ impl Model {
     /// caches); `images`: splice the image rows [`super::vision::ImageRows::prepare`] uploaded (one sequence).
     /// Enqueues only (capturable).
     fn body(&self, segs: &[Seg], ws: &Workspace, s: &Stream, t: usize, images: bool) -> Result<()> {
+        on_main(ws, s, |s| self.body_on(segs, ws, s, t, images))
+    }
+
+    fn body_on(&self, segs: &[Seg], ws: &Workspace, s: &Stream, t: usize, images: bool) -> Result<()> {
         let cfg = &self.cfg;
         let d = m5::D;
         let eps = cfg.eps;
@@ -1490,6 +1546,11 @@ impl Model {
                 }
                 Ok::<(), anyhow::Error>(())
             })?; }
+            // The routed experts read only the shortcut read (made before the mixer): on the side stream from here.
+            let early = moe.is_some_and(|m| self.routed_early(m, ws, t));
+            if let (true, Some(m)) = (early, moe) {
+                self.moe_fork(m, ws, s, t)?;
+            }
             // The reads after block bi's last write: the next block's inputs, or the readout.
             let next_reads = |bi: usize| -> Vec<m5::ReadTo> {
                 match self.blocks.get(bi + 1) {
@@ -1568,11 +1629,11 @@ impl Model {
                         }
                     }
                     Ffn::Moe(m) => {
-                        self.moe(m, ws, s, t)?;
+                        let yr = self.moe(m, ws, s, t, early)?;
                         if fuse {
-                            op!(s, "write", m5::write_read(s, ws.streams, t, &wr.ret, &wr.w, ws.y, ws.y2, d, &next_reads(bi), eps))?;
+                            op!(s, "write", m5::write_read(s, ws.streams, t, &wr.ret, &wr.w, yr, ws.y2, d, &next_reads(bi), eps))?;
                         } else {
-                            op!(s, "write", m5::write(s, ws.streams, t, &wr.ret, &wr.w, ws.y, ws.y2, d))?;
+                            op!(s, "write", m5::write(s, ws.streams, t, &wr.ret, &wr.w, yr, ws.y2, d))?;
                         }
                     }
                 }
@@ -1669,42 +1730,83 @@ impl Model {
         Ok(())
     }
 
-    /// The latent MoE: routed(`ws.u_f`) into `ws.y` and shared(`ws.f_f`) into `ws.y2`, `t` rows.
-    fn moe(&self, m: &super::Moe, ws: &Workspace, s: &Stream, t: usize) -> Result<()> {
+    /// Whether the routed experts of `m` run on the side stream from the block's start ([`Overlap::Routed`]):
+    /// only while their GEMMs are narrow GEMVs or skinny ones and their experts the few-row kernels, so they share no scratch
+    /// with the mixer or the shared expert.
+    fn routed_early(&self, m: &super::Moe, ws: &Workspace, t: usize) -> bool {
+        let skinny_fits = |w: u64, x: u64, n: usize, kk: usize| nv_lin(t, n, kk, x, kk) || skinny_lin(self.f8.contains_key(&w), t, kk);
+        overlap() == Overlap::Routed && t <= GEMV_TOKENS && skinny_fits(m.down, ws.u_f, m5::LAT, m5::D) && skinny_fits(m.up, ws.acc_f, m5::D, m5::LAT)
+    }
+
+    /// Enqueues the routed experts of `m` (on `ws.u_f`, into `ws.yr`) on the side stream, forked from `s`;
+    /// [`Model::moe`] with `early` joins them.
+    fn moe_fork(&self, m: &super::Moe, ws: &Workspace, s: &Stream, t: usize) -> Result<()> {
+        ws.fork.record(s)?;
+        ws.side.wait(&ws.fork)?;
+        self.routed(m, ws, &ws.side, t, ws.yr)?;
+        ws.join.record(&ws.side)
+    }
+
+    /// The latent MoE: routed(`ws.u_f`) and shared(`ws.f_f`) into `ws.y2`, `t` rows. Returns where the routed
+    /// output is: `ws.y`, or `ws.yr` when `early` (the routed experts were forked by [`Model::moe_fork`]; this
+    /// joins them).
+    fn moe(&self, m: &super::Moe, ws: &Workspace, s: &Stream, t: usize, early: bool) -> Result<u64> {
         let cfg = &self.cfg;
         let d = m5::D;
-        let eps = cfg.eps;
-        let fuse = fuse_on();
-        let (lat, eh, ke) = (m5::LAT, m5::EH, m5::KE);
-        // The shared expert (on the FFN read) beside the routed path.
-        // Only while every GEMM of both paths is a skinny one (MXFP8, k a multiple of 128): the others share the
-        // split scratch.
-        let skinny_fits = |w: u64, x: u64, n: usize, kk: usize| nv_lin(t, n, kk, x, kk) || skinny_lin(self.f8.contains_key(&w), t, kk);
-        let overlap = overlap_on()
-            && skinny_fits(m.sh1, ws.f_f, eh, d)
-            && skinny_fits(m.sh2, ws.h, d, eh)
-            && skinny_fits(m.down, ws.u_f, lat, d)
-            && skinny_fits(m.up, ws.acc_f, d, lat);
-        // Few rows: the router logits (FP32 inputs) on the narrow GEMV. Not in one launch with the latent
-        // compression (moe.down, which shares the input): fc1 reads the plan before its PDL wait, which is safe
-        // only with a launch between them (each kernel waits before it lets its dependents start).
-        let nvr = nv_lin(t, m5::NE, d, ws.u_f, d);
+        let eh = m5::EH;
         let shared = |s: &Stream| -> Result<()> {
             op!(s, "moe.shared", {
                 lin_act(&self.f8, s, ws, ws.f_f, d, m.sh1, ws.h, eh, t, eh, d, cfg.clamp)?;
                 lin(&self.f8, s, ws, ws.h, eh, m.sh2, ws.y2, d, t, d, eh)
             })
         };
+        if early {
+            shared(s)?;
+            // Safe with PDL: the join edge becomes programmatic in the capture, and the consumer (the
+            // residual write) reads the routed output only after its wait.
+            s.wait(&ws.join)?;
+            return Ok(ws.yr);
+        }
+        // The shared expert (on the FFN read) beside the routed path.
+        // Only while every GEMM of both paths is a skinny one (MXFP8, k a multiple of 128): the others share the
+        // split scratch.
+        let skinny_fits = |w: u64, x: u64, n: usize, kk: usize| nv_lin(t, n, kk, x, kk) || skinny_lin(self.f8.contains_key(&w), t, kk);
+        let overlap = overlap() != Overlap::Off
+            && skinny_fits(m.sh1, ws.f_f, eh, d)
+            && skinny_fits(m.sh2, ws.h, d, eh)
+            && skinny_fits(m.down, ws.u_f, m5::LAT, d)
+            && skinny_fits(m.up, ws.acc_f, d, m5::LAT);
         if overlap {
             ws.fork.record(s)?;
             ws.side.wait(&ws.fork)?;
             shared(&ws.side)?;
             ws.join.record(&ws.side)?;
         }
+        self.routed(m, ws, s, t, ws.y)?;
+        // Safe with PDL: the join edge becomes programmatic in the capture, and the write
+        // reads y2 only after its wait (which covers every programmatic predecessor).
+        if overlap {
+            s.wait(&ws.join)?;
+        } else {
+            shared(s)?;
+        }
+        Ok(ws.y)
+    }
+
+    /// The routed experts of the latent MoE `m` on `ws.u_f` into `out` (FP32 [t, D]).
+    fn routed(&self, m: &super::Moe, ws: &Workspace, s: &Stream, t: usize, out: u64) -> Result<()> {
+        let cfg = &self.cfg;
+        let d = m5::D;
+        let eps = cfg.eps;
+        let fuse = fuse_on();
+        let (lat, eh, ke) = (m5::LAT, m5::EH, m5::KE);
         // The plan before the down projection: the expert kernels read it before their PDL wait.
-        // (Not on a side stream: a captured PDL launch turns every incoming edge, the join's
-        // too, into a programmatic one, and fc1 reads the plan before its wait.)
-        if nvr {
+        // (Router, plan and experts on one stream: a captured PDL launch turns every incoming edge, an event
+        // join's too, into a programmatic one, and fc1 reads the plan before its wait.)
+        // Few rows: the router logits (FP32 inputs) on the narrow GEMV. Not in one launch with the latent
+        // compression (moe.down, which shares the input): fc1 reads the plan before its PDL wait, which is safe
+        // only with a launch between them (each kernel waits before it lets its dependents start).
+        if nv_lin(t, m5::NE, d, ws.u_f, d) {
             op!(s, "moe.router", {
                 let mut r = m5::NvPart::new(m.gate, 0, m5::NV_BF16, m5::NE, ws.router_sk, 2 * m5::NE);
                 r.epi = m5::NV_ROUTER;
@@ -1772,15 +1874,8 @@ impl Model {
                 m5::moe_combine(s, ws.ey, lat, ws.pair_of, ws.wts, t, ws.acc, lat)?;
                 m5::rmsnorm(s, ws.acc, lat, t, lat, m.norm, eps, 0, lat, ws.acc_f)?;
             }
-            lin(&self.f8, s, ws, ws.acc_f, lat, m.up, ws.y, d, t, d, lat)
+            lin(&self.f8, s, ws, ws.acc_f, lat, m.up, out, d, t, d, lat)
         })?;
-        // Safe with PDL: the join edge becomes programmatic in the capture, and the write
-        // reads y2 only after its wait (which covers every programmatic predecessor).
-        if overlap {
-            s.wait(&ws.join)?;
-        } else {
-            shared(s)?;
-        }
         Ok(())
     }
 

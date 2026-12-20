@@ -366,6 +366,20 @@ products); `QUENCH6K_M5_W8A8=1` gives the FP8 projections MXFP8 inputs as the re
 precise). Within each set, results do not depend on how a sequence is split into chunks. A chunk of more than 64
 tokens and the same tokens in chunks of at most 64 differ in rounding.
 
+Steps of up to 32 rows run each MoE block on two streams. The routed experts read only the shortcut read that
+the previous block's last residual write made, so their router, experts and output projection start on a side
+stream at the block's start, beside the mixer, its residual write and the shared expert, and the block's last
+write waits for them. The main path runs on a stream of the device's highest priority (CUDA graphs keep the
+priority each kernel was captured with), so the block scheduler starts its blocks first and the routed experts
+use what is left; at the default priority the routed experts slowed the mixer about as much as they saved. The
+schedule changes no result. Against only the shared expert beside the routed experts (`QUENCH6K_M5_OVERLAP=1`),
+a plain decode step takes 6.77 instead of 7.01 ms after a short prompt, 7.08 instead of 7.31 ms at a 4K context
+and 7.19 instead of 7.43 ms at 64K (450 W); with two MTP drafts one request decodes 7-8% faster, and 8 requests
+in batched steps 12% faster without drafts (530 against 475 tok/s) and 3% with them. Reading the weights of the
+projections after the mixer's into L2 on a third stream was slower (7.23 ms at 4K with the reads beside the
+recurrence, 7.40 ms beside the mixer's projection): those projections are bound by their instruction stream
+rather than by memory, and the reads take bandwidth from the routed experts.
+
 `QUENCH6K_M5_GDP_CHUNKED=1` (experimental) runs the recurrence of long steps by chunks of 16 tokens at
 absolute positions that are multiples of 16: the gated delta rule's chunked form gives each chunk's starting
 state (cumulative log decays in FP64; per chunk, the triangular system solved by forward substitution on the
@@ -987,6 +1001,6 @@ the inspector's edits.
 | `QUENCH6K_M5_NV=0` | Mistral 5: steps of up to 64 rows run every projection on the skinny GEMM (tensor cores) instead of the narrow GEMV (A/B timing; other rounding) |
 | `QUENCH6K_M5_ACT=bf16`, `QUENCH6K_M5_HEAD=bf16` | Mistral 5: projection inputs (the head's) rounded to BF16 instead of split into hi + lo |
 | `QUENCH6K_M5_GRAPHS=0` | Mistral 5: run single-sequence steps and MTP passes eagerly instead of as CUDA graphs |
-| `QUENCH6K_M5_FUSE=0`, `QUENCH6K_M5_OVERLAP=0`, `QUENCH6K_M5_GDP_SEQ=0`, `QUENCH6K_M5_IS_ROWS=0`, `QUENCH6K_M5_SEL_CLUSTER=0` | Mistral 5 A/B timing: separate kernels instead of the fused ones, the shared expert in line, other kernel shapes (the same bits) |
+| `QUENCH6K_M5_FUSE=0`, `QUENCH6K_M5_OVERLAP=0\|1`, `QUENCH6K_M5_GDP_SEQ=0`, `QUENCH6K_M5_IS_ROWS=0`, `QUENCH6K_M5_SEL_CLUSTER=0` | Mistral 5 A/B timing: separate kernels instead of the fused ones, short steps on one stream (`0`) or with only the shared expert beside the routed experts (`1`), other kernel shapes (the same bits) |
 | `QUENCH6K_M5_PROFILE=1`, `QUENCH6K_M5_KNOCKOUT=OPS`, `QUENCH6K_M5_LOG_PREFILL=1` | Mistral 5 debugging: per-op host timing (synchronizes every op), op groups skipped (timing only: wrong output), the server logs each prefill call |
 | `QUENCH6K_PDL=0` | Launch kernels without programmatic dependent launch (checks whether a result depends on PDL ordering) |
