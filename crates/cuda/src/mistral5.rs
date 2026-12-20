@@ -102,6 +102,9 @@ pub mod ffi {
         pub fn quench6k_m5_mxfp4_decode(wc: *const u8, ws: *const u8, n: c_int, k: c_int, out: *mut f32, st: Stream) -> Error;
         pub fn quench6k_m5_skinny12(x: *const f32, ldx: c_int, w: *const u8, side: *const u16, n: c_int, k: c_int, y: *mut f32, ldy: c_int, m: c_int, split: c_int, st: Stream) -> Error;
         pub fn quench6k_m5_b12_encode(w: *const u16, rows: c_int, k: c_int, rec: *mut u8, side: *mut u16, cap: c_int, count: *mut c_int, st: Stream) -> Error;
+        pub fn quench6k_m5_router_select(sk: *mut f32, rscale: f32, t: c_int, ids: *mut i32, wts: *mut f32, plan: *mut i32, pair_tok: *mut i32, pair_of: *mut i32, st: Stream) -> Error;
+        pub fn quench6k_m5_nv(x: *const f32, ldx: c_int, k: c_int, m: c_int, split: c_int, parts: *const NvPart, count: c_int, st: Stream) -> Error;
+        pub fn quench6k_m5_nv_ks(n: c_int, k: c_int) -> c_int;
         pub fn quench6k_m5_b12_decode(rec: *const u8, side: *const u16, rows: c_int, k: c_int, out: *mut u16, ldo: c_int, st: Stream) -> Error;
         pub fn quench6k_m5_b12_check(rec: *const u8, side: *const u16, cap: c_int, w: *const u16, rows: c_int, k: c_int, bad: *mut c_int, st: Stream) -> Error;
     }
@@ -537,6 +540,59 @@ pub fn b12_encode(s: &Stream, w: u64, rows: usize, k: usize, rec: u64, side: u64
 #[allow(clippy::too_many_arguments)]
 pub fn b12_check(s: &Stream, rec: u64, side: u64, cap: usize, w: u64, rows: usize, k: usize, bad: u64) -> Result<()> {
     go!("m5_b12_check", ffi::quench6k_m5_b12_check(b(rec), side as *const u16, n(cap), w as *const u16, n(rows), n(k), im(bad), s.raw()))
+}
+
+/// A matrix of the narrow GEMV ([`nv`]): Y [m, n] at `y` (row stride `ldy`) = X . W^T, W in format `fmt`
+/// ([`NV_BF16`], [`NV_MX8`]: `we` the E8M0 exponents, [`NV_B12`]: `we` the side area), with epilogue `epi`
+/// ([`NV_STORE`], [`NV_ACT`]: relu(c tanh(y / c))^2, [`NV_ROUTER`]: the router's s = sigmoid(y) at y[t, e] and
+/// s + bias[e] at y[t, NE + e]; n = NE).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct NvPart {
+    pub w: u64,
+    pub we: u64,
+    pub bias: u64,
+    pub y: u64,
+    pub n: c_int,
+    pub ldy: c_int,
+    pub fmt: c_int,
+    pub epi: c_int,
+    /// X as it is (FP32), not as its hi + lo parts (the router).
+    pub raw: c_int,
+    pub c: f32,
+}
+
+pub const NV_BF16: c_int = 0;
+pub const NV_MX8: c_int = 1;
+pub const NV_B12: c_int = 2;
+pub const NV_STORE: c_int = 0;
+pub const NV_ACT: c_int = 1;
+pub const NV_ROUTER: c_int = 2;
+/// Most parts per [`nv`] launch.
+pub const NV_PARTS: usize = 4;
+
+impl NvPart {
+    pub fn new(w: u64, we: u64, fmt: c_int, n: usize, y: u64, ldy: usize) -> Self {
+        Self { w, we, bias: 0, y, n: n as c_int, ldy: ldy as c_int, fmt, epi: NV_STORE, raw: 0, c: 0.0 }
+    }
+}
+
+/// Narrow GEMV for decode-sized steps: each part's Y [m, n] = X [m, k] (FP32, 16-byte aligned rows; as BF16 hi + lo
+/// parts, `split` false: hi) . W^T with FP32 FMAs; k a multiple of 256. A row's bits do not depend on `m` or on the
+/// other parts (see `kernels/mistral5.cu`).
+pub fn nv(s: &Stream, x: u64, ldx: usize, k: usize, m: usize, split: bool, parts: &[NvPart]) -> Result<()> {
+    go!("m5_nv", ffi::quench6k_m5_nv(f(x), n(ldx), n(k), n(m), split as c_int, parts.as_ptr(), parts.len() as c_int, s.raw()))
+}
+
+/// The router's top-k from the logits `sk` ([`router_scratch_bytes`]: s and s + bias per row, e.g. [`nv`]'s router
+/// part) and, with `offsets` != 0, the MoE plan ([`moe_plan`]): what [`router`] / [`router_plan`] do after the logits.
+pub fn router_select(s: &Stream, sk: u64, rscale: f32, t: usize, ids: u64, wts: u64, offsets: u64, pair_tok: u64, pair_of: u64) -> Result<()> {
+    go!("m5_router_select", ffi::quench6k_m5_router_select(fm(sk), rscale, n(t), im(ids), fm(wts), im(offsets), im(pair_tok), im(pair_of), s.raw()))
+}
+
+/// The K slices [`nv`] splits a matrix [n, k] into (its sums' order).
+pub fn nv_ks(rows: usize, k: usize) -> usize {
+    unsafe { ffi::quench6k_m5_nv_ks(n(rows), n(k)) as usize }
 }
 
 /// B12 records [rows, k / 256] (with their side area) -> BF16 [rows, ldo] at `out` (16-byte aligned, ldo a multiple of 8).

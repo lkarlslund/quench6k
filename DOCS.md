@@ -348,7 +348,12 @@ results have the same bits as from the BF16 matrices. `QUENCH6K_M5_B12=0` keeps 
 Steps of up to 64 rows (decode, MTP verification) and longer steps (prefill) use two sets of kernels. Up to
 64 rows: projection inputs go to the GEMMs as two BF16 parts, hi + lo (`QUENCH6K_M5_ACT=bf16` rounds them to
 BF16 instead; `QUENCH6K_M5_HEAD=bf16` likewise for the head), the experts, the router and the sparse attention
-run on FP32 cores.
+run on FP32 cores. Most projections of these steps (all but the head, the mixers' output projections and the
+latent expansion, whose shapes suit the tensor cores' skinny GEMM better) run on a narrow GEMV: FP32 FMAs of
+the weights' exact values (BF16, MXFP8 or B12) with the inputs' hi + lo sums, each output summed over its lanes
+and slices of K in a fixed order, so a row's bits do not depend on the step's other rows. The router logits
+(FP32 inputs) and the latent compression share one launch (`QUENCH6K_M5_NV=0`: the skinny GEMM and the
+separate router for all, with other rounding).
 Longer steps run on the tensor cores: the experts as block-scaled MXFP8 x MXFP4 MMAs, each 32-value block's
 product sum added to an FP32 sum in order; the router with its FP32 input split exactly into three BF16 parts
 (`QUENCH6K_M5_ROUTER_TC=0`: on FP32 cores); the sparse attention with the FP8 keys and values widened exactly
@@ -979,6 +984,7 @@ the inspector's edits.
 | `QUENCH6K_M5_DRAFT_HEAD=full\|bf16\|mx` | Mistral 5: the head MTP drafts use: the full head, or a copy of the draft vocabulary's rows in BF16 or MXFP8 (default `mx`; drafted output is the same either way) |
 | `QUENCH6K_M5_DRAFT_VOCAB=N\|all` | Mistral 5: rows of the draft head: the N most frequent token ids (a multiple of 8192 up to 65536; default 65536) or every token |
 | `QUENCH6K_M5_B12=0` | Mistral 5: keep the mixers' projections and the head BF16 instead of B12 (lossless 12-bit; the same results, 1.13 GiB more) |
+| `QUENCH6K_M5_NV=0` | Mistral 5: steps of up to 64 rows run every projection on the skinny GEMM (tensor cores) instead of the narrow GEMV (A/B timing; other rounding) |
 | `QUENCH6K_M5_ACT=bf16`, `QUENCH6K_M5_HEAD=bf16` | Mistral 5: projection inputs (the head's) rounded to BF16 instead of split into hi + lo |
 | `QUENCH6K_M5_GRAPHS=0` | Mistral 5: run single-sequence steps and MTP passes eagerly instead of as CUDA graphs |
 | `QUENCH6K_M5_FUSE=0`, `QUENCH6K_M5_OVERLAP=0`, `QUENCH6K_M5_GDP_SEQ=0`, `QUENCH6K_M5_IS_ROWS=0`, `QUENCH6K_M5_SEL_CLUSTER=0` | Mistral 5 A/B timing: separate kernels instead of the fused ones, the shared expert in line, other kernel shapes (the same bits) |

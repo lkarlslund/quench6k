@@ -845,6 +845,43 @@ fn fuse_on() -> bool {
     *ON.get_or_init(|| std::env::var("QUENCH6K_M5_FUSE").map_or(true, |v| v != "0"))
 }
 
+/// Steps of up to GEMV_TOKENS rows: projections whose shape suits it (few rows of W, or enough of K per warp) on the
+/// narrow GEMV (FP32 FMAs, several matrices of one input per launch, `m5::nv`) instead of the skinny GEMM.
+/// QUENCH6K_M5_NV=0: the skinny GEMM for all (A/B timing; other bits).
+fn nv_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("QUENCH6K_M5_NV").map_or(true, |v| v != "0"))
+}
+
+/// Whether `m` rows of X (FP32 at `x`, row stride `ldx`) times W [n, kk] take the narrow GEMV: up to 1024 rows of W
+/// (the skinny GEMM's 8 rows per warp leave most of the GPU idle there), or at least 3 chunks of 256 of K per warp
+/// (fewer: the skinny GEMM is faster, e.g. the GDP output and the latent expansion).
+fn nv_lin(m: usize, n: usize, kk: usize, x: u64, ldx: usize) -> bool {
+    nv_on()
+        && m <= GEMV_TOKENS
+        && kk.is_multiple_of(256)
+        && x.is_multiple_of(16)
+        && ldx.is_multiple_of(4)
+        && (n <= 1024 || kk / 256 >= 3 * m5::nv_ks(n, kk))
+}
+
+/// The narrow GEMV's format of `w` and its second pointer (MXFP8 exponents, B12 side area).
+fn nv_fmt(f8: &F8Map, w: u64) -> (i32, u64) {
+    if let Some(&e) = f8.get(&w) {
+        (m5::NV_MX8, e)
+    } else if let Some(&side) = f8.b12.get(&w) {
+        (m5::NV_B12, side)
+    } else {
+        (m5::NV_BF16, 0)
+    }
+}
+
+/// The narrow GEMV's part for `w` [n, kk] into Y at `y` (row stride `ldy`).
+fn nv_part(f8: &F8Map, w: u64, n: usize, y: u64, ldy: usize) -> m5::NvPart {
+    let (fmt, we) = nv_fmt(f8, w);
+    m5::NvPart::new(w, we, fmt, n, y, ldy)
+}
+
 /// [`lin`] then the dense FFN activation in place (FP32): fused into the skinny GEMM's epilogue for few rows.
 #[allow(clippy::too_many_arguments)]
 /// Whether [`lin`] takes the skinny kernels for `m` rows (W read once per up to SKINNY_ROWS rows; no split
@@ -854,6 +891,12 @@ fn skinny_lin(mx: bool, m: usize, kk: usize) -> bool {
 }
 
 fn lin_act(f8: &F8Map, s: &Stream, ws: &Workspace, x: u64, ldx: usize, w: u64, y: u64, ldy: usize, m: usize, n: usize, kk: usize, c: f32) -> Result<()> {
+    if nv_lin(m, n, kk, x, ldx) {
+        let mut p = nv_part(f8, w, n, y, ldy);
+        p.epi = m5::NV_ACT;
+        p.c = c;
+        return m5::nv(s, x, ldx, kk, m, ws.split, &[p]);
+    }
     if let Some(&e) = f8.get(&w).filter(|_| fuse_on() && m > SKINNY_ROWS && skinny_lin(true, m, kk)) {
         // Two halves: each row's bits as in a step of its own.
         m5::skinny8_act(s, x, ldx, w, e, n, kk, y, ldy, SKINNY_ROWS, ws.split, c)?;
@@ -877,6 +920,9 @@ fn lin_act(f8: &F8Map, s: &Stream, ws: &Workspace, x: u64, ldx: usize, w: u64, y
 /// significant bits of the activation) or rounded to BF16 (`ws.split` false).
 #[allow(clippy::too_many_arguments)]
 fn lin(f8: &F8Map, s: &Stream, ws: &Workspace, x: u64, ldx: usize, mut w: u64, y: u64, ldy: usize, m: usize, n: usize, kk: usize) -> Result<()> {
+    if nv_lin(m, n, kk, x, ldx) {
+        return m5::nv(s, x, ldx, kk, m, ws.split, &[nv_part(f8, w, n, y, ldy)]);
+    }
     // B12 matrices (lossless 12-bit BF16): the skinny GEMM decodes them as it reads them (up to 2 SKINNY_ROWS rows:
     // in two halves, the bits of each row as in a step of its own); more rows take the BF16 GEMMs on the matrix
     // decoded to BF16. The same bits as the BF16 matrix either way.
@@ -1633,8 +1679,16 @@ impl Model {
         // The shared expert (on the FFN read) beside the routed path.
         // Only while every GEMM of both paths is a skinny one (MXFP8, k a multiple of 128): the others share the
         // split scratch.
-        let skinny_fits = |w: u64, kk: usize| skinny_lin(self.f8.contains_key(&w), t, kk);
-        let overlap = overlap_on() && skinny_fits(m.sh1, d) && skinny_fits(m.sh2, eh) && skinny_fits(m.down, d) && skinny_fits(m.up, lat);
+        let skinny_fits = |w: u64, x: u64, n: usize, kk: usize| nv_lin(t, n, kk, x, kk) || skinny_lin(self.f8.contains_key(&w), t, kk);
+        let overlap = overlap_on()
+            && skinny_fits(m.sh1, ws.f_f, eh, d)
+            && skinny_fits(m.sh2, ws.h, d, eh)
+            && skinny_fits(m.down, ws.u_f, lat, d)
+            && skinny_fits(m.up, ws.acc_f, d, lat);
+        // Few rows: the router logits (FP32 inputs) on the narrow GEMV. Not in one launch with the latent
+        // compression (moe.down, which shares the input): fc1 reads the plan before its PDL wait, which is safe
+        // only with a launch between them (each kernel waits before it lets its dependents start).
+        let nvr = nv_lin(t, m5::NE, d, ws.u_f, d);
         let shared = |s: &Stream| -> Result<()> {
             op!(s, "moe.shared", {
                 lin_act(&self.f8, s, ws, ws.f_f, d, m.sh1, ws.h, eh, t, eh, d, cfg.clamp)?;
@@ -1650,7 +1704,21 @@ impl Model {
         // The plan before the down projection: the expert kernels read it before their PDL wait.
         // (Not on a side stream: a captured PDL launch turns every incoming edge, the join's
         // too, into a programmatic one, and fc1 reads the plan before its wait.)
-        if fuse {
+        if nvr {
+            op!(s, "moe.router", {
+                let mut r = m5::NvPart::new(m.gate, 0, m5::NV_BF16, m5::NE, ws.router_sk, 2 * m5::NE);
+                r.epi = m5::NV_ROUTER;
+                r.raw = 1;
+                r.bias = m.bias;
+                m5::nv(s, ws.u_f, d, d, t, ws.split, &[r])?;
+                if fuse {
+                    m5::router_select(s, ws.router_sk, cfg.routed_scale, t, ws.ids, ws.wts, ws.offsets, ws.pair_tok, ws.pair_of)
+                } else {
+                    m5::router_select(s, ws.router_sk, cfg.routed_scale, t, ws.ids, ws.wts, 0, 0, 0)?;
+                    m5::moe_plan(s, ws.ids, t, ws.offsets, ws.pair_tok, ws.pair_of)
+                }
+            })?;
+        } else if fuse {
             op!(s, "moe.router", m5::router_plan(s, ws.u_f, d, m.gate, m.bias, cfg.routed_scale, t, ws.ids, ws.wts, ws.router_sk, ws.offsets, ws.pair_tok, ws.pair_of))?;
         } else {
             op!(s, "moe.router", m5::router(s, ws.u_f, d, m.gate, m.bias, cfg.routed_scale, t, ws.ids, ws.wts, ws.router_sk))?;

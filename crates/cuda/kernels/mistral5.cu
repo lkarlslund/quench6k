@@ -3131,6 +3131,284 @@ cudaError_t skinny_pick(const float* x, int ldx, const void* w, const uint8_t* w
     }
 }
 
+// ---- narrow GEMV (decode): FP32 FMAs, several matrices of one input per launch -------------------------------
+
+// Y [M, n] = X [M, K] (FP32) . W [n, K]^T for M <= NV_MT rows and up to NV_PARTS matrices (parts) that share X.
+// One warp takes NV_ROWS consecutive rows of a part over a K slice: K in chunks of 256, lane l the 8 values
+// 8 l .. 8 l + 7 of each chunk (B12: its 8 positions of the record, b12_nv_k), chunks ks, ks + KS, ... for slice ks
+// of KS. Per output, the lane's sum is an FMA chain over its values in chunk order, k ascending within a chunk;
+// then the butterfly sum over the lanes (every lane the same bits), then the KS slices' sums added in slice order
+// (shared memory). KS is a function of the matrix's shape only, and a row's sums never depend on the other rows,
+// so the bits do not depend on M. The input is each value's BF16 hi + lo parts (split_pair; SPLIT false: hi), as
+// the skinny GEMM's, as an FP32 sum (exact); a `raw` part (the router) takes X as it is (FP32). The weights' values are exact in FP32 (BF16, MXFP8, B12); the first
+// chunk's weights load before the PDL wait. Epilogues: store, relu(c tanh(y / c))^2 (act_sq), and the router's
+// (s = sigmoid(y) to y [t, row], s + bias[row] to y [t, NE + row]).
+constexpr int NV_WARPS = 8, NV_ROWS = 8, NV_PARTS = 4, NV_MT = 8;
+constexpr int NV_BF16 = 0, NV_MX8 = 1, NV_B12 = 2;
+constexpr int NV_STORE = 0, NV_ACT = 1, NV_ROUTER = 2;
+
+struct NvPart {
+    const uint8_t* w;
+    const uint8_t* we;  // MXFP8: E8M0 exponents [n, K / 32]; B12: the side area
+    const float* bias;  // router: [n]
+    float* y;
+    int n, ldy, fmt, epi, raw, ks, blocks;
+    float c;
+};
+struct NvArgs {
+    NvPart p[NV_PARTS];
+    int count;
+};
+
+// The k (within its record) of B12 position j (0-7) of lane l: half l >> 4, positions 8 (l & 15) + j.
+SQ_DEVICE int b12_nv_k(int lane, int j) {
+    const int qi = lane & 15;
+    return 128 * (lane >> 4) + 32 * (qi & 3) + 2 * (qi >> 2) + (j & 1) + 8 * (j >> 1);
+}
+
+template <int F>
+struct NvRaw;
+
+template <>
+struct NvRaw<NV_BF16> {
+    uint4 w[NV_ROWS];
+    SQ_DEVICE void load(const NvPart& P, int row0, int K, int c, int lane) {
+#pragma unroll
+        for (int r = 0; r < NV_ROWS; ++r) {
+            const int row = min(row0 + r, P.n - 1);
+            w[r] = __ldg(reinterpret_cast<const uint4*>(P.w + ((size_t)row * K + 256 * c) * 2) + lane);
+        }
+    }
+    SQ_DEVICE void values(const NvPart&, int, int, int, int r, float (&v)[8]) const {
+        const uint32_t u[4] = {w[r].x, w[r].y, w[r].z, w[r].w};
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            v[2 * i] = __uint_as_float(u[i] << 16);
+            v[2 * i + 1] = __uint_as_float(u[i] & 0xffff0000u);
+        }
+    }
+};
+
+template <>
+struct NvRaw<NV_MX8> {
+    uint2 w[NV_ROWS];
+    uint32_t e[NV_ROWS];
+    SQ_DEVICE void load(const NvPart& P, int row0, int K, int c, int lane) {
+#pragma unroll
+        for (int r = 0; r < NV_ROWS; ++r) {
+            const int row = min(row0 + r, P.n - 1);
+            w[r] = __ldg(reinterpret_cast<const uint2*>(P.w + (size_t)row * K + 256 * c) + lane);
+            e[r] = __ldg(P.we + (size_t)row * (K / 32) + 8 * c + (lane >> 2));
+        }
+    }
+    SQ_DEVICE void values(const NvPart&, int, int, int, int r, float (&v)[8]) const {
+        const float sc = __uint_as_float(e[r] << 23);
+        const uint32_t u[2] = {w[r].x, w[r].y};
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const __half2_raw h = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t)((u[i >> 1] >> (16 * (i & 1))) & 0xffffu), __NV_E4M3);
+            const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&h));
+            v[2 * i] = f.x * sc;
+            v[2 * i + 1] = f.y * sc;
+        }
+    }
+};
+
+template <>
+struct NvRaw<NV_B12> {
+    uint4 t[NV_ROWS];
+    uint2 lo[NV_ROWS];
+    uint32_t cc[NV_ROWS];
+    SQ_DEVICE void load(const NvPart& P, int row0, int K, int c, int lane) {
+        const int h = lane >> 4, qi = lane & 15;
+#pragma unroll
+        for (int r = 0; r < NV_ROWS; ++r) {
+            const int row = min(row0 + r, P.n - 1);
+            const uint8_t* rp = P.w + ((size_t)row * (K / B12_BLOCK) + c) * B12_REC;
+            t[r] = __ldg(reinterpret_cast<const uint4*>(rp + B12_TABLE));
+            lo[r] = __ldg(reinterpret_cast<const uint2*>(rp + b12_half(h) + 8 * qi));
+            cc[r] = __ldg(reinterpret_cast<const unsigned int*>(rp + b12_half(h) + B12_CODES + 4 * qi));
+        }
+    }
+    SQ_DEVICE void values(const NvPart& P, int row0, int K, int c, int r, float (&v)[8], int lane) const {
+        uint32_t p[4];
+        if (b12_exception(t[r].w)) {
+            const uint16_t* sd = reinterpret_cast<const uint16_t*>(P.we) + (size_t)t[r].x * B12_BLOCK;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) p[i] = *reinterpret_cast<const uint32_t*>(sd + b12_nv_k(lane, 2 * i));
+        } else {
+            b12_decode4(lo[r].x, cc[r], t[r], p[0], p[1]);
+            b12_decode4(lo[r].y, cc[r] >> 16, t[r], p[2], p[3]);
+        }
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            v[2 * i] = __uint_as_float(p[i] << 16);
+            v[2 * i + 1] = __uint_as_float(p[i] & 0xffff0000u);
+        }
+    }
+};
+
+// x as the BF16 hi + lo parts summed in FP32 (SPLIT false: hi).
+template <bool SPLIT>
+SQ_DEVICE float nv_x(float x) {
+    const float h = bf2f(f2bf(x));
+    return SPLIT ? h + bf2f(f2bf(x - h)) : h;
+}
+
+template <int MT, bool SPLIT, bool XS, int F>
+SQ_DEVICE void nv_part(const NvPart& P, int bl, const float* __restrict__ X, int ldx, int K, int M, float* red, float* xs) {
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, KS = P.ks;
+    const int ks = warp % KS, row0 = (bl * (NV_WARPS / KS) + warp / KS) * NV_ROWS;
+    const int chunks = K / 256;
+    float acc[NV_ROWS][MT];
+#pragma unroll
+    for (int r = 0; r < NV_ROWS; ++r)
+#pragma unroll
+        for (int t = 0; t < MT; ++t) acc[r][t] = 0.0f;
+    NvRaw<F> cur, nxt;
+    const bool any = row0 < P.n;
+    if (any && ks < chunks) cur.load(P, row0, K, ks, lane);
+    pdl_wait();
+    pdl_launch_dependents();
+    if constexpr (XS) {
+        // The block's copy of X [M, K], read from L2.
+        for (int i = 4 * threadIdx.x; i < M * K; i += 4 * NV_WARPS * 32) {
+            const int t = i / K, k = i - t * K;
+            float4 q = __ldcg(reinterpret_cast<const float4*>(X + (size_t)t * ldx + k));
+            *reinterpret_cast<float4*>(xs + i) = q;
+        }
+        __syncthreads();
+    }
+    for (int c = ks; any && c < chunks; c += KS) {
+        if (c + KS < chunks) nxt.load(P, row0, K, c + KS, lane);
+        float x[MT][8];
+#pragma unroll
+        for (int t = 0; t < MT; ++t) {
+            if (t >= M) break;
+            const float* xr = (XS ? xs + (size_t)t * K : X + (size_t)t * ldx) + 256 * c;
+            if constexpr (F == NV_B12) {
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const float2 q = XS ? *reinterpret_cast<const float2*>(xr + b12_nv_k(lane, 2 * i))
+                                        : __ldcg(reinterpret_cast<const float2*>(xr + b12_nv_k(lane, 2 * i)));
+                    x[t][2 * i] = q.x, x[t][2 * i + 1] = q.y;
+                }
+            } else {
+                const float4 q0 = XS ? *reinterpret_cast<const float4*>(xr + 8 * lane) : __ldcg(reinterpret_cast<const float4*>(xr + 8 * lane));
+                const float4 q1 = XS ? *reinterpret_cast<const float4*>(xr + 8 * lane + 4) : __ldcg(reinterpret_cast<const float4*>(xr + 8 * lane + 4));
+                x[t][0] = q0.x, x[t][1] = q0.y, x[t][2] = q0.z, x[t][3] = q0.w;
+                x[t][4] = q1.x, x[t][5] = q1.y, x[t][6] = q1.z, x[t][7] = q1.w;
+            }
+            if (!P.raw) {
+#pragma unroll
+                for (int j = 0; j < 8; ++j) x[t][j] = nv_x<SPLIT>(x[t][j]);
+            }
+        }
+#pragma unroll
+        for (int r = 0; r < NV_ROWS; ++r) {
+            float v[8];
+            if constexpr (F == NV_B12)
+                cur.values(P, row0, K, c, r, v, lane);
+            else
+                cur.values(P, row0, K, c, r, v);
+#pragma unroll
+            for (int t = 0; t < MT; ++t) {
+                if (t >= M) break;
+#pragma unroll
+                for (int j = 0; j < 8; ++j) acc[r][t] = fmaf(v[j], x[t][j], acc[r][t]);
+            }
+        }
+        cur = nxt;
+    }
+    // Butterfly sums (every lane the same bits), then the slices in order.
+#pragma unroll
+    for (int r = 0; r < NV_ROWS; ++r)
+#pragma unroll
+        for (int t = 0; t < MT; ++t) acc[r][t] = warp_sum_p(acc[r][t]);
+    constexpr int NS = NV_ROWS * MT;
+    if (KS > 1) {
+#pragma unroll
+        for (int i = 0; i < NS; ++i)
+            if (i % 32 == lane) red[warp * NS + i] = acc[i / MT][i % MT];
+        __syncthreads();
+        if (ks != 0) return;
+    }
+#pragma unroll
+    for (int i0 = 0; i0 < NS; i0 += 32) {
+        const int i = i0 + lane;
+        if (i >= NS) break;
+        const int r = i / MT, t = i % MT, row = row0 + r;
+        float y = 0.0f;
+        if (KS > 1) {
+            y = red[warp * NS + i];
+            for (int s2 = 1; s2 < KS; ++s2) y += red[(warp + s2) * NS + i];
+        } else {
+#pragma unroll
+            for (int q = 0; q < NS; ++q)
+                if (q == i) y = acc[q / MT][q % MT];
+        }
+        if (t >= M || row >= P.n) continue;
+        if (P.epi == NV_ROUTER) {
+            const float sg = sigmoid_p(y);
+            P.y[(size_t)t * P.ldy + row] = sg;
+            P.y[(size_t)t * P.ldy + NE + row] = sg + P.bias[row];
+        } else {
+            P.y[(size_t)t * P.ldy + row] = P.epi == NV_ACT ? act_sq(y, P.c) : y;
+        }
+    }
+}
+
+// XS: X [M, K] staged in shared memory (dynamic, M K floats) once per block. FM: the formats the launch's parts
+// have (bit 1 << fmt), so that a launch carries only its formats' code (registers).
+template <int MT, bool SPLIT, bool XS, int FM>
+__global__ void __launch_bounds__(NV_WARPS * 32, MT <= 2 && FM != 4 ? 2 : 1) nv_kernel(NvArgs a, const float* __restrict__ X, int ldx, int K, int M) {
+    __shared__ float red[NV_WARPS * NV_ROWS * MT];
+    extern __shared__ __align__(16) float nv_xs[];
+    int bl = blockIdx.x, pi = 0;
+    while (pi + 1 < a.count && bl >= a.p[pi].blocks) bl -= a.p[pi++].blocks;
+    const NvPart& P = a.p[pi];
+    if constexpr (FM & (1 << NV_MX8))
+        if (P.fmt == NV_MX8) return nv_part<MT, SPLIT, XS, NV_MX8>(P, bl, X, ldx, K, M, red, nv_xs);
+    if constexpr (FM & (1 << NV_B12))
+        if (P.fmt == NV_B12) return nv_part<MT, SPLIT, XS, NV_B12>(P, bl, X, ldx, K, M, red, nv_xs);
+    if constexpr (FM & (1 << NV_BF16)) nv_part<MT, SPLIT, XS, NV_BF16>(P, bl, X, ldx, K, M, red, nv_xs);
+}
+
+// Most bytes of a staged X (shared memory).
+constexpr int NV_XS_BYTES = 96 * 1024;
+
+template <int MT, bool SPLIT, bool XS, int FM>
+static cudaError_t nv_go(const NvArgs& a, unsigned blocks, const float* x, int ldx, int K, int m, cudaStream_t st) {
+    static bool attr = false;
+    if (XS && !attr) {
+        if (const cudaError_t e = cudaFuncSetAttribute(nv_kernel<MT, SPLIT, XS, FM>, cudaFuncAttributeMaxDynamicSharedMemorySize, NV_XS_BYTES);
+            e != cudaSuccess)
+            return e;
+        attr = true;
+    }
+    return sq_launch(nv_kernel<MT, SPLIT, XS, FM>, dim3(blocks), NV_WARPS * 32, XS ? (size_t)m * K * 4 : 0, st, a, x, ldx, K, m);
+}
+
+// X staged when it fits and each warp has at least 3 chunks (fewer: the staging's latency is not hidden).
+template <int MT, bool SPLIT, int FM>
+static cudaError_t nv_go(const NvArgs& a, unsigned blocks, const float* x, int ldx, int K, int m, cudaStream_t st) {
+    int most_ks = 1;
+    for (int i = 0; i < a.count; ++i) most_ks = max(most_ks, a.p[i].ks);
+    return (size_t)m * K * 4 <= (size_t)NV_XS_BYTES && K / 256 >= 3 * most_ks ? nv_go<MT, SPLIT, true, FM>(a, blocks, x, ldx, K, m, st)
+                                                                              : nv_go<MT, SPLIT, false, FM>(a, blocks, x, ldx, K, m, st);
+}
+
+template <int MT, bool SPLIT>
+static cudaError_t nv_go(const NvArgs& a, int fm, unsigned blocks, const float* x, int ldx, int K, int m, cudaStream_t st) {
+    switch (fm) {
+        case 1 << NV_BF16: return nv_go<MT, SPLIT, 1 << NV_BF16>(a, blocks, x, ldx, K, m, st);
+        case 1 << NV_MX8: return nv_go<MT, SPLIT, 1 << NV_MX8>(a, blocks, x, ldx, K, m, st);
+        case 1 << NV_B12: return nv_go<MT, SPLIT, 1 << NV_B12>(a, blocks, x, ldx, K, m, st);
+        case (1 << NV_BF16) | (1 << NV_MX8): return nv_go<MT, SPLIT, (1 << NV_BF16) | (1 << NV_MX8)>(a, blocks, x, ldx, K, m, st);
+        default: return cudaErrorInvalidValue;
+    }
+}
+
 // ---- B12 storage (b12.cuh): encoding at load and its check ---------------------------------------------------
 
 // One warp per record of W BF16 [rows, K] into rec [rows, K / 256] records. An exception record takes the next
@@ -3572,6 +3850,16 @@ cudaError_t quench6k_m5_router(const float* u, int ldu, const void* gate, const 
 
 cudaError_t quench6k_m5_moe_plan(const int* ids, int T, int* plan, int* pair_tok, int* pair_of, cudaStream_t st);
 
+// The router's top-k from its sk [T, 2, NE] (s, s + bias; e.g. from the narrow GEMV's router part) and, with plan,
+// the MoE plan: the kernels quench6k_m5_router / quench6k_m5_router_plan run after their logits.
+cudaError_t quench6k_m5_router_select(float* sk, float rscale, int T, int* ids, float* wts, int* plan, int* pair_tok, int* pair_of, cudaStream_t st) {
+    if (T == 0) return cudaSuccess;
+    if (plan && T <= RP_T) M5_LAUNCH(sq_launch(router_plan_small_kernel, 1, NE, 0, st, sk, rscale, T, ids, wts, plan, pair_tok, pair_of));
+    SQ_CHECK_LAUNCH(sq_launch(router_topk_kernel, T, 32, 0, st, sk, rscale, ids, wts));
+    if (!plan) return cudaSuccess;
+    return quench6k_m5_moe_plan(ids, T, plan, pair_tok, pair_of, st);
+}
+
 cudaError_t quench6k_m5_router_plan(const float* u, int ldu, const void* gate, const float* bias, float rscale, int T, int* ids, float* wts,
                                     float* sk, int* plan, int* pair_tok, int* pair_of, cudaStream_t st) {
     if (T == 0) return cudaSuccess;
@@ -3682,6 +3970,57 @@ cudaError_t quench6k_m5_b12_check(const uint8_t* rec, const uint16_t* side, int 
     const long n = (long)rows * (K / 16);
     if (n == 0) return cudaSuccess;
     M5_LAUNCH(sq_launch(b12_check_kernel, dim3((unsigned)((n + 255) / 256)), 256, 0, st, rec, side, cap, w, rows, K, bad));
+}
+
+// The narrow GEMV (nv_kernel) of `count` parts that share X [M, K]: rows of M in groups of NV_MT.
+struct NvPartC {
+    const void* w;
+    const void* we;
+    const float* bias;
+    float* y;
+    int n, ldy, fmt, epi, raw;
+    float c;
+};
+
+// Slices of K per row block: the fewest (1, 2, 4, 8, at most the chunks) for 1536 warps (a function of the shape).
+static int nv_ks(int n, int K) {
+    const int rb = (n + NV_ROWS - 1) / NV_ROWS, chunks = K / 256;
+    int ks = 1;
+    while (ks < NV_WARPS && rb * ks < 1536 && 2 * ks <= chunks) ks *= 2;
+    return ks;
+}
+
+int quench6k_m5_nv_ks(int n, int K) { return nv_ks(n, K); }
+
+cudaError_t quench6k_m5_nv(const float* x, int ldx, int K, int M, int split, const NvPartC* parts, int count, cudaStream_t st) {
+    if (count < 1 || count > NV_PARTS || K % 256 != 0 || ldx % 4 != 0 || (uintptr_t)x % 16 != 0) return cudaErrorInvalidValue;
+    NvArgs a{};
+    a.count = count;
+    unsigned blocks = 0;
+    int fm = 0;
+    for (int i = 0; i < count; ++i) {
+        const NvPartC& q = parts[i];
+        if (q.n <= 0 || q.fmt < 0 || q.fmt > 2 || (q.fmt != NV_BF16 && !q.we && q.fmt == NV_MX8)) return cudaErrorInvalidValue;
+        if (q.epi == NV_ROUTER && (q.n != NE || q.ldy < 2 * NE)) return cudaErrorInvalidValue;
+        NvPart& p = a.p[i];
+        p.w = (const uint8_t*)q.w, p.we = (const uint8_t*)q.we, p.bias = q.bias, p.y = q.y;
+        p.n = q.n, p.ldy = q.ldy, p.fmt = q.fmt, p.epi = q.epi, p.raw = q.raw, p.c = q.c;
+        p.ks = nv_ks(q.n, K);
+        fm |= 1 << q.fmt;
+        p.blocks = ((q.n + NV_ROWS - 1) / NV_ROWS + NV_WARPS / p.ks - 1) / (NV_WARPS / p.ks);
+        blocks += p.blocks;
+    }
+    for (int m0 = 0; m0 < M; m0 += NV_MT) {
+        const int m = min(NV_MT, M - m0);
+        const float* xg = x + (size_t)m0 * ldx;
+        cudaError_t e;
+#define NV_GO(MT) e = split ? nv_go<MT, true>(a, fm, blocks, xg, ldx, K, m, st) : nv_go<MT, false>(a, fm, blocks, xg, ldx, K, m, st)
+        if (m == 1) NV_GO(1); else if (m == 2) NV_GO(2); else if (m <= 4) NV_GO(4); else NV_GO(8);
+#undef NV_GO
+        if (e != cudaSuccess) return e;
+        for (int i = 0; i < count; ++i) a.p[i].y += (size_t)NV_MT * a.p[i].ldy;
+    }
+    return cudaSuccess;
 }
 
 // B12 records [rows, K / 256] -> BF16 [rows, ldo].

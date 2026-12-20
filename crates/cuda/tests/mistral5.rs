@@ -2558,3 +2558,169 @@ fn b12_decode_bench() {
         println!("decode n {n} k {kk}: {t:.1} us ({:.0} GB/s read + write)", (m5::b12_bytes(n, kk) + n * kk * 2) as f64 / t / 1e3);
     }
 }
+
+/// The narrow GEMV (BF16, MXFP8 and B12 weights) against an FP64 oracle on the hi + lo inputs; a row's bits do not
+/// depend on the launch's rows (1-11, in groups of 8) or on the other parts of the launch; the activation epilogue
+/// gives the bits of the separate activation kernel and the router's its sigmoid and bias.
+#[test]
+fn nv_matches_fp64_and_is_batch_invariant() {
+    quench6k_cuda::set_device(0).unwrap();
+    let s = Stream::new().unwrap();
+    let mut rng = Rng(0x3c91_5e07_a2d4_86bb);
+    let bf = |v: f32| f32::from_bits((half_bits(v) as u32) << 16);
+    let mmax = 11usize;
+    // (n, k): the model's narrow shapes and odd ones (a partial row block, few chunks for the K slices).
+    for &(n, kk) in &[(512usize, 3072usize), (768, 3072), (3072, 1536), (3072, 4096), (4740 - 4728, 768), (100, 256), (4096, 3072)] {
+        let x: Vec<f32> = (0..mmax * kk).map(|_| rng.next() * (2f32).powi((rng.next() * 8.0) as i32)).collect();
+        let dx = upload(&s, &x);
+        for fmt in [m5::NV_BF16, m5::NV_MX8, m5::NV_B12] {
+            // The matrix's values (BF16 bits) and its device form.
+            let (w, dw, dwe): (Vec<u16>, DeviceBuffer, DeviceBuffer) = match fmt {
+                m5::NV_MX8 => {
+                    let codes: Vec<u8> = (0..n * kk).map(|_| ((rng.next().abs() * 127.0) as u8).min(0x7e) | if rng.next() < 0.0 { 0x80 } else { 0 }).collect();
+                    let exps: Vec<u8> = (0..n * kk / 32).map(|_| (113.0 + rng.next().abs() * 10.0) as u8).collect();
+                    let w = (0..n * kk).map(|i| ((e4m3(codes[i]) * f32::from_bits((exps[i / 32] as u32) << 23)).to_bits() >> 16) as u16).collect();
+                    (w, upload(&s, &codes), upload(&s, &exps))
+                }
+                m5::NV_B12 => {
+                    let w = b12_matrix(&mut rng, n, kk, false);
+                    let cap = 1024;
+                    let (src, rec, side, ctr) = (upload(&s, &w), zeroed(m5::b12_bytes(n, kk)), zeroed(cap * 512), zeroed(8));
+                    m5::b12_encode(&s, src.addr(), n, kk, rec.addr(), side.addr(), cap, ctr.addr()).unwrap();
+                    assert!(s.download::<i32>(ctr.addr(), 1).unwrap()[0] > 0);
+                    (w, rec, side)
+                }
+                _ => {
+                    let w: Vec<u16> = (0..n * kk).map(|_| half_bits(rng.next() * 0.1)).collect();
+                    let d = upload(&s, &w);
+                    (w, d, zeroed(16))
+                }
+            };
+            let wf = |i: usize| f32::from_bits((w[i] as u32) << 16) as f64;
+            for split in [true, false] {
+                let part = |y: u64| m5::NvPart::new(dw.addr(), dwe.addr(), fmt, n, y, n);
+                let y = zeroed(mmax * n * 4);
+                m5::nv(&s, dx.addr(), kk, kk, mmax, split, &[part(y.addr())]).unwrap();
+                let got = s.download::<f32>(y.addr(), mmax * n).unwrap();
+                // FP64 oracle; bound: about the FMA chain's length in units of rounding times sum |w x|.
+                let mut worst = 0f64;
+                for t in 0..mmax {
+                    for r in 0..n {
+                        let (mut sum, mut mag) = (0f64, 0f64);
+                        for j in 0..kk {
+                            let xv = x[t * kk + j];
+                            let h = bf(xv);
+                            let xe = if split { h as f64 + bf(xv - h) as f64 } else { h as f64 };
+                            sum += wf(r * kk + j) * xe;
+                            mag += (wf(r * kk + j) * xe).abs();
+                        }
+                        let e = (got[t * n + r] as f64 - sum).abs() / (mag + 1e-30);
+                        worst = worst.max(e);
+                    }
+                }
+                assert!(worst < 4e-6, "n {n} k {kk} fmt {fmt} split {split}: error {worst:.2e} of sum |w x|");
+                // Each row alone, and with fewer rows: the same bits.
+                for m in [1usize, 3, 8] {
+                    for t0 in [0usize, mmax - m] {
+                        let y1 = zeroed(m * n * 4);
+                        m5::nv(&s, dx.addr() + (t0 * kk * 4) as u64, kk, kk, m, split, &[part(y1.addr())]).unwrap();
+                        let g1 = s.download::<f32>(y1.addr(), m * n).unwrap();
+                        let bad = (0..m * n).filter(|&i| g1[i].to_bits() != got[t0 * n + i].to_bits()).count();
+                        assert_eq!(bad, 0, "n {n} k {kk} fmt {fmt} split {split}: rows {t0}..+{m} alone differ in {bad}");
+                    }
+                }
+                if !split || n % 8 != 0 {
+                    continue;
+                }
+                // With other parts in the launch (and the activation epilogue): the same bits.
+                let (ya, yb) = (zeroed(mmax * n * 4), zeroed(mmax * n * 4));
+                let mut act = part(yb.addr());
+                act.epi = m5::NV_ACT;
+                act.c = 7.5;
+                m5::nv(&s, dx.addr(), kk, kk, mmax, split, &[part(ya.addr()), act]).unwrap();
+                assert_eq!(s.download::<u32>(ya.addr(), mmax * n).unwrap(), got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), "two parts");
+                let yc = zeroed(mmax * n * 4);
+                m5::act(&s, y.addr(), n, mmax, n, 7.5, 0, n, yc.addr()).unwrap();
+                assert_eq!(s.download::<u32>(yb.addr(), mmax * n).unwrap(), s.download::<u32>(yc.addr(), mmax * n).unwrap(), "act epilogue");
+            }
+        }
+    }
+    // The router epilogue: s = sigmoid(y) and s + bias.
+    let (n, kk, m) = (m5::NE, m5::D, 3usize);
+    let w: Vec<u16> = (0..n * kk).map(|_| half_bits(rng.next() * 0.05)).collect();
+    let x: Vec<f32> = rng.vec(m * kk);
+    let bias: Vec<f32> = rng.vec(n);
+    let (dw, dx, db) = (upload(&s, &w), upload(&s, &x), upload(&s, &bias));
+    let (y, sk) = (zeroed(m * n * 4), zeroed(m * 2 * n * 4));
+    // The router part takes X as it is (raw): its plain twin's sums, checked against FP64 on the FP32 inputs.
+    let mut plain = m5::NvPart::new(dw.addr(), 0, m5::NV_BF16, n, y.addr(), n);
+    plain.raw = 1;
+    m5::nv(&s, dx.addr(), kk, kk, m, true, &[plain]).unwrap();
+    let mut rp = m5::NvPart::new(dw.addr(), 0, m5::NV_BF16, n, sk.addr(), 2 * n);
+    rp.epi = m5::NV_ROUTER;
+    rp.raw = 1;
+    rp.bias = db.addr();
+    m5::nv(&s, dx.addr(), kk, kk, m, true, &[rp]).unwrap();
+    let (yv, skv) = (s.download::<f32>(y.addr(), m * n).unwrap(), s.download::<f32>(sk.addr(), m * 2 * n).unwrap());
+    for t in 0..m {
+        for e in 0..n {
+            let (mut sum, mut mag) = (0f64, 0f64);
+            for j in 0..kk {
+                let p = f32::from_bits((w[e * kk + j] as u32) << 16) as f64 * x[t * kk + j] as f64;
+                sum += p;
+                mag += p.abs();
+            }
+            assert!((yv[t * n + e] as f64 - sum).abs() <= 4e-6 * mag, "router logit vs FP64");
+            let sg = skv[t * 2 * n + e];
+            assert!((sg as f64 - 1.0 / (1.0 + (-(yv[t * n + e] as f64)).exp())).abs() < 1e-6, "router sigmoid");
+            assert_eq!((sg + bias[e]).to_bits(), skv[t * 2 * n + n + e].to_bits(), "router bias");
+        }
+    }
+}
+
+/// Timing of the narrow GEMV against the skinny GEMM on the model's narrow MXFP8 shapes (and the GDP output, B12),
+/// 1 and 3 rows, interleaved (A B B A), weights rotated past L2.
+#[test]
+#[ignore]
+fn nv_bench() {
+    quench6k_cuda::set_device(0).unwrap();
+    let s = Stream::new().unwrap();
+    for &(n, kk, fmt) in &[(768usize, 3072usize, m5::NV_MX8), (512, 3072, m5::NV_MX8), (4096, 3072, m5::NV_MX8), (3072, 4096, m5::NV_MX8), (3072, 768, m5::NV_MX8), (12288, 3072, m5::NV_MX8), (3072, 12288, m5::NV_MX8), (3072, 1536, m5::NV_B12), (18528, 3072, m5::NV_B12), (512, 3072, m5::NV_BF16)] {
+        let bytes = match fmt { m5::NV_MX8 => n * kk + n * kk / 32, m5::NV_B12 => m5::b12_bytes(n, kk), _ => n * kk * 2 };
+        let copies = (600usize << 20).div_ceil(bytes).max(2);
+        let ws: Vec<(DeviceBuffer, DeviceBuffer)> = (0..copies).map(|_| (zeroed(bytes), zeroed(n * kk / 32 + 16))).collect();
+        let x = zeroed(16 * kk * 4);
+        let y = zeroed(16 * n * 4);
+        for m in [1usize, 3] {
+            let iters = 200;
+            let run = |new: bool| {
+                s.synchronize().unwrap();
+                let t0 = std::time::Instant::now();
+                for i in 0..iters {
+                    let (w, e) = (&ws[i % copies].0, &ws[i % copies].1);
+                    if new {
+                        m5::nv(&s, x.addr(), kk, kk, m, true, &[m5::NvPart::new(w.addr(), e.addr(), fmt, n, y.addr(), n)]).unwrap();
+                    } else if fmt == m5::NV_MX8 {
+                        m5::skinny8(&s, x.addr(), kk, w.addr(), e.addr(), n, kk, y.addr(), n, m, true).unwrap();
+                    } else if fmt == m5::NV_B12 {
+                        m5::skinny12(&s, x.addr(), kk, w.addr(), 0, n, kk, y.addr(), n, m, true).unwrap();
+                    } else {
+                        m5::skinny(&s, x.addr(), kk, w.addr(), n, kk, y.addr(), n, m, true).unwrap();
+                    }
+                }
+                s.synchronize().unwrap();
+                t0.elapsed().as_secs_f64() * 1e6 / iters as f64
+            };
+            run(false);
+            run(true);
+            let (a0, b0, b1, a1) = (run(false), run(true), run(true), run(false));
+            let (a, b) = ((a0 + a1) / 2.0, (b0 + b1) / 2.0);
+            println!(
+                "n {n:6} k {kk:5} fmt {fmt} m {m}: skinny {a:7.1} us  nv {b:7.1} us ({:5.0} GB/s, ks {})  ratio {:.3}",
+                bytes as f64 / b / 1e3,
+                m5::nv_ks(n, kk),
+                b / a
+            );
+        }
+    }
+}
