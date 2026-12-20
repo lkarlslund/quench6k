@@ -50,6 +50,12 @@ pub mod ffi {
             stream: Stream,
         ) -> Error;
         pub fn cudaStreamCreateWithFlags(stream: *mut Stream, flags: c_uint) -> Error;
+        pub fn cudaStreamCreateWithPriority(
+            stream: *mut Stream,
+            flags: c_uint,
+            priority: c_int,
+        ) -> Error;
+        pub fn cudaDeviceGetStreamPriorityRange(least: *mut c_int, greatest: *mut c_int) -> Error;
         pub fn cudaStreamDestroy(stream: Stream) -> Error;
         pub fn cudaStreamSynchronize(stream: Stream) -> Error;
         pub fn cudaEventCreateWithFlags(event: *mut Event, flags: c_uint) -> Error;
@@ -1633,6 +1639,25 @@ impl Stream {
         Ok(Self(stream))
     }
 
+    /// A non-blocking stream of the device's greatest priority: the block scheduler starts pending blocks of
+    /// its work before those of default-priority streams. CUDA graphs keep a captured kernel's priority only
+    /// when captured with [`Graph::capture_prio`].
+    pub fn high_priority() -> Result<Self> {
+        let (mut least, mut greatest) = (0, 0);
+        check(
+            unsafe { ffi::cudaDeviceGetStreamPriorityRange(&mut least, &mut greatest) },
+            "cudaDeviceGetStreamPriorityRange",
+        )?;
+        let mut stream = null_mut();
+        check(
+            unsafe {
+                ffi::cudaStreamCreateWithPriority(&mut stream, ffi::STREAM_NON_BLOCKING, greatest)
+            },
+            "cudaStreamCreateWithPriority",
+        )?;
+        Ok(Self(stream))
+    }
+
     pub fn raw(&self) -> ffi::Stream {
         self.0
     }
@@ -1812,6 +1837,21 @@ unsafe impl Send for Graph {}
 impl Graph {
     /// Captures everything `body` enqueues on `stream` (which must not synchronize) into a graph.
     pub fn capture(stream: &Stream, body: impl FnOnce(&Stream) -> Result<()>) -> Result<Self> {
+        Self::capture_flags(stream, 0, body)
+    }
+
+    /// [`Graph::capture`], the graph running each kernel at the priority of the stream it was captured on
+    /// (see [`Stream::high_priority`]) instead of the priority of the stream it is launched into.
+    pub fn capture_prio(stream: &Stream, body: impl FnOnce(&Stream) -> Result<()>) -> Result<Self> {
+        const USE_NODE_PRIORITY: u64 = 8;
+        Self::capture_flags(stream, USE_NODE_PRIORITY, body)
+    }
+
+    fn capture_flags(
+        stream: &Stream,
+        flags: u64,
+        body: impl FnOnce(&Stream) -> Result<()>,
+    ) -> Result<Self> {
         const THREAD_LOCAL: c_int = 1;
         check(
             unsafe { ffi::cudaStreamBeginCapture(stream.raw(), THREAD_LOCAL) },
@@ -1827,7 +1867,7 @@ impl Graph {
         end?;
         let mut exec = null_mut();
         if let Err(e) = check(
-            unsafe { ffi::cudaGraphInstantiateWithFlags(&mut exec, graph, 0) },
+            unsafe { ffi::cudaGraphInstantiateWithFlags(&mut exec, graph, flags) },
             "cudaGraphInstantiate",
         ) {
             unsafe { ffi::cudaGraphDestroy(graph) };
