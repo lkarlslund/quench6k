@@ -373,9 +373,10 @@ write waits for them. The main path runs on a stream of the device's highest pri
 priority each kernel was captured with), so the block scheduler starts its blocks first and the routed experts
 use what is left; at the default priority the routed experts slowed the mixer about as much as they saved. The
 schedule changes no result. Against only the shared expert beside the routed experts (`QUENCH6K_M5_OVERLAP=1`),
-a plain decode step takes 6.77 instead of 7.01 ms after a short prompt, 7.08 instead of 7.31 ms at a 4K context
-and 7.19 instead of 7.43 ms at 64K (450 W); with two MTP drafts one request decodes 7-8% faster, and 8 requests
-in batched steps 12% faster without drafts (530 against 475 tok/s) and 3% with them. Reading the weights of the
+a plain decode step takes 5.16 instead of 5.72 ms after a short prompt, 5.52 instead of 6.03 ms at a 4K context
+and 5.62 instead of 6.16 ms at 64K (450 W); with two MTP drafts one request decodes 9-10% faster. Before the
+narrow GEMV and the 12-bit storage, 8 requests in batched steps were 12% faster without drafts (530 against
+475 tok/s) and 3% with them. Reading the weights of the
 projections after the mixer's into L2 on a third stream was slower (7.23 ms at 4K with the reads beside the
 recurrence, 7.40 ms beside the mixer's projection): those projections are bound by their instruction stream
 rather than by memory, and the reads take bandwidth from the routed experts.
