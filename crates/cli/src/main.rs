@@ -11,6 +11,7 @@ mod mistral5;
 #[allow(dead_code)]
 mod mistral5_chat;
 mod muse;
+mod muse_chat;
 mod nemotron;
 mod gpumon;
 mod kbench;

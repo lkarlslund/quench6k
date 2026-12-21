@@ -1167,6 +1167,7 @@ dependencies = [
  "clap",
  "hyper",
  "hyper-util",
+ "libc",
  "libloading",
  "minijinja",
  "minijinja-contrib",
