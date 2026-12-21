@@ -2,6 +2,7 @@
 //! encoder (`--image`, or a fixture's reference pixel arrays).
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{Context, Result, ensure};
@@ -10,7 +11,7 @@ use quench6k_cuda::kernels as k;
 use quench6k_cuda::muse as mk;
 use quench6k_engine::checkpoint::{Checkpoint, DType};
 use quench6k_engine::flint::modelopt::{self, QuantConfig};
-use quench6k_engine::muse::forward::{State, TOP_K, Workspace};
+use quench6k_engine::muse::forward::{self as mf, MAX_STEP, State, TOP_K, Workspace};
 use quench6k_engine::muse::image::{self as mimg, Pixels as MusePixels};
 use quench6k_engine::muse::vision as mv;
 use quench6k_engine::muse::{self as me, Config, LoadOptions, MlpAct, Model};
@@ -107,6 +108,56 @@ pub enum MuseCmd {
         layers: Option<usize>,
         #[command(flatten)]
         img: ImageArgs,
+    },
+    /// Invariance checks of the serving API, bitwise: per prompt greedy decoding alone, then all prompts in
+    /// batched steps, then verification-style steps of --rows rows with truncation after a random number of
+    /// kept rows (alone and batched), then a teacher-forced prefill of prompt + completion (canonical chunks of
+    /// --chunk), then a rewind to the prompt's snapshot after the rings have moved on: every token, every logit
+    /// row and the caches must be identical.
+    BatchCheck {
+        #[arg(long)]
+        model: PathBuf,
+        /// Fixture directories (their sequence.json / prompt.json prompt).
+        #[arg(long, num_args = 1..)]
+        fixture: Vec<PathBuf>,
+        #[arg(long, default_value_t = 128)]
+        n: usize,
+        #[arg(long, default_value_t = 2048)]
+        chunk: usize,
+        /// Rows of the verification-style steps.
+        #[arg(long, default_value_t = 16)]
+        rows: usize,
+        #[arg(long)]
+        mlp: Option<String>,
+        #[arg(long)]
+        layers: Option<usize>,
+    },
+    /// Speed: prefill of a prompt of --ctx tokens (from a fixture's prompt, repeated) in steps of --chunk, then
+    /// --n greedy decode steps; one line per context with the GPU's clock, temperature and power.
+    Bench {
+        #[arg(long)]
+        model: PathBuf,
+        /// Token source (a fixture directory); its prompt is repeated to the context wanted.
+        #[arg(long)]
+        source: PathBuf,
+        /// Contexts (prompt tokens).
+        #[arg(long, value_delimiter = ',', default_values_t = [128usize, 8192])]
+        ctx: Vec<usize>,
+        #[arg(long, default_value_t = 128)]
+        n: usize,
+        #[arg(long, default_value_t = 2048)]
+        chunk: usize,
+        /// Sequences decoding together (the same prompt in each).
+        #[arg(long, default_value_t = 1)]
+        seqs: usize,
+        #[arg(long)]
+        mlp: Option<String>,
+        /// Print the first decoded tokens as text (a sanity check of the output).
+        #[arg(long)]
+        show: bool,
+        /// Per-op GPU times of prefill and decode (needs QUENCH6K_MUSE_PROF=1: eager steps).
+        #[arg(long)]
+        prof: bool,
     },
     /// Image rows of the vision encoder for image files (preprocessed here) or reference pixel arrays
     /// (`--reference` directories with pixel_values.npy and grid_thw.npy). With both, the preprocessing is checked
@@ -221,6 +272,56 @@ pub fn run(cmd: MuseCmd) -> Result<()> {
             }
             Ok(())
         }
+        MuseCmd::BatchCheck {
+            model,
+            fixture,
+            n,
+            chunk,
+            rows,
+            mlp,
+            layers,
+        } => {
+            ensure!((1..=8).contains(&fixture.len()), "1 to 8 fixtures");
+            ensure!((2..=MAX_STEP).contains(&rows), "--rows 2 to {MAX_STEP}");
+            let (m, s) = load(&model, mlp.as_deref(), layers)?;
+            let prompts = fixture
+                .iter()
+                .map(|f| {
+                    Ok((
+                        f.file_name()
+                            .map(|x| x.to_string_lossy().to_string())
+                            .unwrap_or_default(),
+                        prompt_of(f)?,
+                    ))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let ok = batch_check(&m, &s, &prompts, n, chunk, rows)?;
+            println!(
+                "{}",
+                if ok {
+                    "batch-check: all identical"
+                } else {
+                    "batch-check: DIFFERENCES"
+                }
+            );
+            ensure!(ok, "batch-check found differences");
+            Ok(())
+        }
+        MuseCmd::Bench {
+            model,
+            source,
+            ctx,
+            n,
+            chunk,
+            seqs,
+            mlp,
+            show,
+            prof,
+        } => {
+            let (m, s) = load(&model, mlp.as_deref(), None)?;
+            let src = prompt_of(&source)?;
+            bench(&m, &s, &model, &src, &ctx, n, chunk, seqs, show, prof)
+        }
         MuseCmd::Generate {
             model,
             ids,
@@ -271,7 +372,7 @@ pub fn run(cmd: MuseCmd) -> Result<()> {
                     let e = v.encode(&s, &px, None)?;
                     eprintln!("{} images: {} rows in {:.3}s", px.len(), e.rows, t0.elapsed().as_secs_f64());
                     let r = mv::ImageRows::new(e, &prompt)?;
-                    (prompt, Some(r))
+                    (prompt, Some(Arc::new(r)))
                 }
             };
             generate(&m, &s, &model, &prompt, n, chunk, &stop, out.as_deref(), images.as_ref())
@@ -343,7 +444,7 @@ fn fixture_images(
     img: &ImageArgs,
     vision: &mut Option<mv::Vision>,
     tokens: &[i32],
-) -> Result<Option<mv::ImageRows>> {
+) -> Result<Option<Arc<mv::ImageRows>>> {
     if !tokens.contains(&mv::IMAGE_TOKEN) {
         return Ok(None);
     }
@@ -371,7 +472,7 @@ fn fixture_images(
         if img.reference_rows { "reference" } else { "encoder" },
         t0.elapsed().as_secs_f64()
     );
-    Ok(Some(mv::ImageRows::new(e, tokens)?))
+    Ok(Some(Arc::new(mv::ImageRows::new(e, tokens)?)))
 }
 
 /// Cosine similarity and relative RMS difference (|a - b| / |b|) of two equal-length vectors, in f64.
@@ -519,6 +620,11 @@ fn load(
     Ok((m, s))
 }
 
+/// The model for the server (MLP activations from QUENCH6K_MUSE_MLP or the default).
+pub(crate) fn load_serve(dir: &Path) -> Result<(Model, quench6k_cuda::Stream)> {
+    load(dir, None, None)
+}
+
 fn plan(dir: &Path, drafter: Option<&Path>, ctx: usize, chunk: usize) -> Result<()> {
     let cfg = Config::load(dir)?;
     let qc = QuantConfig::read(dir)?;
@@ -565,8 +671,8 @@ fn plan(dir: &Path, drafter: Option<&Path>, ctx: usize, chunk: usize) -> Result<
         println!("  {part:12} {:8.3} GiB", gib(*b));
     }
     println!("  {:12} {:8.3} GiB", "weights", gib(p.weights()));
-    let ring = cfg.window + chunk;
-    let kv = p.global_kv_per_pos * ctx + p.sliding_kv_per_slot * ring.min(ctx);
+    let ring = cfg.window + MAX_STEP + mf::RING_MARGIN;
+    let kv = p.global_kv_per_pos * ctx + p.sliding_kv_per_slot * ring;
     println!(
         "KV (BF16): {} bytes per position in the global layers, {} per ring slot ({} slots) in the sliding ones: {:.3} GiB at {ctx} positions",
         p.global_kv_per_pos,
@@ -782,6 +888,7 @@ fn check_repeat(a: &Distributions, b: &Distributions) -> Result<()> {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn score(
     model: &Model,
     s: &quench6k_cuda::Stream,
@@ -790,7 +897,7 @@ fn score(
     chunk: usize,
     limit: usize,
     dump: Option<PathBuf>,
-    images: Option<&mv::ImageRows>,
+    images: Option<&Arc<mv::ImageRows>>,
 ) -> Result<Distributions> {
     let (mut tokens, prompt_len) = sequence(fixture)?;
     if limit > 0 {
@@ -806,10 +913,8 @@ fn score(
     let head_rows = 64;
     let mut ws = Workspace::new(model, chunk, head_rows)?;
     ws.dump = dump;
-    if let Some(r) = images {
-        ws.image_rows = r.emb.addr();
-    }
-    let mut st = State::new(model, tokens.len() + 8, chunk)?;
+    let mut st = State::new(model, tokens.len() + 8, s)?;
+    st.images = images.map(|r| r.clone() as Arc<dyn mf::ImageRows>);
     let p = tokens.len() - 1;
     let (mut lse, mut target, mut top_ids, mut top_logits) = (vec![], vec![], vec![], vec![]);
     let t0 = Instant::now();
@@ -907,13 +1012,11 @@ fn generate(
     chunk: usize,
     stop: &[i32],
     out: Option<&Path>,
-    images: Option<&mv::ImageRows>,
+    images: Option<&Arc<mv::ImageRows>>,
 ) -> Result<()> {
-    let mut ws = Workspace::new(model, chunk, 1)?;
-    if let Some(r) = images {
-        ws.image_rows = r.emb.addr();
-    }
-    let mut st = State::new(model, prompt.len() + n + 8, chunk)?;
+    let ws = Workspace::new(model, chunk, 1)?;
+    let mut st = State::new(model, prompt.len() + n + 8, s)?;
+    st.images = images.map(|r| r.clone() as Arc<dyn mf::ImageRows>);
     let t0 = Instant::now();
     let mut at = 0;
     let mut last = 0;
@@ -956,6 +1059,349 @@ fn generate(
             o,
             serde_json::to_vec(&serde_json::json!({"prompt": prompt, "completion": completion}))?,
         )?;
+    }
+    Ok(())
+}
+
+/// Checksums of logit rows row0 .. row0 + rows.
+fn logit_sums(
+    m: &Model,
+    ws: &Workspace,
+    s: &quench6k_cuda::Stream,
+    rows: usize,
+) -> Result<Vec<u64>> {
+    let v = m.cfg.vocab;
+    (0..rows)
+        .map(|r| quench6k_cuda::device_checksum(ws.logits + (r * v * 4) as u64, v * 4, s))
+        .collect()
+}
+
+/// A prompt prefilled in steps of `chunk`; the logits of its last row.
+fn prefill(
+    m: &Model,
+    ws: &Workspace,
+    s: &quench6k_cuda::Stream,
+    st: &mut State,
+    prompt: &[i32],
+    chunk: usize,
+) -> Result<()> {
+    let mut at = 0;
+    let mut last = 0;
+    while at < prompt.len() {
+        let c = chunk.min(ws.chunk).min(prompt.len() - at);
+        m.forward(st, ws, s, &prompt[at..at + c])?;
+        at += c;
+        last = c - 1;
+    }
+    m.logits(ws, s, last, 1)
+}
+
+/// A small deterministic generator for the kept-row counts.
+fn lcg(x: &mut u64) -> u64 {
+    *x = x
+        .wrapping_mul(6364136223846793005)
+        .wrapping_add(1442695040888963407);
+    *x >> 33
+}
+
+fn batch_check(
+    m: &Model,
+    s: &quench6k_cuda::Stream,
+    prompts: &[(String, Vec<i32>)],
+    n: usize,
+    chunk: usize,
+    rows: usize,
+) -> Result<bool> {
+    let k = prompts.len();
+    let cap = prompts.iter().map(|p| p.1.len()).max().unwrap_or(0) + n + 2 * MAX_STEP + 8;
+    let ws = Workspace::with_seqs(m, chunk.max(k * MAX_STEP), k * MAX_STEP, k)?;
+    let mut ok = true;
+    let mut states = Vec::with_capacity(k);
+    let mut saved = Vec::with_capacity(k);
+    let mut firsts = Vec::with_capacity(k);
+    for (name, prompt) in prompts {
+        let mut st = State::growable(m, cap, s)?;
+        prefill(m, &ws, s, &mut st, prompt, chunk)?;
+        firsts.push(m.argmax(&ws, s, 1)?[0]);
+        saved.push(st.save(s)?);
+        states.push(st);
+        println!("{name}: prompt {} tokens", prompt.len());
+    }
+    // Alone: n greedy tokens per sequence, a checksum of every logit row.
+    let mut alone: Vec<(Vec<i32>, Vec<u64>)> = Vec::with_capacity(k);
+    let t0 = Instant::now();
+    for (i, st) in states.iter_mut().enumerate() {
+        st.restore(&saved[i], s)?;
+        let mut out = vec![firsts[i]];
+        let mut sums = Vec::new();
+        while out.len() < n {
+            m.forward(st, &ws, s, &[*out.last().unwrap()])?;
+            m.logits(&ws, s, 0, 1)?;
+            sums.extend(logit_sums(m, &ws, s, 1)?);
+            out.push(m.argmax(&ws, s, 1)?[0]);
+        }
+        alone.push((out, sums));
+    }
+    let alone_secs = t0.elapsed().as_secs_f64();
+    let caches: Vec<Vec<u64>> = states
+        .iter()
+        .map(|st| st.checksums(s))
+        .collect::<Result<_>>()?;
+    // Together: one batched step per token.
+    for (i, st) in states.iter_mut().enumerate() {
+        st.restore(&saved[i], s)?;
+    }
+    let t1 = Instant::now();
+    let mut outs: Vec<Vec<i32>> = firsts.iter().map(|&f| vec![f]).collect();
+    for step in 0..n - 1 {
+        let feeds: Vec<[i32; 1]> = outs.iter().map(|o| [*o.last().unwrap()]).collect();
+        let refs: Vec<&[i32]> = feeds.iter().map(|f| &f[..]).collect();
+        let mut sts: Vec<&mut State> = states.iter_mut().collect();
+        m.step(&mut sts, &ws, s, &refs)?;
+        m.logits(&ws, s, 0, k)?;
+        let sums = logit_sums(m, &ws, s, k)?;
+        let picks = m.argmax(&ws, s, k)?;
+        for i in 0..k {
+            if sums[i] != alone[i].1[step] || picks[i] != alone[i].0[step + 1] {
+                if ok {
+                    println!("{}: batched step {step} differs from alone", prompts[i].0);
+                }
+                ok = false;
+            }
+            outs[i].push(picks[i]);
+        }
+    }
+    let together_secs = t1.elapsed().as_secs_f64();
+    for (i, st) in states.iter().enumerate() {
+        if st.checksums(s)? != caches[i] {
+            println!("{}: caches after batched steps differ", prompts[i].0);
+            ok = false;
+        }
+    }
+    println!(
+        "alone {:.1} tok/s, {k} together {:.1} tok/s: {}",
+        (k * (n - 1)) as f64 / alone_secs,
+        (k * (n - 1)) as f64 / together_secs,
+        if ok { "identical" } else { "DIFFERENT" }
+    );
+    // Verification-style steps: [pending, the next rows - 1 tokens of the alone run], keep a random 1 ..= rows,
+    // truncate; every row's logits as alone. Alone (one sequence per step) and batched.
+    for batched in [false, true] {
+        for (i, st) in states.iter_mut().enumerate() {
+            st.restore(&saved[i], s)?;
+        }
+        let mut done = vec![0usize; k]; // tokens of the alone run consumed (the pending one is alone[i].0[done])
+        let mut rng = 0x1234_5678u64;
+        let mut steps = 0;
+        let mut good = true;
+        while done.iter().any(|&d| d + 1 < n) {
+            let act: Vec<usize> = (0..k).filter(|&i| done[i] + 1 < n).collect();
+            let feeds: Vec<Vec<i32>> = act
+                .iter()
+                .map(|&i| {
+                    let r = rows.min(n - 1 - done[i]);
+                    alone[i].0[done[i]..done[i] + r].to_vec()
+                })
+                .collect();
+            let groups: Vec<Vec<usize>> = if batched {
+                vec![(0..act.len()).collect()]
+            } else {
+                (0..act.len()).map(|j| vec![j]).collect()
+            };
+            for g in groups {
+                let refs: Vec<&[i32]> = g.iter().map(|&j| feeds[j].as_slice()).collect();
+                let total: usize = refs.iter().map(|r| r.len()).sum();
+                {
+                    let mut sts: Vec<&mut State> = Vec::new();
+                    for (i, st) in states.iter_mut().enumerate() {
+                        if g.iter().any(|&j| act[j] == i) {
+                            sts.push(st);
+                        }
+                    }
+                    m.step(&mut sts, &ws, s, &refs)?;
+                }
+                m.logits(&ws, s, 0, total)?;
+                let sums = logit_sums(m, &ws, s, total)?;
+                let mut row = 0;
+                for &j in &g {
+                    let i = act[j];
+                    let r = feeds[j].len();
+                    for q in 0..r {
+                        if sums[row + q] != alone[i].1[done[i] + q] {
+                            good = false;
+                        }
+                    }
+                    row += r;
+                    let keep = 1 + (lcg(&mut rng) as usize) % r;
+                    let st = &mut states[i];
+                    let back = st.pos - (r - keep);
+                    st.truncate(back)?;
+                    done[i] += keep;
+                }
+            }
+            steps += 1;
+        }
+        println!(
+            "verification steps of up to {rows} rows ({}): {steps} steps, {}",
+            if batched { "batched" } else { "alone" },
+            if good { "identical" } else { "DIFFERENT" }
+        );
+        ok &= good;
+    }
+    // Canonical prefill: prompt + completion teacher-forced in steps of `chunk`; the completion rows' logits
+    // and argmax as decoded.
+    for (i, (name, prompt)) in prompts.iter().enumerate() {
+        let mut st = State::growable(m, cap, s)?;
+        let mut seq = prompt.clone();
+        seq.extend_from_slice(&alone[i].0[..n - 1]);
+        let mut at = 0;
+        let mut good = true;
+        while at < seq.len() {
+            let c = chunk.min(seq.len() - at);
+            m.forward(&mut st, &ws, s, &seq[at..at + c])?;
+            // Rows at positions >= prompt.len(): logits of completion token q + 1 (q = position - prompt.len()).
+            let lo = prompt.len().max(at);
+            let mut p = lo;
+            while p < at + c {
+                let rr = (at + c - p).min(ws.head_rows);
+                m.logits(&ws, s, p - at, rr)?;
+                let sums = logit_sums(m, &ws, s, rr)?;
+                let picks = m.argmax(&ws, s, rr)?;
+                for q in 0..rr {
+                    let c_idx = p + q - prompt.len();
+                    if sums[q] != alone[i].1[c_idx] || picks[q] != alone[i].0[c_idx + 1] {
+                        good = false;
+                    }
+                }
+                p += rr;
+            }
+            at += c;
+        }
+        println!(
+            "{name}: prefill of prompt + completion in steps of {chunk}: {}",
+            if good { "identical" } else { "DIFFERENT" }
+        );
+        ok &= good;
+    }
+    // Rewind after the rings moved on: a snapshot at the prompt's end, the completion, then the prompt plus
+    // its first token again (reuses the prompt from the snapshot) and the decode once more.
+    {
+        let (name, prompt) = &prompts[0];
+        let st = &mut states[0];
+        st.restore(&saved[0], s)?;
+        st.snapshot(s)?;
+        let mut out = vec![firsts[0]];
+        while out.len() < n {
+            m.forward(st, &ws, s, &[*out.last().unwrap()])?;
+            m.logits(&ws, s, 0, 1)?;
+            out.push(m.argmax(&ws, s, 1)?[0]);
+        }
+        let mut again = prompt.clone();
+        again.push(firsts[0]);
+        let b = st.rewind(&again, &[], s)?;
+        let mut good = b == prompt.len();
+        let mut out2 = vec![firsts[0]];
+        let mut sums = Vec::new();
+        if good {
+            while out2.len() < n {
+                m.forward(st, &ws, s, &[*out2.last().unwrap()])?;
+                m.logits(&ws, s, 0, 1)?;
+                sums.extend(logit_sums(m, &ws, s, 1)?);
+                out2.push(m.argmax(&ws, s, 1)?[0]);
+            }
+            good = out2 == alone[0].0 && sums == alone[0].1;
+        }
+        println!(
+            "{name}: rewind to {b} of {} (snapshots {:?}) after {} decoded positions: {}",
+            again.len(),
+            st.snapshots(),
+            n - 1,
+            if good { "identical" } else { "DIFFERENT" }
+        );
+        ok &= good;
+    }
+    Ok(ok)
+}
+
+fn gpu_line() -> String {
+    std::process::Command::new("nvidia-smi")
+        .args(["--query-gpu=clocks.sm,temperature.gpu,power.draw,power.limit,clocks_throttle_reasons.active", "--format=csv,noheader"])
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bench(
+    m: &Model,
+    s: &quench6k_cuda::Stream,
+    dir: &Path,
+    src: &[i32],
+    ctxs: &[usize],
+    n: usize,
+    chunk: usize,
+    seqs: usize,
+    show: bool,
+    prof: bool,
+) -> Result<()> {
+    use quench6k_engine::muse::forward::prof as pf;
+    ensure!(!src.is_empty() && seqs >= 1, "empty token source");
+    let ws = Workspace::with_seqs(m, chunk.max(seqs), seqs.max(1) * MAX_STEP, seqs)?;
+    for &ctx in ctxs {
+        let prompt: Vec<i32> = src.iter().copied().cycle().take(ctx.max(1)).collect();
+        let mut states = Vec::with_capacity(seqs);
+        let mut first = 0;
+        let mut pre = 0.0;
+        for j in 0..seqs {
+            let mut st = State::growable(m, prompt.len() + n + 8, s)?;
+            st.reserve(prompt.len() + n + 8)?;
+            s.synchronize()?;
+            let t0 = Instant::now();
+            prefill(m, &ws, s, &mut st, &prompt, chunk)?;
+            first = m.argmax(&ws, s, 1)?[0];
+            if j == 0 {
+                pre = t0.elapsed().as_secs_f64();
+            }
+            states.push(st);
+        }
+        if prof {
+            println!("prefill ops:\n{}", pf::report());
+            pf::reset();
+        }
+        let g0 = gpu_line();
+        let mut outs: Vec<Vec<i32>> = vec![vec![first]; seqs];
+        let t1 = Instant::now();
+        for _ in 0..n {
+            let feeds: Vec<[i32; 1]> = outs.iter().map(|o| [*o.last().unwrap()]).collect();
+            let refs: Vec<&[i32]> = feeds.iter().map(|f| &f[..]).collect();
+            if seqs == 1 {
+                m.forward(&mut states[0], &ws, s, refs[0])?;
+            } else {
+                let mut sts: Vec<&mut State> = states.iter_mut().collect();
+                m.step(&mut sts, &ws, s, &refs)?;
+            }
+            m.logits(&ws, s, 0, seqs)?;
+            let picks = m.argmax(&ws, s, seqs)?;
+            for (o, p) in outs.iter_mut().zip(picks) {
+                o.push(p);
+            }
+        }
+        let dec = t1.elapsed().as_secs_f64();
+        let g1 = gpu_line();
+        println!(
+            "ctx {ctx:>7}: prefill {:.0} tok/s ({pre:.2} s); decode {seqs} x {n}: {:.1} tok/s per sequence, {:.1} total | gpu before [{g0}] after [{g1}]",
+            prompt.len() as f64 / pre,
+            n as f64 / dec,
+            (seqs * n) as f64 / dec
+        );
+        if prof {
+            println!("decode ops:\n{}", pf::report());
+            pf::reset();
+        }
+        if show && let Some(t) = decode_text(dir, &outs[0][..outs[0].len().min(48)]) {
+            println!("  text: {:?}", t);
+        }
     }
     Ok(())
 }

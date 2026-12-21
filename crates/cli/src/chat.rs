@@ -6,6 +6,8 @@ use std::path::Path;
 use anyhow::{Context, Result, anyhow};
 use serde_json::Value;
 
+pub use crate::muse_chat::MuseState;
+
 pub struct Chat {
     tokenizer: tokenizers::Tokenizer,
     env: minijinja::Environment<'static>,
@@ -27,6 +29,9 @@ pub struct Chat {
     /// Mistral 5 (tekken.json, no tokenizer.json): prompts render through [`crate::mistral5_chat`], and decoded
     /// output is rewritten to the plain tags the server parses (see [`M5Chat::text`]).
     pub m5: Option<Box<M5Chat>>,
+    /// Muse Glimmer (`muse_glimmer`): prompts render from the request as sent ([`Chat::render_muse`]), and
+    /// output is rewritten to the plain tags the server parses (see [`crate::muse_chat`]).
+    pub muse: Option<Box<MuseChat>>,
     /// Encodings of `<|im_start|>`-delimited prompt segments (see [`Chat::encode`]) and their total
     /// text bytes.
     segments: std::sync::Mutex<(std::collections::HashMap<String, Vec<i32>>, usize)>,
@@ -52,6 +57,7 @@ impl Chat {
                 stop_tokens: vec![m5.eos as i32],
                 im_start: None,
                 m5: Some(Box::new(m5)),
+                muse: None,
                 segments: Default::default(),
             });
         }
@@ -96,9 +102,14 @@ impl Chat {
         let source = ["{%- generation -%}", "{%- endgeneration -%}", "{% generation %}", "{% endgeneration %}"]
             .iter()
             .fold(source, |s, tag| s.replace(tag, ""));
+        // Other spellings (Muse Glimmer's `{%- generation %}` .. `{%- endgeneration %}`): a block that always
+        // renders, with the tags' whitespace control kept.
+        let source = generation_blocks(&source);
         let mut env = minijinja::Environment::new();
         minijinja_contrib::add_to_environment(&mut env);
         env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
+        // transformers' strftime_now (the "Current date" line of Muse Glimmer's template).
+        env.add_function("strftime_now", |fmt: String| -> String { crate::muse_chat::strftime_now(&fmt) });
         env.add_function(
             "raise_exception",
             |msg: String| -> Result<String, minijinja::Error> {
@@ -146,6 +157,20 @@ impl Chat {
                 },
             );
         }
+        let muse = model_type.as_deref() == Some("muse_glimmer");
+        if muse {
+            // Python's json.dumps (", " and ": ", non-ASCII kept) over mappings in their key order.
+            env.add_filter(
+                "tojson",
+                |v: minijinja::Value, kwargs: minijinja::value::Kwargs| -> Result<minijinja::Value, minijinja::Error> {
+                    let _: Option<minijinja::Value> = kwargs.get("ensure_ascii")?;
+                    kwargs.assert_all_used()?;
+                    Ok(minijinja::Value::from_safe_string(crate::muse_chat::value_json(&v)?.dumps()))
+                },
+            );
+            env.set_trim_blocks(true);
+            env.set_lstrip_blocks(true);
+        }
         let nemotron = model_type.as_deref() == Some("nemotron_h");
         if nemotron {
             // transformers renders chat templates with trim_blocks and lstrip_blocks; the Nemotron-H template
@@ -171,6 +196,7 @@ impl Chat {
             }
         }
         let im_start = tokenizer.token_to_id("<|im_start|>").map(|i| i as i32);
+        let muse = if muse { Some(Box::new(MuseChat::new(&tokenizer, model_dir)?)) } else { None };
         let hy4 = tokenizer.token_to_id("<think:opensource>").is_some();
         let inkling = tokenizer.token_to_id("<|content_invoke_tool_json|>").is_some();
         Ok(Self {
@@ -183,8 +209,23 @@ impl Chat {
             stop_tokens,
             im_start,
             m5: None,
+            muse,
             segments: Default::default(),
         })
+    }
+
+    /// Muse Glimmer: the request as sent (`body`, key order kept) through the template, with the effort
+    /// (None: the template's default) and, thinking off, an empty closed reasoning message after the
+    /// generation prompt.
+    pub fn render_muse(&self, body: &crate::mistral5_chat::Json, effort: Option<&str>, thinking_off: bool) -> Result<String> {
+        let m = self.muse.as_ref().ok_or_else(|| anyhow!("not a Muse Glimmer checkpoint"))?;
+        let vars = crate::muse_chat::template_vars(body, effort, &m.bos)?;
+        let mut text = self.env.get_template("chat")?.render(crate::muse_chat::context(vars))?;
+        if thinking_off {
+            anyhow::ensure!(text.ends_with("<|start|>assistant"), "the template's prompt does not end with the generation prompt");
+            text.push_str(crate::muse_chat::THINKING_OFF);
+        }
+        Ok(text)
     }
 
     /// Renders `messages` (OpenAI-style JSON) with an open assistant turn.
@@ -330,6 +371,11 @@ impl Chat {
     }
 
     pub fn boundaries(&self, ids: &[i32]) -> Vec<usize> {
+        if let Some(m) = &self.muse {
+            // Muse Glimmer: after the last <|eot|> (the assistant turn starts there; thinking off adds an
+            // empty reasoning message the next request's history does not have).
+            return ids.iter().rposition(|&i| i == m.ids.eot).map(|p| p + 1).into_iter().collect();
+        }
         self.im_start
             .and_then(|t| ids.iter().rposition(|&i| i == t))
             .into_iter()
@@ -348,15 +394,15 @@ impl Chat {
     /// between two of them encodes independently of the rest; those segments' encodings are cached,
     /// and a conversation re-sent with a new turn (as agents do) only tokenizes its new messages.
     pub fn encode(&self, text: &str) -> Result<Vec<i32>> {
-        const MARK: &str = "<|im_start|>";
+        let mark = if self.muse.is_some() { "<|start|>" } else { "<|im_start|>" };
         if let Some(m) = &self.m5 {
             // Raw prompts: special tokens written as text are those tokens.
             return Ok(m.tok.encode_with_specials(text).into_iter().map(|i| i as i32).collect());
         }
-        if self.im_start.is_none() || text.len() < 4096 {
+        if (self.im_start.is_none() && self.muse.is_none()) || text.len() < 4096 {
             return self.encode_plain(text);
         }
-        let mut cuts: Vec<usize> = text.match_indices(MARK).map(|(i, _)| i).collect();
+        let mut cuts: Vec<usize> = text.match_indices(mark).map(|(i, _)| i).collect();
         if cuts.first() != Some(&0) {
             cuts.insert(0, 0);
         }
@@ -386,6 +432,12 @@ impl Chat {
         Ok(ids)
     }
 
+    /// The tokenizer's ids of `text` (no segment cache).
+    #[cfg(test)]
+    pub(crate) fn tokenizer_ids(&self, text: &str) -> Vec<i32> {
+        self.encode_plain(text).unwrap()
+    }
+
     fn encode_plain(&self, text: &str) -> Result<Vec<i32>> {
         let enc = self
             .tokenizer
@@ -397,6 +449,9 @@ impl Chat {
     pub fn decode(&self, ids: &[i32], skip_special: bool) -> Result<String> {
         if let Some(m) = &self.m5 {
             return if skip_special { m.text(ids, &mut false) } else { m.tok.decode(&ids.iter().map(|&i| i as u32).collect::<Vec<_>>(), true) };
+        }
+        if skip_special && self.muse.is_some() {
+            return self.muse_text(ids, &mut MuseState::default());
         }
         let ids: Vec<u32> = ids.iter().map(|&i| i as u32).collect();
         if self.inkling {
@@ -457,6 +512,25 @@ impl Chat {
         Ok(out)
     }
 
+    /// Muse Glimmer output from `state` on, as text with plain tags (see [`crate::muse_chat`]); `state`
+    /// advances to the end of `ids`.
+    pub fn muse_text(&self, ids: &[i32], state: &mut MuseState) -> Result<String> {
+        let m = self.muse.as_ref().ok_or_else(|| anyhow!("not a Muse Glimmer checkpoint"))?;
+        crate::muse_chat::output_text(ids, &m.ids, state, &|id| m.special(id), &|run| {
+            self.tokenizer.decode(run, false).map_err(|e| anyhow!("detokenize: {e}"))
+        })
+    }
+
+    /// Where the first tool call of an output starts (rewinding there drops it whole).
+    pub fn tool_call_start(&self, ids: &[i32], tool_call_token: Option<i32>) -> Option<usize> {
+        match &self.muse {
+            Some(m) => crate::muse_chat::tool_call_start(ids, &m.ids, &|id| m.special(id), &|run| {
+                self.tokenizer.decode(run, false).map_err(|e| anyhow!("detokenize: {e}"))
+            }),
+            None => ids.iter().position(|&t| Some(t) == tool_call_token),
+        }
+    }
+
     /// Whether a rendered prompt ends inside an open reasoning block.
     pub fn opens_thinking(&self, text: &str) -> bool {
         text.ends_with("<think>\n")
@@ -480,6 +554,53 @@ pub fn nemotron_vars(enable_thinking: Option<bool>, reasoning_effort: Option<&st
         v.insert("truncate_history_thinking".into(), Value::Bool(true));
     }
     v
+}
+
+/// `source` with each remaining `{% generation %}` .. `{% endgeneration %}` tag (any whitespace control)
+/// as `{% if true %}` .. `{% endif %}` with the same whitespace control: transformers renders the block's
+/// body (the tags only mark the assistant's tokens for training masks).
+fn generation_blocks(source: &str) -> String {
+    let re = regex::Regex::new(r"\{%(-?)\s*(end)?generation\s*(-?)%\}").expect("pattern");
+    re.replace_all(source, |c: &regex::Captures| {
+        let body = if c.get(2).is_some() { "endif" } else { "if true" };
+        format!("{{%{} {body} {}%}}", &c[1], &c[3])
+    })
+    .into_owned()
+}
+
+/// Muse Glimmer's control-token ids, BOS text and special tokens.
+pub struct MuseChat {
+    pub ids: crate::muse_chat::Ids,
+    pub bos: String,
+    special: std::collections::HashSet<i32>,
+}
+
+impl MuseChat {
+    fn new(tok: &tokenizers::Tokenizer, model_dir: &Path) -> Result<Self> {
+        let id = |t: &str| tok.token_to_id(t).map(|i| i as i32).ok_or_else(|| anyhow!("tokenizer has no {t}"));
+        let ids = crate::muse_chat::Ids {
+            start: id("<|start|>")?,
+            message: id("<|message|>")?,
+            eom: id("<|eom|>")?,
+            eot: id("<|eot|>")?,
+            end: id("<|end_of_text|>")?,
+        };
+        let cfg: Value = std::fs::read(model_dir.join("tokenizer_config.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or(Value::Null);
+        let bos = match &cfg["bos_token"] {
+            Value::String(s) => s.clone(),
+            v => v["content"].as_str().unwrap_or("<|begin_of_text|>").to_string(),
+        };
+        let special = tok.get_added_tokens_decoder().iter().filter(|(_, t)| t.special).map(|(&i, _)| i as i32).collect();
+        Ok(Self { ids, bos, special })
+    }
+
+    /// Whether `id` is a special token (decoded output skips it; the control tokens frame messages).
+    pub fn special(&self, id: i32) -> bool {
+        self.special.contains(&id)
+    }
 }
 
 /// Hy4-flash output with its tags in the plain spelling the server parses: `<think>`, `<tool_call>`,
@@ -646,6 +767,8 @@ pub struct TextStream {
     ink: InkState,
     /// Mistral 5: whether `prefix` is inside a tool call.
     m5_call: bool,
+    /// Muse Glimmer: the output's state at `prefix`.
+    muse: MuseState,
 }
 
 impl TextStream {
@@ -660,12 +783,17 @@ impl TextStream {
         if let Some(m) = &chat.m5 {
             m.text(&ids[..prefix], &mut m5_call)?;
         }
+        let mut muse = MuseState::default();
+        if chat.muse.is_some() {
+            chat.muse_text(&ids[..prefix], &mut muse)?;
+        }
         Ok(Self {
             ids: ids.to_vec(),
             prefix,
             read: ids.len(),
             ink,
             m5_call,
+            muse,
         })
     }
 
@@ -678,7 +806,11 @@ impl TextStream {
         self.ids.push(id);
         let mut at_read = self.ink;
         let mut call_at_read = self.m5_call;
-        let (shown, text) = if let Some(m) = &chat.m5 {
+        let mut muse_at_read = self.muse.clone();
+        let (shown, text) = if chat.muse.is_some() {
+            let shown = chat.muse_text(&self.ids[self.prefix..self.read], &mut muse_at_read)?;
+            (shown, chat.muse_text(&self.ids[self.prefix..], &mut self.muse.clone())?)
+        } else if let Some(m) = &chat.m5 {
             let shown = m.text(&self.ids[self.prefix..self.read], &mut call_at_read)?;
             (shown, m.text(&self.ids[self.prefix..], &mut self.m5_call.clone())?)
         } else if chat.inkling {
@@ -701,6 +833,7 @@ impl TextStream {
         self.read = self.ids.len();
         self.ink = at_read;
         self.m5_call = call_at_read;
+        self.muse = muse_at_read;
         Ok(text[shown.len()..].to_string())
     }
 }

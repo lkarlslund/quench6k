@@ -537,8 +537,9 @@ token ID, including the first draft's scores with `--mtp`.
 ### Muse Glimmer 1.5 (text, in development)
 
 Meta's Muse Glimmer 1.5 30B (`MuseGlimmerForConditionalGeneration`) loads from the ModelOpt MIXED_PRECISION
-NVFP4 package (`Muse-Glimmer-1.5-30B-NVFP4`): the text model and image input so far ([below](#muse-glimmer-15-images)),
-no video, drafter, server or chat template. The text model: 52 blocks with sandwich norms (gain 1 + w; the two post-norms with eps 1e-8), 32
+NVFP4 package (`Muse-Glimmer-1.5-30B-NVFP4`): the text model with image input
+([below](#muse-glimmer-15-images)) and its chat format in the server so far; no video or drafter, and the server
+is text only. The text model: 52 blocks with sandwich norms (gain 1 + w; the two post-norms with eps 1e-8), 32
 query and 2 key/value heads of 128 with weightless per-head q/k norms (queries times 3.87) and a sigmoid output
 gate, NeoX RoPE (base 5e5) and a 2048-position sliding window on 39 layers and full causal attention without
 positional encoding on the global layers 3, 7, ..., 51, a SwiGLU MLP of 19968, embedding rows normalized
@@ -551,19 +552,41 @@ take BF16 activations (W4A16). The MLP's activations are chosen by `--mlp` or `Q
 
 | `--mlp` | MLP activations |
 |---|---|
-| `static` (default for now) | NVFP4 with the package's calibrated `input_scale` (block scale = amax x (1/6) / input_scale in E4M3, round to nearest even; as vLLM serves it) |
+| `static` (default) | NVFP4 with the package's calibrated `input_scale` (block scale = amax x (1/6) / input_scale in E4M3, round to nearest even; as vLLM serves it) |
 | `dynamic` | NVFP4 with a scale per token (global scale amax / 2688, the rule of the quantization-aware training) |
 | `bf16` | BF16 (W4A16) |
 
 Against an independent FP32 reference of the same weights without activation quantization, over 17 text
 fixtures (6,765 teacher-forced completion positions, top-32 KL): `bf16` 2.5e-5 (7 top-1 differences), `static`
-1.4e-2 (237), `dynamic` 1.4e-2 (235); vLLM serving the package 1.4e-2 (216). The default is not settled yet.
+1.4e-2 (237), `dynamic` 1.4e-2 (235); vLLM serving the package 1.4e-2 (216).
 Residual lanes, norms, the SwiGLU
 product and logits are FP32 (vLLM keeps the residual, the embedding and the logits in BF16). Keys and values are
 cached in BF16: the sliding layers in rings of window + step positions, the global layers for the whole
 sequence (13 KiB per position). Each GEMM output is one FP32 accumulator over the inputs in ascending order and
-attention folds its tiles in fixed groups of absolute positions, so a row's bits do not depend on the step size
-or on the other rows of a step (`crates/cuda/tests/muse.rs`).
+attention folds its 64-key tiles in fixed groups of 1024 absolute positions, so a row's bits do not depend on the
+step size or on the other rows of a step (`crates/cuda/tests/muse.rs`).
+
+The engine (`crates/engine/src/muse/forward.rs`) keeps one `State` per sequence (its position, token history,
+sliding-layer rings and the global layers' growable caches) and one `Workspace` per engine. `Model::forward`
+runs a step of one sequence (any number of tokens, in prefill chunks of the workspace's size; negative token
+ids are image rows filled by the state's `ImageRows` hook); `Model::step` runs 1 to 16 tokens of each of several
+sequences as one batch (decode and draft verification). `State::truncate` drops rejected positions, and
+`snapshot` / `rewind` reuse a prefix after the rings have wrapped (a ring keeps the last window plus 80
+positions; snapshots copy the rings at a prompt's end). `quench6k muse batch-check` checks that greedy decoding
+alone and batched, verification steps of up to 16 rows with random rejections, the chunked prefill of the same
+tokens, and a rewind to a snapshot give the same logits bit for bit; `muse bench` measures prefill and decode.
+
+Kernels by step size, every one with the bits of the others: steps of up to 16 rows take GEMV kernels that run
+the tile GEMMs' MMA chains, an attention split over the key groups with an ordered fold, and run as CUDA graphs
+with programmatic dependent launch (keyed by row count and the global layers' group count); steps of 1024 rows
+or more decode the W4A16 weights to BF16 (exact) and run a BF16 GEMM with the same chain. The residual adds
+are fused with the next norm and its quantizer, and the gate/up GEMM computes SwiGLU (and the static quantizer
+of the down projection's input) in its epilogue. Switches, each giving the same bits: `QUENCH6K_MUSE_GEMV=0`,
+`QUENCH6K_MUSE_DECODE_ATTN=0`, `QUENCH6K_MUSE_GRAPHS=0`, `QUENCH6K_MUSE_DEQUANT=0`, `QUENCH6K_MUSE_GLU=0`,
+`QUENCH6K_MUSE_ATT_ROWS=4` (prefill attention rows per CTA); `QUENCH6K_MUSE_PROF=1` times each op of eager
+steps (`muse bench --prof`). `QUENCH6K_MUSE_SWA_GROUP=256` folds the sliding layers in groups of 256 positions
+(faster decode beyond the window, different bits: it passes the `ref` gate in the 4-bit modes and the `a16`
+gate in aggregate, but not on every fixture).
 
 `quench6k muse plan --model DIR [--drafter DIR]` checks every tensor's stored format against the quantization
 config (per-layer algorithms, MXFP8 with `weight_scale_inv`) and prints the memory by part; `check-weights`
@@ -573,12 +596,44 @@ greedily from token ids or a fixture's prompt; `score` writes teacher-forced dis
 (oracle.distributions/1; `--repeat N` checks that repeated runs are bit-identical; `--dump DIR` writes the
 residual after each block).
 
+#### Muse Glimmer in the server
+
+`quench6k serve --model DIR` serves the package in the slot scheduler (`crates/cli/src/serve/muse.rs`): each
+slot's sequence has its own growable state (global caches mapped as it grows, sliding rings of window + 16 + 64
+positions, ring snapshots at the two latest prompt ends), so a conversation's next turn reuses its cached
+prefix; the decoding sequences step together (`Model::step`, each sequence's bits as alone) with prompt-lookup
+drafts until the DFlash2 drafter is in. Requests without sampling settings use the checkpoint's
+generation config (temperature 1, top_p 0.95, top_k 64). Image and video parts are refused for now.
+
+Prompts are rendered by the checkpoint's own `chat_template.jinja` over the request as sent, keys in their
+order (`crates/cli/src/muse_chat.rs`): `{%- generation %}` blocks kept as plain blocks, `strftime_now` for the
+"Current date" line, `tojson` as Python's `json.dumps`, and trim/lstrip blocks as transformers renders it.
+`reasoning_effort` (or `chat_template_kwargs.reasoning_effort`) is `low`, `medium`, `high` or `xhigh` (the
+template's default, "Reasoning strength" 8, 32, 256 and 512); `max` is `xhigh`; `none`, `minimal`, `off` and
+thinking turned off (`enable_thinking: false`, Anthropic `thinking.type: disabled`) close an empty `self` message
+and let the reply start at the next message. Generation stops at `<|end_of_text|>` and `<|eot|>`; `<|eom|>` ends
+one message of a reply.
+
+A reply is a run of messages `assistant to=RECIPIENT<|message|>BODY<|eom|>`: `self` is reasoning, `user` and
+`commentary` are content, any other recipient is a tool call whose body is ATEM XML
+(`<atem:function_calls><atem:invoke name=...><atem:parameter name=...>value</atem:parameter>...`); consecutive
+tool messages are parallel calls. Parameter values are typed by the tool's declared schema: a string parameter
+keeps its text, others parse as JSON (an unparsable value stays a string). A recipient `f.f`, or `f.x` when no
+tool is named `f.*`, is the tool `f`. Streams hold back a header's text until it is known, so no markup reaches
+the client; the server rewinds a malformed call to its header and retries as for other models. Against the
+transformers renders (`out/muse/oracle/renders.json`: 40 renders and 3 errors) and vLLM's prompts and parsed
+replies for the oracle's chat fixtures, rendering is token-identical and the parsed reasoning, content and tool
+calls are equal (`QUENCH6K_TEST_MUSE`, `QUENCH6K_TEST_MUSE_FIXTURES`, `QUENCH6K_TEST_MUSE_ORACLE` and
+`QUENCH6K_TEST_MUSE_CHAT` point the tests at them).
+
 ### Muse Glimmer 1.5 images
 
 `muse generate` and `muse score` take images with `--image FILE ...` (or the files a fixture's `request.json`
 names): the prompt holds one `<|patch|>` per image, which expands to `<|image_start|>`, one `<|patch|>` (token
 200092) per image row and `<|image_end|>`; prompts already expanded are checked against the images' grids.
-The image rows replace the embedding rows of those tokens; the rest of the text model is unchanged. Video is not
+The image rows replace the embedding rows of those tokens; the rest of the text model is unchanged. The
+vision module's `ImageRows` is the text engine's image hook: a step's token id -1 - k takes image row k (a
+splice after the embedding), and steps with image rows run without CUDA graphs. Video is not
 supported yet.
 
 Preprocessing reproduces the reference processor's arrays bit for bit: the image is decoded to 8-bit RGB, its

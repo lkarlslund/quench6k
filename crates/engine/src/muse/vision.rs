@@ -628,7 +628,7 @@ impl Layout {
 
 /// Image rows placed at a sequence's `<|patch|>` tokens in order: the k-th `<|patch|>` of the sequence takes row
 /// k. [`ImageRows::tokens`] gives a step's token ids with the image tokens replaced by -1 - row, which the text
-/// forward reads as "row of the image rows" (see `Model::forward_images`).
+/// forward reads as "row of the image rows" (this type is the text engine's [`super::forward::ImageRows`] hook).
 pub struct ImageRows {
     pub emb: Embeddings,
     /// Sequence positions of the `<|patch|>` tokens, ascending.
@@ -646,6 +646,18 @@ impl ImageRows {
     /// The ids of the step at positions pos..pos + t: image tokens as -1 - row.
     pub fn tokens(&self, step: &[i32], pos: usize) -> Vec<i32> {
         step_ids(&self.positions, step, pos)
+    }
+}
+
+/// The engine's image hook: step token ids -1 - k take row k of the sequence's image rows ([`ImageRows::tokens`]).
+impl super::forward::ImageRows for ImageRows {
+    fn fill(&self, s: &Stream, _pos0: usize, tokens: &[i32], ids: u64, h: u64) -> Result<()> {
+        ensure!(
+            tokens.iter().all(|&x| x >= 0 || ((-1 - x) as usize) < self.emb.rows),
+            "image row past the sequence's {} image rows",
+            self.emb.rows
+        );
+        v::splice(s, h, tokens.len(), D, ids, self.emb.addr())
     }
 }
 

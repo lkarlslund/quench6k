@@ -131,6 +131,7 @@ pub mod ffi {
         ) -> Error;
         pub fn quench6k_muse_rope_table(
             pos0: c_int,
+            rpos: *const i32,
             rows: c_int,
             theta: f64,
             out: *mut f32,
@@ -141,12 +142,139 @@ pub mod ffi {
             ld: c_int,
             rows: c_int,
             pos0: c_int,
+            rpos: *const i32,
+            rseq: *const i32,
+            caches: *const u64,
+            cache: *mut c_void,
+            ring: c_int,
+            kv_step: *mut c_void,
             rope: *const f32,
             eps: f32,
             q_scale: f32,
             q: *mut c_void,
-            cache: *mut c_void,
+            st: Stream,
+        ) -> Error;
+        pub fn quench6k_muse_ring_store(
+            kv_step: *const c_void,
+            rows: c_int,
+            pos0: c_int,
             ring: c_int,
+            cache: *mut c_void,
+            st: Stream,
+        ) -> Error;
+        pub fn quench6k_muse_attn_part_bytes(rows: c_int, gmax: c_int) -> usize;
+        pub fn quench6k_muse_attn_groups(window: c_int, max_pos: c_int) -> c_int;
+        pub fn quench6k_muse_attn_decode(
+            q: *const c_void,
+            gate: *const f32,
+            ldg: c_int,
+            rows: c_int,
+            rpos: *const i32,
+            rseq: *const i32,
+            caches: *const u64,
+            ring: c_int,
+            window: c_int,
+            gmax: c_int,
+            part: *mut c_void,
+            out: *mut c_void,
+            st: Stream,
+        ) -> Error;
+        pub fn quench6k_muse_w4a16_gemv(
+            a: *const c_void,
+            lda: c_int,
+            w: *const c_void,
+            ws: *const c_void,
+            ws2: f32,
+            y: *mut f32,
+            ldy: c_int,
+            m: c_int,
+            n: c_int,
+            k: c_int,
+            cfg: c_int,
+            st: Stream,
+        ) -> Error;
+        pub fn quench6k_muse_w4a4_glu(
+            a: *const c_void,
+            a_s: *const c_void,
+            alpha: *const f32,
+            w: *const c_void,
+            ws: *const c_void,
+            ws2: f32,
+            m: c_int,
+            n: c_int,
+            k: c_int,
+            s_out: f32,
+            codes: *mut c_void,
+            scales: *mut c_void,
+            alpha_out: *mut f32,
+            cfg: c_int,
+            st: Stream,
+        ) -> Error;
+        pub fn quench6k_muse_nvfp4_to_bf16(
+            w: *const c_void,
+            ws: *const c_void,
+            n: c_int,
+            k: c_int,
+            glu: c_int,
+            out: *mut c_void,
+            st: Stream,
+        ) -> Error;
+        pub fn quench6k_muse_bf16_glu(
+            a: *const c_void,
+            lda: c_int,
+            wb: *const c_void,
+            ws2: f32,
+            out: *mut c_void,
+            ldo: c_int,
+            m: c_int,
+            n: c_int,
+            k: c_int,
+            st: Stream,
+        ) -> Error;
+        pub fn quench6k_muse_bf16_gemm(
+            a: *const c_void,
+            lda: c_int,
+            wb: *const c_void,
+            ws2: f32,
+            y: *mut f32,
+            ldy: c_int,
+            m: c_int,
+            n: c_int,
+            k: c_int,
+            cfg: c_int,
+            st: Stream,
+        ) -> Error;
+        pub fn quench6k_muse_norm_fused(
+            h: *mut f32,
+            y: *const f32,
+            ldy: c_int,
+            post_gain: *const f32,
+            post_eps: f32,
+            gain: *const f32,
+            eps: f32,
+            rows: c_int,
+            n: c_int,
+            out: *mut c_void,
+            ldo: c_int,
+            s_in: f32,
+            codes: *mut c_void,
+            scales: *mut c_void,
+            alpha: *mut f32,
+            st: Stream,
+        ) -> Error;
+        pub fn quench6k_muse_w4a4_gemv(
+            a: *const c_void,
+            a_s: *const c_void,
+            alpha: *const f32,
+            w: *const c_void,
+            ws: *const c_void,
+            ws2: f32,
+            y: *mut f32,
+            ldy: c_int,
+            m: c_int,
+            n: c_int,
+            k: c_int,
+            cfg: c_int,
             st: Stream,
         ) -> Error;
         pub fn quench6k_muse_attention(
@@ -158,6 +286,7 @@ pub mod ffi {
             cache: *const c_void,
             ring: c_int,
             window: c_int,
+            kv_step: *const c_void,
             out: *mut c_void,
             st: Stream,
         ) -> Error;
@@ -363,6 +492,45 @@ pub fn w4a4(
     )
 }
 
+/// The gate/up W4A4 GEMM (`w` = [gate; up], 2 ff rows) with SwiGLU and the static quantizer (`s_out`) fused into
+/// its epilogue: the down projection's input codes [m, ff/2], scales [m, ff/16] and alpha [m] (= `s_out`), the
+/// bits of [`w4a4`] + [`swiglu`] + [`quantize`]. The outputs must not alias the inputs.
+#[allow(clippy::too_many_arguments)]
+pub fn w4a4_glu(
+    s: &Stream,
+    a: u64,
+    a_s: u64,
+    alpha: u64,
+    w: &Nvfp4,
+    m: usize,
+    s_out: f32,
+    codes: u64,
+    scales: u64,
+    alpha_out: u64,
+    cfg: i32,
+) -> Result<()> {
+    go!(
+        "muse_w4a4_glu",
+        ffi::quench6k_muse_w4a4_glu(
+            p(a),
+            p(a_s),
+            f(alpha),
+            p(w.codes),
+            p(w.scales),
+            w.ws2,
+            n(m),
+            n(w.n),
+            n(w.k),
+            s_out,
+            pm(codes),
+            pm(scales),
+            fm(alpha_out),
+            cfg,
+            s.raw()
+        )
+    )
+}
+
 /// act [rows, ff] = silu(gu[:, ..ff]) * gu[:, ff..] (FP32) -> FP32 `out_f` and / or BF16 `out`.
 pub fn swiglu(s: &Stream, gu: u64, rows: usize, ff: usize, out_f: u64, out: u64) -> Result<()> {
     go!(
@@ -389,10 +557,46 @@ pub fn softcap(
 
 /// (cos, sin) FP32 pairs [rows, ROPE_HALF] of positions pos0 .. pos0 + rows at base `theta` (computed in FP64).
 pub fn rope_table(s: &Stream, pos0: usize, rows: usize, theta: f64, out: u64) -> Result<()> {
+    rope_table_at(s, pos0, 0, rows, theta, out)
+}
+
+/// The RoPE table of rows at positions rpos[r] (device I32 [rows]; 0: pos0 + r).
+pub fn rope_table_at(
+    s: &Stream,
+    pos0: usize,
+    rpos: u64,
+    rows: usize,
+    theta: f64,
+    out: u64,
+) -> Result<()> {
     go!(
         "muse_rope_table",
-        ffi::quench6k_muse_rope_table(n(pos0), n(rows), theta, fm(out), s.raw())
+        ffi::quench6k_muse_rope_table(
+            n(pos0),
+            rpos as *const i32,
+            n(rows),
+            theta,
+            fm(out),
+            s.raw()
+        )
     )
+}
+
+/// Where a step's rows are and where their keys and values go ([`attn_prep_map`]).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RowMap {
+    /// Row r is at position rpos[r] (device I32 [rows]) or, with rpos 0, at pos0 + r.
+    pub pos0: usize,
+    pub rpos: u64,
+    /// Row r belongs to sequence rseq[r] (device I32 [rows]; 0: sequence 0) whose cache is caches[seq] (device U64
+    /// table; 0: `cache` for every row).
+    pub rseq: u64,
+    pub caches: u64,
+    pub cache: u64,
+    /// Ring slots of the cache (slot = position mod ring); 0: linear (slot = position).
+    pub ring: usize,
+    /// Keys and values to row r of this BF16 buffer [rows, KV_ROW] instead of the caches (0: the caches).
+    pub kv_step: u64,
 }
 
 /// From the fused projection rows `qkvg` [rows, ld] FP32: per-head weightless RMSNorm, queries times `q_scale`,
@@ -411,27 +615,68 @@ pub fn attn_prep(
     cache: u64,
     ring: usize,
 ) -> Result<()> {
+    let map = RowMap {
+        pos0,
+        cache,
+        ring,
+        ..Default::default()
+    };
+    attn_prep_map(s, qkvg, ld, rows, &map, rope, eps, q_scale, q)
+}
+
+/// [`attn_prep`] with the rows placed by `map`.
+pub fn attn_prep_map(
+    s: &Stream,
+    qkvg: u64,
+    ld: usize,
+    rows: usize,
+    map: &RowMap,
+    rope: u64,
+    eps: f32,
+    q_scale: f32,
+    q: u64,
+) -> Result<()> {
     go!(
         "muse_attn_prep",
         ffi::quench6k_muse_attn_prep(
             f(qkvg),
             n(ld),
             n(rows),
-            n(pos0),
+            n(map.pos0),
+            map.rpos as *const i32,
+            map.rseq as *const i32,
+            map.caches as *const u64,
+            pm(map.cache),
+            n(map.ring),
+            pm(map.kv_step),
             f(rope),
             eps,
             q_scale,
             pm(q),
-            pm(cache),
-            n(ring),
             s.raw()
         )
     )
 }
 
+/// Rows [max(0, rows - ring), rows) of a step's keys and values `kv_step` (positions pos0 + r) into the ring.
+pub fn ring_store(
+    s: &Stream,
+    kv_step: u64,
+    rows: usize,
+    pos0: usize,
+    ring: usize,
+    cache: u64,
+) -> Result<()> {
+    go!(
+        "muse_ring_store",
+        ffi::quench6k_muse_ring_store(p(kv_step), n(rows), n(pos0), n(ring), pm(cache), s.raw())
+    )
+}
+
 /// Causal attention of rows at positions pos0 .. pos0 + rows over `cache` (ring / linear as in [`attn_prep`]),
 /// each query seeing the `window` keys up to itself (0: all); out [rows, QW] = bf16(o * sigmoid(gate)), gate FP32
-/// [rows, QW] (row stride ldg).
+/// [rows, QW] (row stride ldg). With `kv_step`, keys at positions >= pos0 are row (position - pos0) of that
+/// buffer (a big step's own keys; the earlier ones in the ring).
 pub fn attention(
     s: &Stream,
     q: u64,
@@ -442,6 +687,7 @@ pub fn attention(
     cache: u64,
     ring: usize,
     window: usize,
+    kv_step: u64,
     out: u64,
 ) -> Result<()> {
     go!(
@@ -455,6 +701,7 @@ pub fn attention(
             p(cache),
             n(ring),
             n(window),
+            p(kv_step),
             pm(out),
             s.raw()
         )
@@ -657,4 +904,255 @@ pub mod reference {
             .map(|d| p.iter().zip(vals).map(|(w, v)| w * v[d]).sum::<f64>() / l)
             .collect()
     }
+}
+
+/// Bytes of [`attn_decode`]'s partials for `rows` rows of up to `gmax` key groups.
+pub fn attn_part_bytes(rows: usize, gmax: usize) -> usize {
+    unsafe { ffi::quench6k_muse_attn_part_bytes(n(rows), n(gmax)) }
+}
+
+/// Key groups of one row at most: the window's (window > 0), else those of positions up to `max_pos`.
+pub fn attn_groups(window: usize, max_pos: usize) -> usize {
+    unsafe { ffi::quench6k_muse_attn_groups(n(window), n(max_pos)) as usize }
+}
+
+/// [`attention`] for rows placed anywhere (`map`'s positions, sequences and caches; their keys already in the
+/// caches), split over (row, KV head, key group) and folded per row in order: the same bits as [`attention`].
+/// `gmax` >= [`attn_groups`] of the rows; `part` holds [`attn_part_bytes`].
+pub fn attn_decode(
+    s: &Stream,
+    q: u64,
+    gate: u64,
+    ldg: usize,
+    rows: usize,
+    map: &RowMap,
+    window: usize,
+    gmax: usize,
+    part: u64,
+    out: u64,
+) -> Result<()> {
+    assert!(
+        map.rpos != 0 && map.caches != 0 && map.kv_step == 0,
+        "attn_decode reads positions and caches from the device"
+    );
+    go!(
+        "muse_attn_decode",
+        ffi::quench6k_muse_attn_decode(
+            p(q),
+            f(gate),
+            n(ldg),
+            n(rows),
+            map.rpos as *const i32,
+            map.rseq as *const i32,
+            map.caches as *const u64,
+            n(map.ring),
+            n(window),
+            n(gmax),
+            pm(part),
+            pm(out),
+            s.raw()
+        )
+    )
+}
+
+/// [`w4a16`] for up to 16 rows on the GEMV kernels (the same bits); `cfg` 0: automatic, else a variant (benches).
+pub fn w4a16_gemv(
+    s: &Stream,
+    a: u64,
+    lda: usize,
+    w: &Nvfp4,
+    y: u64,
+    ldy: usize,
+    m: usize,
+    cfg: i32,
+) -> Result<()> {
+    go!(
+        "muse_w4a16_gemv",
+        ffi::quench6k_muse_w4a16_gemv(
+            p(a),
+            n(lda),
+            p(w.codes),
+            p(w.scales),
+            w.ws2,
+            fm(y),
+            n(ldy),
+            n(m),
+            n(w.n),
+            n(w.k),
+            cfg,
+            s.raw()
+        )
+    )
+}
+
+/// [`w4a4`] for up to 16 rows on the GEMV kernels (the same bits); `cfg` 0: automatic, else a variant (benches).
+pub fn w4a4_gemv(
+    s: &Stream,
+    codes: u64,
+    scales: u64,
+    alpha: u64,
+    w: &Nvfp4,
+    y: u64,
+    ldy: usize,
+    m: usize,
+    cfg: i32,
+) -> Result<()> {
+    go!(
+        "muse_w4a4_gemv",
+        ffi::quench6k_muse_w4a4_gemv(
+            p(codes),
+            p(scales),
+            f(alpha),
+            p(w.codes),
+            p(w.scales),
+            w.ws2,
+            fm(y),
+            n(ldy),
+            n(m),
+            n(w.n),
+            n(w.k),
+            cfg,
+            s.raw()
+        )
+    )
+}
+
+/// The NVFP4 matrix decoded to BF16 [n, k] at `out` (exact; the values the W4A16 kernels use).
+/// `glu`: the rows of [gate; up] in the GLU order of [`bf16_glu`].
+pub fn nvfp4_to_bf16(s: &Stream, w: &Nvfp4, glu: bool, out: u64) -> Result<()> {
+    go!(
+        "muse_nvfp4_to_bf16",
+        ffi::quench6k_muse_nvfp4_to_bf16(
+            p(w.codes),
+            p(w.scales),
+            n(w.n),
+            n(w.k),
+            glu as c_int,
+            pm(out),
+            s.raw()
+        )
+    )
+}
+
+/// The gate/up projection ([gate; up] `w`, decoded by [`nvfp4_to_bf16`] with `glu` at `wb`) with SwiGLU fused:
+/// BF16 act [m, n / 2] at `out` (row stride `ldo`), the bits of [`w4a16`] + [`swiglu`]'s BF16 output.
+#[allow(clippy::too_many_arguments)]
+pub fn bf16_glu(
+    s: &Stream,
+    a: u64,
+    lda: usize,
+    w: &Nvfp4,
+    wb: u64,
+    out: u64,
+    ldo: usize,
+    m: usize,
+) -> Result<()> {
+    go!(
+        "muse_bf16_glu",
+        ffi::quench6k_muse_bf16_glu(
+            p(a),
+            n(lda),
+            p(wb),
+            w.ws2,
+            pm(out),
+            n(ldo),
+            n(m),
+            n(w.n),
+            n(w.k),
+            s.raw()
+        )
+    )
+}
+
+/// [`w4a16`] with the weights decoded to BF16 first ([`nvfp4_to_bf16`] of `w` at `wb`): the same bits, faster for
+/// many rows. `cfg` 0: automatic, else a tile variant (benches).
+#[allow(clippy::too_many_arguments)]
+pub fn bf16_gemm(
+    s: &Stream,
+    a: u64,
+    lda: usize,
+    w: &Nvfp4,
+    wb: u64,
+    y: u64,
+    ldy: usize,
+    m: usize,
+    cfg: i32,
+) -> Result<()> {
+    go!(
+        "muse_bf16_gemm",
+        ffi::quench6k_muse_bf16_gemm(
+            p(a),
+            n(lda),
+            p(wb),
+            w.ws2,
+            fm(y),
+            n(ldy),
+            n(m),
+            n(w.n),
+            n(w.k),
+            cfg,
+            s.raw()
+        )
+    )
+}
+
+/// Where [`norm_fused`] puts the normed rows.
+#[derive(Clone, Copy, Debug)]
+pub enum NormOut {
+    /// BF16 [rows, n] with row stride `ld`.
+    Bf16 { out: u64, ld: usize },
+    /// NVFP4 like [`quantize`] (`s_in` > 0 static, 0 dynamic): codes [rows, n/2], scales [rows, n/16], alpha [rows].
+    Codes {
+        codes: u64,
+        scales: u64,
+        alpha: u64,
+        s_in: f32,
+    },
+}
+
+/// The residual add of a sandwich norm (`add` = (y, ldy, post_gain, post_eps): h += norm(y) * post_gain, as
+/// [`norm_add`]), then the RMS norm of h [rows, n] with `gain` into `out`: the bits of [`norm_add`] + [`rmsnorm`]
+/// (+ [`quantize`]).
+#[allow(clippy::too_many_arguments)]
+pub fn norm_fused(
+    s: &Stream,
+    h: u64,
+    add: Option<(u64, usize, u64, f32)>,
+    gain: u64,
+    eps: f32,
+    rows: usize,
+    cols: usize,
+    out: NormOut,
+) -> Result<()> {
+    let (y, ldy, pg, pe) = add.unwrap_or((0, 0, 0, 0.0));
+    let (o, ldo, s_in, codes, scales, alpha) = match out {
+        NormOut::Bf16 { out, ld } => (out, ld, 0.0, 0, 0, 0),
+        NormOut::Codes {
+            codes,
+            scales,
+            alpha,
+            s_in,
+        } => (0, 0, s_in, codes, scales, alpha),
+    };
+    go!(
+        "muse_norm_fused",
+        ffi::quench6k_muse_norm_fused(
+            fm(h),
+            f(y),
+            n(ldy),
+            f(pg),
+            pe,
+            f(gain),
+            eps,
+            n(rows),
+            n(cols),
+            pm(o),
+            n(ldo),
+            s_in,
+            pm(codes),
+            pm(scales),
+            fm(alpha),
+            s.raw()
+        )
+    )
 }
