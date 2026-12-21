@@ -517,28 +517,27 @@ pub fn run(opts: ServeOptions) -> Result<()> {
     let mistral5 = chat.m5.is_some();
     let m5_eos = chat.stop_tokens.clone();
     let muse = chat.muse.is_some();
-    // Flint, Hy4-flash, Inkling 2, Nemotron-H and Mistral 5 run in the slot scheduler (serve/slots.rs) over
-    // their own engines, without the session's features (steering, adapters, edits, stored contexts; vision
-    // and abliteration edits as adapters only for Mistral 5; Muse Glimmer is text only so far: image parts are
-    // refused in serve/muse.rs).
+    // Flint, Hy4-flash, Inkling 2, Nemotron-H, Mistral 5 and Muse Glimmer run in the slot scheduler
+    // (serve/slots.rs) over their own engines, without the session's features (steering, adapters, edits,
+    // stored contexts; vision and abliteration edit files as adapters only for Mistral 5 and Muse Glimmer).
     let flint = quench6k_engine::flint::FlintModel::is_flint(&opts.model) || hy4 || inkling || nemotron || mistral5 || muse;
     anyhow::ensure!(
         !(flint && steering),
         "steering packs are not supported for this model"
     );
     anyhow::ensure!(
-        !(flint && !mistral5 && steer.adapter.is_some()),
+        !flint || mistral5 || muse || steer.adapter.is_none(),
         "adapters are not supported for this model"
     );
-    if let (true, Some(a)) = (mistral5, &steer.adapter) {
+    if let (true, Some(a)) = (mistral5 || muse, &steer.adapter) {
         anyhow::ensure!(
             quench6k_engine::adapter::edit_file(a).is_some(),
-            "{}: Mistral 5 takes an abliteration edit file (or a directory with {}) as its adapter",
+            "{}: this model takes an abliteration edit file (or a directory with {}) as its adapter",
             a.display(),
             quench6k_engine::adapter::EDIT_FILE
         );
     }
-    let vision = opts.vision && (!flint || mistral5);
+    let vision = opts.vision && (!flint || mistral5 || muse);
     let metrics = Arc::new(Metrics::new(slots));
     let settings_dir = memory::settings_dir(opts.stats_dir.as_ref());
     metrics.memory.limits.init(
@@ -604,9 +603,16 @@ pub fn run(opts: ServeOptions) -> Result<()> {
                     exit
                 })
             } else if muse {
-                weights(|| crate::muse::load_serve(&model_dir)).and_then(|(model, stream)| {
-                    let engine = muse::Engine::new(&model, &stream, cfg.slots, m5_eos.clone());
+                weights(|| -> Result<_> {
+                    let (model, stream) = crate::muse::load_serve(&model_dir, steer.adapter.as_deref())?;
+                    let act = quench6k_engine::muse::vision::VisionAct::from_env()?;
+                    let tower = if vision { Some(quench6k_engine::muse::vision::Vision::load(&model_dir, &stream, act)?) } else { None };
+                    Ok((model, stream, tower))
+                })
+                .and_then(|(model, stream, tower)| {
+                    let engine = muse::Engine::new(&model, &stream, tower.as_ref(), cfg.slots, m5_eos.clone());
                     let exit = serve_slots(engine, &mut cfg, first, |c| started(&mut ready, c), &jobs_rx, &metrics, &mut waiting);
+                    drop(tower);
                     drop(model);
                     drop(stream);
                     exit

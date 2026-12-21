@@ -80,6 +80,19 @@ pub mod ffi {
             n: c_int,
             stream: Stream,
         ) -> Error;
+        pub fn quench6k_project_rows_seq(
+            y: *mut f32,
+            y2: *const f32,
+            ld: c_int,
+            d: c_int,
+            t: c_int,
+            u: *const f32,
+            v: *const f32,
+            r: c_int,
+            row_seq: *const c_int,
+            seq_scale: *const f32,
+            stream: Stream,
+        ) -> Error;
         pub fn quench6k_adapter_project(
             y: *mut f32,
             t: c_int,

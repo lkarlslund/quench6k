@@ -196,6 +196,9 @@ impl<'m> SlotEngine for Engine<'m> {
         self.cache.drain(..over);
         Ok(())
     }
+    fn release(&mut self, st: &mut State) {
+        st.images = None;
+    }
     fn variant(&self, st: &State) -> f32 {
         st.overlay_scale()
     }

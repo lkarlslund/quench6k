@@ -191,6 +191,21 @@ impl Embeddings {
     pub fn download(&self, s: &Stream) -> Result<Vec<f32>> {
         s.download::<f32>(self.buf.addr(), self.rows * D)
     }
+    /// The rows of `parts` one after another (images encoded alone, e.g. cached by content, for one prompt).
+    pub fn concat(s: &Stream, parts: &[&Embeddings]) -> Result<Self> {
+        let rows: usize = parts.iter().map(|p| p.rows).sum();
+        let buf = DeviceBuffer::new((rows * D * F32).max(16))?;
+        let mut at = 0;
+        for p in parts {
+            s.copy_d2d(buf.addr() + (at * D * F32) as u64, p.addr(), p.rows * D * F32)?;
+            at += p.rows;
+        }
+        Ok(Self { rows, per_image: parts.iter().flat_map(|p| p.per_image.iter().copied()).collect(), buf })
+    }
+    /// Device bytes of the rows.
+    pub fn bytes(&self) -> usize {
+        self.rows * D * F32
+    }
 }
 
 struct Up<'a> {

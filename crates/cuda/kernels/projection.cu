@@ -3,7 +3,9 @@
 // adds to y; one projection of the sum is the projection of both), U and V [r, D] FP32 (rows u_j, v_j),
 // r <= 4. An edit W' = W - B diag(s) B^T W of every writer of a block is this with V = B and U = -B diag(s).
 // Rows come in segments (the sequences of a batched step), each with its own scale (device data: the
-// sequence's variant); a zero scale writes nothing, so a base row keeps its bits.
+// sequence's variant), or each row takes its sequence's scale from device tables (row -> sequence, sequence ->
+// scale: the form a CUDA graph can replay for any mix of sequences); a zero scale writes nothing, so a base row
+// keeps its bits.
 //
 // PDL: the kernel waits for its predecessor before it reads anything or lets its dependents start, and
 // reads y, y2 and the scales through L2 (y can come from a side stream joined into a PDL launch).
@@ -18,6 +20,9 @@ struct ProjSegs {
     const float* scale[MAX_SEGS];
     int end[MAX_SEGS];  // row after each segment
     int n;
+    // Per-row scales instead (when row_seq is set): seq_scale[row_seq[t]].
+    const int* row_seq;
+    const float* seq_scale;
 };
 
 template <int PER>
@@ -27,9 +32,14 @@ __global__ void __launch_bounds__(THREADS) project_rows_kernel(float* y, const f
     pdl_wait();
     pdl_launch_dependents();
     const int t = blockIdx.x;
-    int g = 0;
-    while (g + 1 < segs.n && t >= segs.end[g]) ++g;
-    const float scale = __ldcg(segs.scale[g]);
+    float scale;
+    if (segs.row_seq) {
+        scale = __ldcg(segs.seq_scale + __ldcg(segs.row_seq + t));
+    } else {
+        int g = 0;
+        while (g + 1 < segs.n && t >= segs.end[g]) ++g;
+        scale = __ldcg(segs.scale[g]);
+    }
     if (scale == 0.0f) return;
     float* row = y + (size_t)t * ld;
     const float* row2 = y2 ? y2 + (size_t)t * ld : nullptr;
@@ -83,6 +93,22 @@ cudaError_t launch_project(float* y, const float* y2, int ld, int T, const float
     SQ_RETURN_LAUNCH();
 }
 
+cudaError_t launch_width(float* y, const float* y2, int ld, int d, int T, const float* u, const float* v, int r, const ProjSegs& segs,
+                         cudaStream_t st) {
+    switch (d) {
+        case 2048: return launch_project<8>(y, y2, ld, T, u, v, r, segs, st);
+        case 2560: return launch_project<10>(y, y2, ld, T, u, v, r, segs, st);
+        case 3072: return launch_project<12>(y, y2, ld, T, u, v, r, segs, st);
+        case 4096: return launch_project<16>(y, y2, ld, T, u, v, r, segs, st);
+        case 5120: return launch_project<20>(y, y2, ld, T, u, v, r, segs, st);
+        case 6144: return launch_project<24>(y, y2, ld, T, u, v, r, segs, st);
+        case 6656: return launch_project<26>(y, y2, ld, T, u, v, r, segs, st);
+        case 7168: return launch_project<28>(y, y2, ld, T, u, v, r, segs, st);
+        case 8192: return launch_project<32>(y, y2, ld, T, u, v, r, segs, st);
+        default: return cudaErrorInvalidValue;
+    }
+}
+
 }  // namespace
 
 // Segment i covers rows [ends[i - 1], ends[i]) with scale scales[i] (n <= 16 segments). d: the row width, a
@@ -94,15 +120,17 @@ extern "C" cudaError_t quench6k_project_rows(float* y, const float* y2, int ld, 
     ProjSegs segs{};
     for (int i = 0; i < n; ++i) segs.scale[i] = scales[i], segs.end[i] = ends[i];
     segs.n = n;
-    switch (d) {
-        case 2048: return launch_project<8>(y, y2, ld, T, u, v, r, segs, st);
-        case 2560: return launch_project<10>(y, y2, ld, T, u, v, r, segs, st);
-        case 3072: return launch_project<12>(y, y2, ld, T, u, v, r, segs, st);
-        case 4096: return launch_project<16>(y, y2, ld, T, u, v, r, segs, st);
-        case 5120: return launch_project<20>(y, y2, ld, T, u, v, r, segs, st);
-        case 6144: return launch_project<24>(y, y2, ld, T, u, v, r, segs, st);
-        case 7168: return launch_project<28>(y, y2, ld, T, u, v, r, segs, st);
-        case 8192: return launch_project<32>(y, y2, ld, T, u, v, r, segs, st);
-        default: return cudaErrorInvalidValue;
-    }
+    return launch_width(y, y2, ld, d, T, u, v, r, segs, st);
+}
+
+// Row t takes the scale seq_scale[row_seq[t]] (device tables, e.g. a batched step's row -> sequence map).
+extern "C" cudaError_t quench6k_project_rows_seq(float* y, const float* y2, int ld, int d, int T, const float* u, const float* v, int r,
+                                               const int* row_seq, const float* seq_scale, cudaStream_t st) {
+    if (T == 0) return cudaSuccess;
+    if (r < 1 || r > MAX_R || ld < d || !row_seq || !seq_scale) return cudaErrorInvalidValue;
+    ProjSegs segs{};
+    segs.n = 0;
+    segs.row_seq = row_seq;
+    segs.seq_scale = seq_scale;
+    return launch_width(y, y2, ld, d, T, u, v, r, segs, st);
 }

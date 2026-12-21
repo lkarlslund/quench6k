@@ -5,6 +5,12 @@
 //! sequences step together through [`Model::step`] with prompt-lookup drafts (no drafter yet). Requests are
 //! rendered by the checkpoint's chat template over the request as sent ([`render`]; the format and its
 //! output parsing are in [`crate::muse_chat`]).
+//!
+//! Images ([`render`], [`Engine::set_images`]): each `<|patch|>` of the template expands into the image's run,
+//! the vision tower encodes each image alone (cached by content), and the prompt's patch tokens take the rows
+//! while it is prefilled (eager steps; the sequence's history keeps the patch tokens, so a conversation's next
+//! turn reuses the prefix up to the first image whose content changed). With an abliteration edit loaded
+//! (`--adapter`), each sequence runs at its request's scale ([`SlotEngine::set_variant`]: 0 base, 1 edited).
 
 use std::sync::Arc;
 
@@ -12,6 +18,8 @@ use anyhow::{Result, anyhow, ensure};
 use quench6k_cuda::Stream;
 use quench6k_engine::muse::Model;
 use quench6k_engine::muse::forward::{MAX_STEP, State, Workspace};
+use quench6k_engine::muse::image::Pixels;
+use quench6k_engine::muse::vision::{self as mv, Embeddings, Vision};
 use quench6k_engine::session::ImageInput;
 
 use super::slots::{After, Draft, Drafter, Drafting, Fed, GpuSampler, Shared, SlotEngine, SlotSampler, StepCandidates};
@@ -28,11 +36,17 @@ pub(super) struct Engine<'m> {
     /// Sampling candidates of the last batched step.
     cand: Option<Shared>,
     eos: Vec<i32>,
+    vision: Option<&'m Vision>,
+    /// The image keys of the request being admitted ([`SlotEngine::images`] to [`SlotEngine::rewind`]).
+    keys: Vec<(usize, u64)>,
+    /// Rows of recent images by content key, most recent last.
+    cache: Vec<(u64, Embeddings)>,
 }
 
 impl<'m> Engine<'m> {
-    /// `seqs`: the scheduler's slots (sequences of one batched step at most); `eos`: the stop tokens.
-    pub(super) fn new(model: &'m Model, s: &'m Stream, seqs: usize, eos: Vec<i32>) -> Result<Self> {
+    /// `vision`: the tower (None: image requests fail); `seqs`: the scheduler's slots (sequences of one batched
+    /// step at most); `eos`: the stop tokens.
+    pub(super) fn new(model: &'m Model, s: &'m Stream, vision: Option<&'m Vision>, seqs: usize, eos: Vec<i32>) -> Result<Self> {
         let seqs = seqs.max(1);
         let free = quench6k_cuda::mem_info().map_or(0, |(f, _)| f);
         let chunk = std::env::var("QUENCH6K_MUSE_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(CHUNK).max(seqs * MAX_STEP);
@@ -44,7 +58,7 @@ impl<'m> Engine<'m> {
             State::ring_bytes(model) as f64 / (1u64 << 20) as f64
         );
         let cand = StepCandidates::shared("muse", model.cfg.vocab, seqs * MAX_STEP)?;
-        Ok(Self { model, s, ws, cand, eos })
+        Ok(Self { model, s, ws, cand, eos, vision, keys: Vec::new(), cache: Vec::new() })
     }
 }
 
@@ -113,11 +127,26 @@ impl<'m> SlotEngine for Engine<'m> {
     fn last_t(&self, st: &State) -> usize {
         st.last_t
     }
+    fn images(&mut self, st: &mut State, prompt: &[i32], images: &[Arc<ImageInput>]) -> Result<()> {
+        self.set_images(st, prompt, images)
+    }
+    fn release(&mut self, st: &mut State) {
+        st.images = None;
+    }
+    fn variant(&self, st: &State) -> f32 {
+        st.overlay_scale()
+    }
+    fn set_variant(&mut self, st: &mut State, scale: f32) -> Result<()> {
+        ensure!(scale == 0.0 || self.model.overlay.is_some(), "no adapter is loaded");
+        st.set_overlay_scale(scale, self.s)
+    }
     fn rewind(&mut self, st: &mut State, prompt: &[i32]) -> Result<usize> {
-        // Text only so far: no image keys (the vision stage passes the prompt's images here).
-        st.rewind(prompt, &[], self.s)
+        let keys = std::mem::take(&mut self.keys);
+        st.rewind(prompt, &keys, self.s)
     }
     fn snapshot(&mut self, st: &mut State) -> Result<()> {
+        // The prompt is in the caches: its image rows are no longer needed.
+        st.images = None;
         st.snapshot(self.s)
     }
     fn reset(&mut self, st: &mut State) {
@@ -134,7 +163,7 @@ impl<'m> SlotEngine for Engine<'m> {
             // The logits are about to be overwritten.
             c.borrow_mut().invalidate();
         }
-        self.model.forward(st, &self.ws, self.s, tokens)?;
+        self.forward_prompt(st, tokens)?;
         if last {
             self.model.logits(&self.ws, self.s, tokens.len() - 1, 1)?;
         }
@@ -184,6 +213,103 @@ impl<'m> SlotEngine for Engine<'m> {
     }
 }
 
+// ---------------------------------------------------------------------------------------------------------
+// Images: rows per request, prompt steps with image rows.
+
+/// Image rows kept for reuse (a conversation sends its images again with every turn), at most this many bytes
+/// besides the current request's.
+const IMAGE_CACHE_BYTES: usize = 512 << 20;
+
+/// A content key of an image (FNV-1a over its grid and pixel bits).
+fn image_key(px: &Pixels) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    let mut eat = |bytes: &[u8]| {
+        for &b in bytes {
+            h = (h ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    eat(&(px.gh as u64).to_le_bytes());
+    eat(&(px.gw as u64).to_le_bytes());
+    for v in &px.data {
+        eat(&v.to_le_bytes());
+    }
+    h
+}
+
+impl Engine<'_> {
+    /// The rows of the prompt's images on the state (the request's images in prompt order: each image's patches
+    /// as [`render`] made them, `starts` its first patch's position), each image encoded alone unless cached,
+    /// and their content keys for the following [`SlotEngine::rewind`].
+    fn set_images(&mut self, st: &mut State, prompt: &[i32], images: &[Arc<ImageInput>]) -> Result<()> {
+        st.images = None;
+        self.keys.clear();
+        if images.is_empty() {
+            return Ok(());
+        }
+        let mut fresh: Vec<(u64, Embeddings)> = Vec::new();
+        let mut order = Vec::with_capacity(images.len());
+        for im in images {
+            let [frames, gh, gw] = im.input.grid;
+            ensure!(frames == 1 && im.starts.len() == 1, "image input of {frames} frames");
+            let px = Pixels::from_f32(gh, gw, &im.input.pixels)?;
+            let key = image_key(&px);
+            self.keys.push((im.starts[0], key));
+            order.push(key);
+            if !self.cache.iter().chain(&fresh).any(|(k, _)| *k == key) {
+                let v = self.vision.ok_or_else(|| anyhow!("this server has no vision tower (started with --no-vision)"))?;
+                fresh.push((key, v.encode(self.s, &[px], None)?));
+            }
+        }
+        let find = |k: u64| self.cache.iter().chain(&fresh).find(|(c, _)| *c == k).map(|(_, e)| e).unwrap();
+        let parts: Vec<&Embeddings> = order.iter().map(|&k| find(k)).collect();
+        let emb = Embeddings::concat(self.s, &parts)?;
+        st.images = Some(Arc::new(mv::ImageRows::new(emb, prompt)?));
+        // The cache: this request's images most recent; older ones dropped beyond the byte budget.
+        let mut used: Vec<(u64, Embeddings)> = fresh;
+        for &k in &order {
+            if let Some(i) = self.cache.iter().position(|(c, _)| *c == k) {
+                used.push(self.cache.remove(i));
+            }
+        }
+        let mut older: usize = self.cache.iter().map(|(_, e)| e.bytes()).sum();
+        while older > IMAGE_CACHE_BYTES && !self.cache.is_empty() {
+            older -= self.cache.remove(0).1.bytes();
+        }
+        self.cache.extend(used);
+        Ok(())
+    }
+
+    /// A prompt step: its patch tokens (counted from the sequence's start, the k-th taking image row k) as the
+    /// engine's image ids while it runs; the history keeps the patch tokens.
+    fn forward_prompt(&mut self, st: &mut State, tokens: &[i32]) -> Result<()> {
+        if st.images.is_none() || !tokens.contains(&mv::IMAGE_TOKEN) {
+            return self.model.forward(st, &self.ws, self.s, tokens);
+        }
+        let before = st.history.iter().filter(|&&t| t == mv::IMAGE_TOKEN).count();
+        self.model.forward(st, &self.ws, self.s, &patch_ids(before, tokens))?;
+        let n = st.history.len();
+        st.history[n - tokens.len()..].copy_from_slice(tokens);
+        Ok(())
+    }
+}
+
+/// A prompt step's ids for the engine: its patch tokens as image rows (-1 - k for the k-th patch token of the
+/// sequence; `before` patch tokens precede the step).
+fn patch_ids(before: usize, tokens: &[i32]) -> Vec<i32> {
+    let mut k = before as i32;
+    tokens
+        .iter()
+        .map(|&t| {
+            if t == mv::IMAGE_TOKEN {
+                k += 1;
+                -k
+            } else {
+                t
+            }
+        })
+        .collect()
+}
+
 /// The bytes of an image part's URL (a base64 data URL; the server fetches no URLs).
 pub(super) type Fetch<'a> = &'a dyn Fn(&str) -> Result<Vec<u8>, String>;
 
@@ -207,30 +333,76 @@ fn media_parts(body: &Json) -> Vec<&Json> {
         .collect()
 }
 
+/// Largest decoded image (pixels before the processor's resize to at most 4096 tokens).
+const MAX_DECODE_PIXELS: usize = 64 << 20;
+
+/// An image part's preprocessed patches, from its base64 data URL (`image_url` as an object with `url` or a
+/// string, `input_image`'s `image_url`, or `image`).
+fn image_pixels(part: &Json, vision: bool, fetch: Fetch<'_>) -> Result<Pixels, String> {
+    if !vision {
+        return Err("this server has no vision tower (started with --no-vision)".into());
+    }
+    let url = match part.get("type").and_then(Json::as_str) {
+        Some("image_url" | "input_image") => part.get("image_url").and_then(|u| u.get("url").or(Some(u))).and_then(Json::as_str),
+        _ => part.get("image").and_then(Json::as_str),
+    }
+    .ok_or("image part without a URL")?;
+    let bytes = fetch(url)?;
+    quench6k_engine::muse::image::preprocess(&bytes, MAX_DECODE_PIXELS).map_err(|e| format!("image: {e:#}"))
+}
+
+/// The template's prompt ids with each `<|patch|>` expanded into its image's run (`<|image_start|>`, one patch
+/// token per image row, `<|image_end|>`), and one [`ImageInput`] per image: its patches (BF16 values as FP32)
+/// and the position of its first patch token.
+fn expand_images(ids: &[i32], pixels: Vec<Pixels>) -> Result<(Vec<i32>, Vec<Arc<ImageInput>>), String> {
+    let per: Vec<usize> = pixels.iter().map(Pixels::tokens).collect();
+    if pixels.is_empty() && !ids.contains(&mv::IMAGE_TOKEN) {
+        return Ok((ids.to_vec(), Vec::new()));
+    }
+    if ids.contains(&mv::IMAGE_START) {
+        return Err("image markers in the text".into());
+    }
+    let ids = mv::expand_prompt(ids, &per).map_err(|e| format!("{e:#}"))?;
+    let starts: Vec<usize> = ids.iter().enumerate().filter(|(_, t)| **t == mv::IMAGE_START).map(|(i, _)| i + 1).collect();
+    let images = pixels
+        .into_iter()
+        .zip(starts)
+        .map(|(px, start)| {
+            Arc::new(ImageInput {
+                starts: vec![start],
+                input: quench6k_engine::vision::VisionInput { grid: [1, px.gh, px.gw], pixels: px.to_f32() },
+            })
+        })
+        .collect();
+    Ok((ids, images))
+}
+
 /// A chat request (`body`: as sent, key order kept) rendered by the template into prompt ids, with the
 /// reasoning effort (None: the template's default) and thinking off as [`crate::muse_chat::effort`]
 /// maps them.
 ///
-/// Images: the template writes one `<|patch|>` per image part; the vision stage expands each into the
-/// image's rows (`<|image_start|>`, patch tokens, `<|image_end|>`) and returns one [`ImageInput`] per
-/// image here, from the parts' bytes (`fetch`). Until then a request with image or video parts fails.
+/// Images: the template writes one `<|patch|>` per image part; each expands into the image's run
+/// ([`expand_images`], as the reference processor expands it), with one [`ImageInput`] per image from the
+/// parts' bytes (`fetch`: base64 data URLs only). Video parts are refused.
 pub(super) fn render(
     chat: &Chat,
     body: &Json,
     effort: Option<&str>,
     thinking_off: bool,
-    _vision: bool,
-    _fetch: Fetch<'_>,
+    vision: bool,
+    fetch: Fetch<'_>,
 ) -> Result<(Vec<i32>, Vec<Arc<ImageInput>>), String> {
     if !matches!(body, Json::Object(_)) {
         return Err("the request must be a JSON object".into());
     }
-    if !media_parts(body).is_empty() {
-        return Err("image and video inputs are not supported for this model yet".into());
+    let media = media_parts(body);
+    if media.iter().any(|p| p.get("type").and_then(Json::as_str).is_some_and(|t| t.contains("video"))) {
+        return Err("video inputs are not supported for this model yet".into());
     }
+    let pixels = media.iter().map(|p| image_pixels(p, vision, fetch)).collect::<Result<Vec<_>, String>>()?;
     let text = chat.render_muse(body, effort, thinking_off).map_err(|e| format!("chat template: {e:#}"))?;
     let ids = chat.encode(&text).map_err(|e| format!("{e:#}"))?;
-    Ok((ids, Vec::new()))
+    expand_images(&ids, pixels)
 }
 
 /// Tests need QUENCH6K_TEST_MUSE (the model directory) and the vLLM chat fixtures
@@ -308,18 +480,143 @@ mod tests {
         assert!(n > 0);
     }
 
-    /// Image parts are refused until the vision stage; text requests render.
+    /// Image parts expand into their images' runs at their `<|patch|>`; the step ids count patch tokens from
+    /// the sequence's start; mismatches are refused.
     #[test]
-    fn media_refused_for_now() {
+    fn images_expand_and_number() {
+        let px = |gh: usize, gw: usize| Pixels::from_f32(gh, gw, &vec![0.5; gh * gw * quench6k_engine::muse::image::PATCH_VALUES]).unwrap();
+        let p = mv::IMAGE_TOKEN;
+        let (s0, e0) = (mv::IMAGE_START, mv::IMAGE_END);
+        // A 2 x 2-patch image (1 row) and a 4 x 2 one (2 rows).
+        let (ids, images) = expand_images(&[7, p, 8, p, 9], vec![px(2, 2), px(4, 2)]).unwrap();
+        assert_eq!(ids, [7, s0, p, e0, 8, s0, p, p, e0, 9]);
+        assert_eq!(images.iter().map(|im| (im.starts[0], im.input.grid)).collect::<Vec<_>>(), [(2, [1, 2, 2]), (6, [1, 4, 2])]);
+        assert!(images[1].input.pixels.iter().all(|&v| v == 0.5));
+        // Text only: unchanged.
+        let (ids2, im2) = expand_images(&[7, 8], Vec::new()).unwrap();
+        assert!(ids2 == [7, 8] && im2.is_empty());
+        // Placeholders and images must pair up; image markers in the text are refused.
+        assert!(expand_images(&[7, p, 8], Vec::new()).is_err());
+        assert!(expand_images(&[7, p, p], vec![px(2, 2)]).is_err());
+        assert!(expand_images(&[7, 8], vec![px(2, 2)]).is_err());
+        assert!(expand_images(&[s0, p, e0], vec![px(2, 2)]).is_err());
+        // Step ids: the k-th patch token of the sequence is image row k, whatever the step split.
+        assert_eq!(patch_ids(0, &ids), [7, s0, -1, e0, 8, s0, -2, -3, e0, 9]);
+        assert_eq!(patch_ids(1, &ids[6..]), [-2, -3, e0, 9]);
+        assert_eq!(patch_ids(0, &[1, 2]), [1, 2]);
+        // Content keys: the grid and every pixel count.
+        assert_ne!(image_key(&px(2, 4)), image_key(&px(4, 2)));
+        let mut q = px(2, 2);
+        let k = image_key(&q);
+        q.data[17] ^= 1;
+        assert_ne!(image_key(&q), k);
+    }
+
+    /// The fixture's image parts (`{"type": "image", "file": F}`) as OpenAI data-URL parts.
+    fn with_data_urls(v: &Json, images: &std::path::Path) -> Json {
+        use base64::Engine as _;
+        match v {
+            Json::Object(_) if v.get("type").and_then(Json::as_str) == Some("image") => {
+                let file = v.get("file").and_then(Json::as_str).expect("image file");
+                let b64 = base64::engine::general_purpose::STANDARD.encode(std::fs::read(images.join(file)).unwrap());
+                Json::object(vec![("type", Json::str("image_url")), ("image_url", Json::object(vec![("url", Json::Str(format!("data:image/png;base64,{b64}")))]))])
+            }
+            Json::Object(o) => Json::Object(o.iter().map(|(k, x)| (k.clone(), with_data_urls(x, images))).collect()),
+            Json::Array(a) => Json::Array(a.iter().map(|x| with_data_urls(x, images)).collect()),
+            other => other.clone(),
+        }
+    }
+
+    /// The vision fixtures through the server's render path (images as data URLs): the prompt ids vLLM's
+    /// processor made (QUENCH6K_TEST_MUSE_ORACLE/vllm/<name>/chat.json) and its pixel arrays, bit for bit.
+    #[test]
+    fn vision_prompts_match_vllm() {
+        let (Some(chat), Some(fx), Some(oracle)) = (
+            chat(),
+            std::env::var_os("QUENCH6K_TEST_MUSE_FIXTURES").map(PathBuf::from),
+            std::env::var_os("QUENCH6K_TEST_MUSE_ORACLE").map(PathBuf::from),
+        ) else {
+            return;
+        };
+        let mut n = 0;
+        let mut dirs: Vec<PathBuf> = std::fs::read_dir(&fx).unwrap().flatten().map(|e| e.path()).filter(|p| p.join("request.json").exists()).collect();
+        dirs.sort();
+        for d in dirs {
+            let name = d.file_name().unwrap().to_string_lossy().to_string();
+            let Some(want) = std::fs::read_to_string(oracle.join("vllm").join(&name).join("chat.json")).ok() else { continue };
+            let req = read_json(&d.join("request.json"));
+            if !req.dumps().contains("\"image\"") {
+                continue;
+            }
+            let body = with_data_urls(&req, &fx.join("images"));
+            let want = ids_of(crate::mistral5_chat::pyjson::parse(&want).unwrap().get("prompt_ids").unwrap());
+            let (e, off) = crate::muse_chat::effort(req.get("reasoning_effort").and_then(Json::as_str), None).unwrap();
+            let (ids, images) = render(chat, &body, e, off, true, &super::super::fetch_image).unwrap();
+            assert!(ids == want, "{name}: prompt ids differ from vLLM's");
+            for (k, im) in images.iter().enumerate() {
+                assert_eq!(ids[im.starts[0] - 1], mv::IMAGE_START, "{name}: image {k} start");
+                let (shape, v) = mv::read_npy_f32(&oracle.join("vllm").join(&name).join(format!("image-{k}-pixel_values.npy"))).unwrap();
+                let [_, gh, gw] = im.input.grid;
+                assert_eq!(shape[0], gh * gw, "{name}: image {k} patches");
+                assert!(v.iter().zip(&im.input.pixels).all(|(a, b)| a.to_bits() == b.to_bits()), "{name}: image {k} pixels differ");
+            }
+            eprintln!("{name:16} {:5} ids as vLLM's, {} images", ids.len(), images.len());
+            n += 1;
+        }
+        assert!(n >= 4, "{n} vision fixtures");
+    }
+
+    /// Anthropic image blocks render as their OpenAI equivalents; video parts and images without a tower are
+    /// refused; text requests render as before.
+    #[test]
+    fn anthropic_images_and_refusals() {
         let Some(chat) = chat() else { return };
-        let fetch = |_: &str| -> Result<Vec<u8>, String> { Err("no".into()) };
-        let body = crate::mistral5_chat::pyjson::parse(
-            r#"{"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,AA"}}, {"type": "text", "text": "What is it?"}]}]}"#,
-        )
+        // A 40 x 30 24-bit BMP (rows bottom-up, BGR, padded to 4 bytes).
+        let png = {
+            let (w, h) = (40u32, 30u32);
+            let row = (3 * w).next_multiple_of(4);
+            let mut b = Vec::new();
+            b.extend(b"BM");
+            b.extend((54 + row * h).to_le_bytes());
+            b.extend([0u8; 4]);
+            b.extend(54u32.to_le_bytes());
+            b.extend(40u32.to_le_bytes());
+            b.extend(w.to_le_bytes());
+            b.extend(h.to_le_bytes());
+            b.extend(1u16.to_le_bytes());
+            b.extend(24u16.to_le_bytes());
+            b.extend([0u8; 24]);
+            for y in 0..h {
+                for x in 0..w {
+                    b.extend([90u8, (y * 8) as u8, (x * 6) as u8]);
+                }
+                b.extend(std::iter::repeat_n(0u8, (row - 3 * w) as usize));
+            }
+            use base64::Engine as _;
+            base64::engine::general_purpose::STANDARD.encode(b)
+        };
+        let openai = format!(
+            r#"{{"messages": [{{"role": "user", "content": [{{"type": "image_url", "image_url": {{"url": "data:image/bmp;base64,{png}"}}}}, {{"type": "text", "text": "What is it?"}}]}}]}}"#
+        );
+        let anth: Value = serde_json::from_str(&format!(
+            r#"{{"model": "m", "max_tokens": 10, "messages": [{{"role": "user", "content": [{{"type": "image", "source": {{"type": "base64", "media_type": "image/bmp", "data": "{png}"}}}}, {{"type": "text", "text": "What is it?"}}]}}]}}"#
+        ))
         .unwrap();
-        assert!(render(chat, &body, Some("low"), false, true, &fetch).unwrap_err().contains("not supported"));
+        let raw = crate::mistral5_chat::pyjson::parse(&serde_json::to_string(&anth).unwrap()).unwrap();
+        let converted = super::super::from_anthropic(&anth);
+        let body = super::super::mistral5::anthropic(&converted, &raw);
+        let fetch = &super::super::fetch_image;
+        let a = render(chat, &body, Some("low"), false, true, fetch).unwrap();
+        let o = render(chat, &crate::mistral5_chat::pyjson::parse(&openai).unwrap(), Some("low"), false, true, fetch).unwrap();
+        assert!(a.0 == o.0 && a.1.len() == 1 && a.1[0].input.pixels == o.1[0].input.pixels);
+        assert!(a.0.contains(&mv::IMAGE_START));
+        assert!(render(chat, &crate::mistral5_chat::pyjson::parse(&openai).unwrap(), Some("low"), false, false, fetch).unwrap_err().contains("vision"));
+        let video = crate::mistral5_chat::pyjson::parse(r#"{"messages": [{"role": "user", "content": [{"type": "video_url", "video_url": {"url": "data:video/mp4;base64,AA"}}]}]}"#).unwrap();
+        assert!(render(chat, &video, Some("low"), false, true, fetch).unwrap_err().contains("video"));
+        let remote = crate::mistral5_chat::pyjson::parse(r#"{"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "https://example.com/a.png"}}]}]}"#).unwrap();
+        assert!(render(chat, &remote, Some("low"), false, true, fetch).is_err());
         let body = crate::mistral5_chat::pyjson::parse(r#"{"messages": [{"role": "user", "content": "Hi"}]}"#).unwrap();
-        let (ids, images) = render(chat, &body, Some("low"), false, true, &fetch).unwrap();
+        let (ids, images) = render(chat, &body, Some("low"), false, true, fetch).unwrap();
         assert!(images.is_empty() && ids[0] == 200000);
     }
 }
