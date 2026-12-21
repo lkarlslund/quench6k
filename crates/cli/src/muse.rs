@@ -192,6 +192,9 @@ pub enum MuseCmd {
         /// stays at or above the cutoff).
         #[arg(long, value_delimiter = ',', default_values_t = [String::from("15")])]
         width: Vec<String>,
+        /// An abliteration edit run at scale 1 (QUENCH6K_ADAPTER_SCALE) on every sequence.
+        #[arg(long)]
+        adapter: Option<PathBuf>,
         #[arg(long, default_value_t = 2048)]
         chunk: usize,
         #[arg(long)]
@@ -217,6 +220,9 @@ pub enum MuseCmd {
         n: usize,
         #[arg(long, value_delimiter = ',', default_values_t = [String::from("15")])]
         width: Vec<String>,
+        /// An abliteration edit run at scale 1 (QUENCH6K_ADAPTER_SCALE) on every sequence.
+        #[arg(long)]
+        adapter: Option<PathBuf>,
         #[arg(long, default_value_t = 2048)]
         chunk: usize,
     },
@@ -466,12 +472,13 @@ pub fn run(cmd: MuseCmd) -> Result<()> {
             fixture,
             n,
             width,
+            adapter,
             chunk,
             batch,
             mlp,
         } => {
             let widths = width.iter().map(|w| super::muse_spec::Width::parse(w)).collect::<Result<Vec<_>>>()?;
-            super::muse_spec::spec_check(&model, &drafter, &fixture, n, &widths, chunk, batch, mlp.as_deref())
+            super::muse_spec::spec_check(&model, &drafter, &fixture, n, &widths, chunk, batch, mlp.as_deref(), adapter.as_deref())
         }
         MuseCmd::SpecBench {
             model,
@@ -481,10 +488,11 @@ pub fn run(cmd: MuseCmd) -> Result<()> {
             ctx,
             n,
             width,
+            adapter,
             chunk,
         } => {
             let widths = width.iter().map(|w| super::muse_spec::Width::parse(w)).collect::<Result<Vec<_>>>()?;
-            super::muse_spec::spec_bench(&model, &drafter, &source, &filler, &ctx, n, &widths, chunk)
+            super::muse_spec::spec_bench(&model, &drafter, &source, &filler, &ctx, n, &widths, chunk, adapter.as_deref())
         }
         MuseCmd::DraftDump {
             model,
@@ -744,7 +752,7 @@ pub(crate) fn load_serve(dir: &Path, adapter: Option<&Path>) -> Result<(Model, q
     load_with(dir, None, None, adapter)
 }
 
-fn load_with(dir: &Path, mlp: Option<&str>, layers: Option<usize>, adapter: Option<&Path>) -> Result<(Model, quench6k_cuda::Stream)> {
+pub(crate) fn load_with(dir: &Path, mlp: Option<&str>, layers: Option<usize>, adapter: Option<&Path>) -> Result<(Model, quench6k_cuda::Stream)> {
     let (mut m, s) = load(dir, mlp, layers)?;
     if let Some(a) = adapter {
         let o = quench6k_engine::muse::overlay::Overlay::load(a, &m, &s)?;
@@ -765,7 +773,7 @@ fn load_with(dir: &Path, mlp: Option<&str>, layers: Option<usize>, adapter: Opti
 
 /// The overlay scale of the commands' sequences: 1 with an overlay loaded (QUENCH6K_ADAPTER_SCALE: another
 /// scale, e.g. 0 for the base model with it loaded), else 0.
-fn overlay_scale(m: &Model) -> f32 {
+pub(crate) fn overlay_scale(m: &Model) -> f32 {
     let set = std::env::var("QUENCH6K_ADAPTER_SCALE").ok().and_then(|v| v.parse().ok());
     if m.overlay.is_some() { set.unwrap_or(1.0) } else { 0.0 }
 }

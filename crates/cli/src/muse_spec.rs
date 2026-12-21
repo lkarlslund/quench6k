@@ -246,8 +246,10 @@ pub fn spec_check(
     chunk: usize,
     batch: bool,
     mlp: Option<&str>,
+    adapter: Option<&Path>,
 ) -> Result<()> {
-    let (m, s) = super::muse::load(model_dir, mlp, None)?;
+    let (m, s) = super::muse::load_with(model_dir, mlp, None, adapter)?;
+    let scale = super::muse::overlay_scale(&m);
     let d = Drafter::load(drafter_dir, &m, &s)?;
     let seqs = if batch { fixtures.len().max(1) } else { 1 };
     let mut ws = Workspace::with_seqs(&m, chunk.max(seqs * MAX_STEP), seqs * MAX_STEP, seqs)?;
@@ -275,6 +277,7 @@ pub fn spec_check(
     let mut plains = Vec::new();
     for c in &cases {
         let mut st = State::new(&m, c.prompt.len() + n_of(c) + 2 * MAX_STEP, &s)?;
+        st.set_overlay_scale(scale, &s)?;
         st.images = c.images.clone().map(|r| r as std::sync::Arc<dyn quench6k_engine::muse::forward::ImageRows>);
         let (out, secs) = plain(&m, &ws, &s, &mut st, &ids_of(c), chunk, n_of(c), &stop)?;
         println!("{:22} plain: {} tokens, {:.1} tok/s", c.name, out.len(), (out.len() - 1) as f64 / secs);
@@ -297,6 +300,7 @@ pub fn spec_check(
                 done: false,
                 per_pos: [0; df::DRAFTS],
             };
+            q.st.set_overlay_scale(scale, &s)?;
             q.st.images = c.images.clone().map(|r| r as std::sync::Arc<dyn quench6k_engine::muse::forward::ImageRows>);
             q.anchor = prefill(&m, Some((&d, &sc, &mut q.dst)), &ws, &s, &mut q.st, &ids_of(c), chunk)?;
             q.out.push(q.anchor);
@@ -358,6 +362,7 @@ pub fn spec_check(
                 done: false,
                 per_pos: [0; df::DRAFTS],
             };
+            q.st.set_overlay_scale(scale, &s)?;
             q.st.images = c.images.clone().map(|r| r as std::sync::Arc<dyn quench6k_engine::muse::forward::ImageRows>);
             q.anchor = prefill(&m, Some((&d, &sc, &mut q.dst)), &ws, &s, &mut q.st, &ids_of(c), chunk)?;
             q.out.push(q.anchor);
@@ -512,8 +517,10 @@ pub fn spec_bench(
     n: usize,
     widths: &[Width],
     chunk: usize,
+    adapter: Option<&Path>,
 ) -> Result<()> {
-    let (m, s) = super::muse::load(model_dir, None, None)?;
+    let (m, s) = super::muse::load_with(model_dir, None, None, adapter)?;
+    let scale = super::muse::overlay_scale(&m);
     let d = Drafter::load(drafter_dir, &m, &s)?;
     let mut ws = Workspace::with_seqs(&m, chunk, MAX_STEP, 1)?;
     ws.enable_taps()?;
@@ -532,6 +539,7 @@ pub fn spec_bench(
             let cap = prompt.len() + n + 2 * MAX_STEP;
             let mut st = State::growable(&m, cap, &s)?;
             st.reserve(cap)?;
+            st.set_overlay_scale(scale, &s)?;
             let (want, secs) = plain(&m, &ws, &s, &mut st, &prompt, chunk, n, &stop)?;
             drop(st);
             let g = super::muse::gpu_line();
@@ -550,6 +558,7 @@ pub fn spec_bench(
                     per_pos: [0; df::DRAFTS],
                 };
                 q.st.reserve(cap)?;
+                q.st.set_overlay_scale(scale, &s)?;
                 q.anchor = prefill(&m, Some((&d, &sc, &mut q.dst)), &ws, &s, &mut q.st, &prompt, chunk)?;
                 q.out.push(q.anchor);
                 s.synchronize()?;

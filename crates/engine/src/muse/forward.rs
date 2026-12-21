@@ -644,7 +644,7 @@ impl Workspace {
         let b = DeviceBuffer::zeroed(TAP_LAYERS.len() * self.chunk * D * 4)?;
         self.taps = Some(b.addr());
         self._bufs.push(b);
-        // Captured steps do not copy the taps.
+        // Steps captured before do not copy the taps.
         self.graphs.borrow_mut().clear();
         self.seen.borrow_mut().clear();
         Ok(())
@@ -677,17 +677,20 @@ fn decode_attn_on() -> bool {
     *ON.get_or_init(|| std::env::var("QUENCH6K_MUSE_DECODE_ATTN").map_or(true, |v| v != "0"))
 }
 
-/// Rows of a sequence sharing key tiles in split attention (QUENCH6K_MUSE_VERIFY_RPC: 1 = each row on its own, 2,
-/// or 4; the same bits).
-fn verify_rpc() -> usize {
-    static R: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *R.get_or_init(|| {
+/// Rows of a sequence sharing key tiles in the split attention of the global layers, by the step's bucket of key
+/// groups (`gmax`, multiples of [`GROUP_BUCKET`]): once a layer's keys outgrow the L2 cache, rows reading them
+/// each on their own go to DRAM for every row. Sliding layers (2K keys) keep a row per CTA. QUENCH6K_MUSE_VERIFY_RPC
+/// = 1, 2 or 4 sets it for every context (the same bits).
+fn verify_rpc(gmax: usize) -> usize {
+    static R: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    let forced = *R.get_or_init(|| {
         std::env::var("QUENCH6K_MUSE_VERIFY_RPC")
             .ok()
             .and_then(|v| v.parse().ok())
             .filter(|r| [1, 2, 4].contains(r))
-            .unwrap_or(4)
-    })
+    });
+    // Measured (16 rows, 450 W): no gain below 48K positions, 1.04x verify at 64K, 1.6x at 256K.
+    forced.unwrap_or(if gmax >= 4 * GROUP_BUCKET { 4 } else { 1 })
 }
 
 /// Steps of up to 64 rows run as CUDA graphs (QUENCH6K_MUSE_GRAPHS=0: eagerly), one per row count and bucket of
@@ -1177,7 +1180,7 @@ impl Model {
             if split {
                 let gmax = if l.sliding { gmax_s } else { gmax_g };
                 let part = ws.part(mk::attn_part_bytes(t, gmax))?;
-                let rpc = verify_rpc();
+                let rpc = if l.sliding { 1 } else { verify_rpc(gmax) };
                 if t > states.len() && rpc > 1 {
                     // A sequence with several rows: their key tiles shared (the same bits).
                     mk::attn_verify(
