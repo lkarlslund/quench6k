@@ -36,7 +36,7 @@ agents and chat clients work against it unchanged.
 | **Inkling 2 Mini** | [thinkingmachines/Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) | 1,048,576 | ~400 tok/s | 750-770 tok/s |
 | **Hy4-flash** | [Avifenesh/Hy4-flash-NVFP4](https://huggingface.co/Avifenesh/Hy4-flash-NVFP4) | 198,656 | 126 tok/s | 366 tok/s |
 | **Nemotron 3 Super** 120B-A12B and its Danish finetune **Munin 2.0** | NVFP4: [nvidia](https://huggingface.co/nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-NVFP4), [Munin 2.0](https://huggingface.co/danish-foundation-models/munin-2.0-nvfp4) | 262,144 | 107-130 tok/s, 179-247 with MTP drafts; prefill 4.0-7.7K tok/s | 421 tok/s, 521 with drafts |
-| **Mistral 5 Nano** 95B-A7B (preview), with vision | MXFP4 experts: [mistralai](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) | 262,144 | 183 tok/s decode, 273 with two drafts (4K prompt) | 407 tok/s with two drafts |
+| **Mistral 5 Nano** 95B-A7B (preview), with vision | MXFP4 experts: [mistralai](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) | 262,144 | 187 tok/s decode, 274 with two drafts (4K prompt) | 409 tok/s with two drafts |
 | **Recursive Flint** 40B-A2.5B, 1.0 and 1.1 | NVFP4: [1.0 GGUF](https://huggingface.co/RecursiveSI/flint-nvfp4-gguf), [1.1](https://huggingface.co/RecursiveSI/flint-v1.1-nvfp4) | 262,144 | 543 tok/s | 1,588 tok/s |
 
 At the card's stock 600 W. Nemotron and Munin: greedy decoding after 512 to 260K tokens of corpus text, eight at once at 8K ([BENCHMARK.md](BENCHMARK.md#nemotron-3-super--munin-20)). Qwen: one request, sampled, FP8 KV cache, 8K to 256K of context

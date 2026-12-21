@@ -57,16 +57,18 @@ loading are excluded.
 <!-- nano:begin -->
 | Draft limit | quench6k (tok/s) | NInfer (tok/s) |
 |---|---:|---:|
-| Plain | 183.20 | 193.55 |
-| 1 | 275.75 | – |
-| 2 | 273.05 | 288.60 |
-| 3 | 271.70 | – |
+| Plain | 186.70 | 193.55 |
+| 1 | 276.45 | – |
+| 2 | 274.25 | 288.60 |
+| 3 | 272.80 | – |
 <!-- nano:end -->
 
-The quench6k numbers are medians of six runs per setting at `f8ee78f`, with 8,192-token
+The quench6k numbers are medians of six runs per setting at `4b05fe4`, with 8,192-token
 prefill chunks and a 0.7 draft confidence threshold. NInfer `3490cb367` has two plain runs
 and one two-draft run, with its thinking-answer reserve set to zero. A dash means unmeasured.
-One draft was fastest here. Acceptance varies with the prompt.
+One draft was fastest here. Acceptance varies with the prompt. The earlier quench6k build
+(`f8ee78f`) measured 183.20 tok/s plain and 273.05 with two drafts on this prompt.
+See the [controlled comparisons](DOCS.md#mistral-5-nano-preview) for the effect of prefetch and draft transfers.
 
 The batch panel shows aggregate throughput from one `batch-check` run per size with two
 drafts. Each larger batch adds different prompts, including a receipt image at eight requests.
