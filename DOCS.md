@@ -537,7 +537,7 @@ token ID, including the first draft's scores with `--mtp`.
 
 Meta's Muse Glimmer 1.5 30B (`MuseGlimmerForConditionalGeneration`) loads from the ModelOpt MIXED_PRECISION
 NVFP4 package (`Muse-Glimmer-1.5-30B-NVFP4`): the text model so far, no vision tower, drafter, server or chat
-template. The text model: 52 blocks with sandwich norms (gain 1 + w; the two post-norms with eps 1e-8), 32
+template yet. The text model: 52 blocks with sandwich norms (gain 1 + w; the two post-norms with eps 1e-8), 32
 query and 2 key/value heads of 128 with weightless per-head q/k norms (queries times 3.87) and a sigmoid output
 gate, NeoX RoPE (base 5e5) and a 2048-position sliding window on 39 layers and full causal attention without
 positional encoding on the global layers 3, 7, ..., 51, a SwiGLU MLP of 19968, embedding rows normalized
@@ -550,19 +550,41 @@ take BF16 activations (W4A16). The MLP's activations are chosen by `--mlp` or `Q
 
 | `--mlp` | MLP activations |
 |---|---|
-| `static` (default for now) | NVFP4 with the package's calibrated `input_scale` (block scale = amax x (1/6) / input_scale in E4M3, round to nearest even; as vLLM serves it) |
+| `static` (default) | NVFP4 with the package's calibrated `input_scale` (block scale = amax x (1/6) / input_scale in E4M3, round to nearest even; as vLLM serves it) |
 | `dynamic` | NVFP4 with a scale per token (global scale amax / 2688, the rule of the quantization-aware training) |
 | `bf16` | BF16 (W4A16) |
 
 Against an independent FP32 reference of the same weights without activation quantization, over 17 text
 fixtures (6,765 teacher-forced completion positions, top-32 KL): `bf16` 2.5e-5 (7 top-1 differences), `static`
-1.4e-2 (237), `dynamic` 1.4e-2 (235); vLLM serving the package 1.4e-2 (216). The default is not settled yet.
+1.4e-2 (237), `dynamic` 1.4e-2 (235); vLLM serving the package 1.4e-2 (216).
 Residual lanes, norms, the SwiGLU
 product and logits are FP32 (vLLM keeps the residual, the embedding and the logits in BF16). Keys and values are
 cached in BF16: the sliding layers in rings of window + step positions, the global layers for the whole
 sequence (13 KiB per position). Each GEMM output is one FP32 accumulator over the inputs in ascending order and
-attention folds its tiles in fixed groups of absolute positions, so a row's bits do not depend on the step size
-or on the other rows of a step (`crates/cuda/tests/muse.rs`).
+attention folds its 64-key tiles in fixed groups of 1024 absolute positions, so a row's bits do not depend on the
+step size or on the other rows of a step (`crates/cuda/tests/muse.rs`).
+
+The engine (`crates/engine/src/muse/forward.rs`) keeps one `State` per sequence (its position, token history,
+sliding-layer rings and the global layers' growable caches) and one `Workspace` per engine. `Model::forward`
+runs a step of one sequence (any number of tokens, in prefill chunks of the workspace's size; negative token
+ids are image rows filled by the state's `ImageRows` hook); `Model::step` runs 1 to 16 tokens of each of several
+sequences as one batch (decode and draft verification). `State::truncate` drops rejected positions, and
+`snapshot` / `rewind` reuse a prefix after the rings have wrapped (a ring keeps the last window plus 80
+positions; snapshots copy the rings at a prompt's end). `quench6k muse batch-check` checks that greedy decoding
+alone and batched, verification steps of up to 16 rows with random rejections, the chunked prefill of the same
+tokens, and a rewind to a snapshot give the same logits bit for bit; `muse bench` measures prefill and decode.
+
+Kernels by step size, every one with the bits of the others: steps of up to 16 rows take GEMV kernels that run
+the tile GEMMs' MMA chains, an attention split over the key groups with an ordered fold, and run as CUDA graphs
+with programmatic dependent launch (keyed by row count and the global layers' group count); steps of 1024 rows
+or more decode the W4A16 weights to BF16 (exact) and run a BF16 GEMM with the same chain. The residual adds
+are fused with the next norm and its quantizer, and the gate/up GEMM computes SwiGLU (and the static quantizer
+of the down projection's input) in its epilogue. Switches, each giving the same bits: `QUENCH6K_MUSE_GEMV=0`,
+`QUENCH6K_MUSE_DECODE_ATTN=0`, `QUENCH6K_MUSE_GRAPHS=0`, `QUENCH6K_MUSE_DEQUANT=0`, `QUENCH6K_MUSE_GLU=0`,
+`QUENCH6K_MUSE_ATT_ROWS=4` (prefill attention rows per CTA); `QUENCH6K_MUSE_PROF=1` times each op of eager
+steps (`muse bench --prof`). `QUENCH6K_MUSE_SWA_GROUP=256` folds the sliding layers in groups of 256 positions
+(faster decode beyond the window, different bits: it passes the `ref` gate in the 4-bit modes and the `a16`
+gate in aggregate, but not on every fixture).
 
 `quench6k muse plan --model DIR [--drafter DIR]` checks every tensor's stored format against the quantization
 config (per-layer algorithms, MXFP8 with `weight_scale_inv`) and prints the memory by part; `check-weights`

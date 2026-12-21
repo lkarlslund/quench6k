@@ -193,6 +193,75 @@ pub mod ffi {
             cfg: c_int,
             st: Stream,
         ) -> Error;
+        pub fn quench6k_muse_w4a4_glu(
+            a: *const c_void,
+            a_s: *const c_void,
+            alpha: *const f32,
+            w: *const c_void,
+            ws: *const c_void,
+            ws2: f32,
+            m: c_int,
+            n: c_int,
+            k: c_int,
+            s_out: f32,
+            codes: *mut c_void,
+            scales: *mut c_void,
+            alpha_out: *mut f32,
+            cfg: c_int,
+            st: Stream,
+        ) -> Error;
+        pub fn quench6k_muse_nvfp4_to_bf16(
+            w: *const c_void,
+            ws: *const c_void,
+            n: c_int,
+            k: c_int,
+            glu: c_int,
+            out: *mut c_void,
+            st: Stream,
+        ) -> Error;
+        pub fn quench6k_muse_bf16_glu(
+            a: *const c_void,
+            lda: c_int,
+            wb: *const c_void,
+            ws2: f32,
+            out: *mut c_void,
+            ldo: c_int,
+            m: c_int,
+            n: c_int,
+            k: c_int,
+            st: Stream,
+        ) -> Error;
+        pub fn quench6k_muse_bf16_gemm(
+            a: *const c_void,
+            lda: c_int,
+            wb: *const c_void,
+            ws2: f32,
+            y: *mut f32,
+            ldy: c_int,
+            m: c_int,
+            n: c_int,
+            k: c_int,
+            cfg: c_int,
+            st: Stream,
+        ) -> Error;
+        pub fn quench6k_muse_norm_fused(
+            h: *mut f32,
+            y: *const f32,
+            ldy: c_int,
+            post_gain: *const f32,
+            post_eps: f32,
+            gain: *const f32,
+            eps: f32,
+            rows: c_int,
+            n: c_int,
+            out: *mut c_void,
+            ldo: c_int,
+            s_in: f32,
+            codes: *mut c_void,
+            scales: *mut c_void,
+            alpha: *mut f32,
+            st: Stream,
+        ) -> Error;
         pub fn quench6k_muse_w4a4_gemv(
             a: *const c_void,
             a_s: *const c_void,
@@ -417,6 +486,45 @@ pub fn w4a4(
             n(m),
             n(w.n),
             n(w.k),
+            cfg,
+            s.raw()
+        )
+    )
+}
+
+/// The gate/up W4A4 GEMM (`w` = [gate; up], 2 ff rows) with SwiGLU and the static quantizer (`s_out`) fused into
+/// its epilogue: the down projection's input codes [m, ff/2], scales [m, ff/16] and alpha [m] (= `s_out`), the
+/// bits of [`w4a4`] + [`swiglu`] + [`quantize`]. The outputs must not alias the inputs.
+#[allow(clippy::too_many_arguments)]
+pub fn w4a4_glu(
+    s: &Stream,
+    a: u64,
+    a_s: u64,
+    alpha: u64,
+    w: &Nvfp4,
+    m: usize,
+    s_out: f32,
+    codes: u64,
+    scales: u64,
+    alpha_out: u64,
+    cfg: i32,
+) -> Result<()> {
+    go!(
+        "muse_w4a4_glu",
+        ffi::quench6k_muse_w4a4_glu(
+            p(a),
+            p(a_s),
+            f(alpha),
+            p(w.codes),
+            p(w.scales),
+            w.ws2,
+            n(m),
+            n(w.n),
+            n(w.k),
+            s_out,
+            pm(codes),
+            pm(scales),
+            fm(alpha_out),
             cfg,
             s.raw()
         )
@@ -823,7 +931,10 @@ pub fn attn_decode(
     part: u64,
     out: u64,
 ) -> Result<()> {
-    assert!(map.rpos != 0 && map.caches != 0 && map.kv_step == 0, "attn_decode reads positions and caches from the device");
+    assert!(
+        map.rpos != 0 && map.caches != 0 && map.kv_step == 0,
+        "attn_decode reads positions and caches from the device"
+    );
     go!(
         "muse_attn_decode",
         ffi::quench6k_muse_attn_decode(
@@ -901,6 +1012,146 @@ pub fn w4a4_gemv(
             n(w.n),
             n(w.k),
             cfg,
+            s.raw()
+        )
+    )
+}
+
+/// The NVFP4 matrix decoded to BF16 [n, k] at `out` (exact; the values the W4A16 kernels use).
+/// `glu`: the rows of [gate; up] in the GLU order of [`bf16_glu`].
+pub fn nvfp4_to_bf16(s: &Stream, w: &Nvfp4, glu: bool, out: u64) -> Result<()> {
+    go!(
+        "muse_nvfp4_to_bf16",
+        ffi::quench6k_muse_nvfp4_to_bf16(
+            p(w.codes),
+            p(w.scales),
+            n(w.n),
+            n(w.k),
+            glu as c_int,
+            pm(out),
+            s.raw()
+        )
+    )
+}
+
+/// The gate/up projection ([gate; up] `w`, decoded by [`nvfp4_to_bf16`] with `glu` at `wb`) with SwiGLU fused:
+/// BF16 act [m, n / 2] at `out` (row stride `ldo`), the bits of [`w4a16`] + [`swiglu`]'s BF16 output.
+#[allow(clippy::too_many_arguments)]
+pub fn bf16_glu(
+    s: &Stream,
+    a: u64,
+    lda: usize,
+    w: &Nvfp4,
+    wb: u64,
+    out: u64,
+    ldo: usize,
+    m: usize,
+) -> Result<()> {
+    go!(
+        "muse_bf16_glu",
+        ffi::quench6k_muse_bf16_glu(
+            p(a),
+            n(lda),
+            p(wb),
+            w.ws2,
+            pm(out),
+            n(ldo),
+            n(m),
+            n(w.n),
+            n(w.k),
+            s.raw()
+        )
+    )
+}
+
+/// [`w4a16`] with the weights decoded to BF16 first ([`nvfp4_to_bf16`] of `w` at `wb`): the same bits, faster for
+/// many rows. `cfg` 0: automatic, else a tile variant (benches).
+#[allow(clippy::too_many_arguments)]
+pub fn bf16_gemm(
+    s: &Stream,
+    a: u64,
+    lda: usize,
+    w: &Nvfp4,
+    wb: u64,
+    y: u64,
+    ldy: usize,
+    m: usize,
+    cfg: i32,
+) -> Result<()> {
+    go!(
+        "muse_bf16_gemm",
+        ffi::quench6k_muse_bf16_gemm(
+            p(a),
+            n(lda),
+            p(wb),
+            w.ws2,
+            fm(y),
+            n(ldy),
+            n(m),
+            n(w.n),
+            n(w.k),
+            cfg,
+            s.raw()
+        )
+    )
+}
+
+/// Where [`norm_fused`] puts the normed rows.
+#[derive(Clone, Copy, Debug)]
+pub enum NormOut {
+    /// BF16 [rows, n] with row stride `ld`.
+    Bf16 { out: u64, ld: usize },
+    /// NVFP4 like [`quantize`] (`s_in` > 0 static, 0 dynamic): codes [rows, n/2], scales [rows, n/16], alpha [rows].
+    Codes {
+        codes: u64,
+        scales: u64,
+        alpha: u64,
+        s_in: f32,
+    },
+}
+
+/// The residual add of a sandwich norm (`add` = (y, ldy, post_gain, post_eps): h += norm(y) * post_gain, as
+/// [`norm_add`]), then the RMS norm of h [rows, n] with `gain` into `out`: the bits of [`norm_add`] + [`rmsnorm`]
+/// (+ [`quantize`]).
+#[allow(clippy::too_many_arguments)]
+pub fn norm_fused(
+    s: &Stream,
+    h: u64,
+    add: Option<(u64, usize, u64, f32)>,
+    gain: u64,
+    eps: f32,
+    rows: usize,
+    cols: usize,
+    out: NormOut,
+) -> Result<()> {
+    let (y, ldy, pg, pe) = add.unwrap_or((0, 0, 0, 0.0));
+    let (o, ldo, s_in, codes, scales, alpha) = match out {
+        NormOut::Bf16 { out, ld } => (out, ld, 0.0, 0, 0, 0),
+        NormOut::Codes {
+            codes,
+            scales,
+            alpha,
+            s_in,
+        } => (0, 0, s_in, codes, scales, alpha),
+    };
+    go!(
+        "muse_norm_fused",
+        ffi::quench6k_muse_norm_fused(
+            fm(h),
+            f(y),
+            n(ldy),
+            f(pg),
+            pe,
+            f(gain),
+            eps,
+            n(rows),
+            n(cols),
+            pm(o),
+            n(ldo),
+            s_in,
+            pm(codes),
+            pm(scales),
+            fm(alpha),
             s.raw()
         )
     )

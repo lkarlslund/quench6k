@@ -174,7 +174,12 @@ fn quantize_bitexact() {
 fn w4a16_vs_f64_and_invariant() {
     let s = Stream::new().unwrap();
     let mut rng = Rng::new(11);
-    for &(n, k) in &[(8704usize, 6656usize), (6656, 4096), (200, 6656), (1000, 19968)] {
+    for &(n, k) in &[
+        (8704usize, 6656usize),
+        (6656, 4096),
+        (200, 6656),
+        (1000, 19968),
+    ] {
         let w = rand_nv(&mut rng, n, k);
         let (wd, _keep) = nv_dev(&s, &w, n, k);
         let mmax = 150;
@@ -197,6 +202,11 @@ fn w4a16_vs_f64_and_invariant() {
             (1, CFG_AUTO),
             (1, CFG_LARGE),
             (130, CFG_AUTO),
+            (mmax, 3),
+            (mmax, 4),
+            (mmax, 5),
+            (mmax, 6),
+            (mmax, 7),
         ] {
             s.memset(y.addr(), 0, mmax * n * 4).unwrap();
             w4a16(&s, ab.addr(), k, &wd, y.addr(), ldy, m, cfg).unwrap();
@@ -225,8 +235,28 @@ fn w4a16_vs_f64_and_invariant() {
                 }
             }
         }
-        // The GEMV kernels (up to 16 rows), every variant.
+        // The BF16 GEMM on the decoded weights, every variant.
         let f = full.as_ref().unwrap();
+        let wb = zeros(n * k * 2);
+        nvfp4_to_bf16(&s, &wd, false, wb.addr()).unwrap();
+        for &(m, cfg) in &[
+            (mmax, 1),
+            (mmax, 2),
+            (mmax, 3),
+            (mmax, 4),
+            (mmax, 5),
+            (1, 1),
+            (77, 3),
+        ] {
+            s.memset(y.addr(), 0xff, mmax * n * 4).unwrap();
+            bf16_gemm(&s, ab.addr(), k, &wd, wb.addr(), y.addr(), ldy, m, cfg).unwrap();
+            let got = f32s(&s, y.addr(), m * n);
+            let same = (0..m * n).all(|i| f[i].to_bits() == got[i].to_bits());
+            assert!(
+                same,
+                "w4a16 [{n}, {k}]: BF16 GEMM variant {cfg} of {m} rows differs from the W4A16 GEMM"
+            );
+        }
         for m in [1usize, 2, 3, 8, 9, 16] {
             for cfg in 1..=6 {
                 if m > 8 && [1, 2, 3, 6].contains(&cfg) {
@@ -236,7 +266,10 @@ fn w4a16_vs_f64_and_invariant() {
                 w4a16_gemv(&s, ab.addr(), k, &wd, y.addr(), ldy, m, cfg).unwrap();
                 let got = f32s(&s, y.addr(), m * n);
                 let same = (0..m * n).all(|i| f[i].to_bits() == got[i].to_bits());
-                assert!(same, "w4a16 [{n}, {k}]: GEMV variant {cfg} of {m} rows differs from the tile GEMM");
+                assert!(
+                    same,
+                    "w4a16 [{n}, {k}]: GEMV variant {cfg} of {m} rows differs from the tile GEMM"
+                );
             }
         }
         eprintln!(
@@ -284,6 +317,13 @@ fn w4a4_vs_f64_and_invariant() {
             (1, CFG_AUTO),
             (33, CFG_AUTO),
             (129, CFG_LARGE),
+            (mmax, 3),
+            (mmax, 4),
+            (mmax, 5),
+            (mmax, 6),
+            (mmax, 7),
+            (mmax, 8),
+            (mmax, 9),
         ] {
             s.memset(y.addr(), 0, mmax * n * 4).unwrap();
             w4a4(
@@ -325,10 +365,24 @@ fn w4a4_vs_f64_and_invariant() {
         for m in [1usize, 2, 7, 16] {
             for cfg in 1..=4 {
                 s.memset(y.addr(), 0xff, mmax * n * 4).unwrap();
-                w4a4_gemv(&s, codes.addr(), scales.addr(), alpha.addr(), &wd, y.addr(), n, m, cfg).unwrap();
+                w4a4_gemv(
+                    &s,
+                    codes.addr(),
+                    scales.addr(),
+                    alpha.addr(),
+                    &wd,
+                    y.addr(),
+                    n,
+                    m,
+                    cfg,
+                )
+                .unwrap();
                 let got = f32s(&s, y.addr(), m * n);
                 let same = (0..m * n).all(|i| f[i].to_bits() == got[i].to_bits());
-                assert!(same, "w4a4 [{n}, {k}]: GEMV variant {cfg} of {m} rows differs from the tile GEMM");
+                assert!(
+                    same,
+                    "w4a4 [{n}, {k}]: GEMV variant {cfg} of {m} rows differs from the tile GEMM"
+                );
             }
         }
         eprintln!(
@@ -640,7 +694,9 @@ fn attn_decode_bitwise() {
         let tab = zeros(t * ROPE_HALF * 8);
         let refo = zeros(QW * 2);
         let dec = zeros(64 * QW * 2);
-        let rows_all: Vec<usize> = vec![0, 1, 63, 64, 255, 256, 257, 1023, 1024, 2047, 2048, 2049, 3000, 4095, 4199];
+        let rows_all: Vec<usize> = vec![
+            0, 1, 63, 64, 255, 256, 257, 1023, 1024, 2047, 2048, 2049, 3000, 4095, 4199,
+        ];
         let mut want: Vec<Vec<u16>> = Vec::new();
         // Prefill in one step (positions < t), keeping the queries; with a ring, rows are checked right after
         // their own step (later steps overwrite the ring).
@@ -653,21 +709,69 @@ fn attn_decode_bitwise() {
             let c = step.min(t - at);
             let row = |r: usize| qb.addr() + (r * QKVG * 4) as u64;
             rope_table(&s, at, c, 5e5, tab.addr()).unwrap();
-            attn_prep(&s, row(at), QKVG, c, at, tab.addr(), 1e-5, 3.87, q.addr() + (at * QW * 2) as u64, cache.addr(), ring).unwrap();
-            let mine: Vec<usize> = rows_all.iter().copied().filter(|&r| r >= at && r < at + c).collect();
+            attn_prep(
+                &s,
+                row(at),
+                QKVG,
+                c,
+                at,
+                tab.addr(),
+                1e-5,
+                3.87,
+                q.addr() + (at * QW * 2) as u64,
+                cache.addr(),
+                ring,
+            )
+            .unwrap();
+            let mine: Vec<usize> = rows_all
+                .iter()
+                .copied()
+                .filter(|&r| r >= at && r < at + c)
+                .collect();
             for &r in &mine {
                 // Reference: the tile-sharing kernel, one row.
-                attention(&s, q.addr() + (r * QW * 2) as u64, row(r) + (GCOL * 4) as u64, QKVG, 1, r, cache.addr(), ring, window, 0, refo.addr()).unwrap();
+                attention(
+                    &s,
+                    q.addr() + (r * QW * 2) as u64,
+                    row(r) + (GCOL * 4) as u64,
+                    QKVG,
+                    1,
+                    r,
+                    cache.addr(),
+                    ring,
+                    window,
+                    0,
+                    refo.addr(),
+                )
+                .unwrap();
                 let w: Vec<u16> = s.download::<u16>(refo.addr(), QW).unwrap();
                 // Split kernel: this row alone, then this row among copies of the step's other rows.
                 let rp = map_dev(&[r as i32]);
-                let map = RowMap { rpos: rp.addr(), caches: caches_tab.addr(), ring, ..Default::default() };
+                let map = RowMap {
+                    rpos: rp.addr(),
+                    caches: caches_tab.addr(),
+                    ring,
+                    ..Default::default()
+                };
                 let gmax = attn_groups(window, r);
                 let part = zeros(attn_part_bytes(1, gmax));
                 // The query and gate rows of row r at row 0 of contiguous buffers.
                 let qrow = zeros(QW * 2);
-                s.copy_d2d(qrow.addr(), q.addr() + (r * QW * 2) as u64, QW * 2).unwrap();
-                attn_decode(&s, qrow.addr(), row(r) + (GCOL * 4) as u64, QKVG, 1, &map, window, gmax, part.addr(), dec.addr()).unwrap();
+                s.copy_d2d(qrow.addr(), q.addr() + (r * QW * 2) as u64, QW * 2)
+                    .unwrap();
+                attn_decode(
+                    &s,
+                    qrow.addr(),
+                    row(r) + (GCOL * 4) as u64,
+                    QKVG,
+                    1,
+                    &map,
+                    window,
+                    gmax,
+                    part.addr(),
+                    dec.addr(),
+                )
+                .unwrap();
                 let g1: Vec<u16> = s.download::<u16>(dec.addr(), QW).unwrap();
                 got_all.push((r, w.clone(), g1));
                 want.push(w);
@@ -676,29 +780,66 @@ fn attn_decode_bitwise() {
         }
         let mut n = 0;
         for (r, w, g) in &got_all {
-            assert!(w == g, "window {window} ring {ring}: row {r}: split attention differs");
+            assert!(
+                w == g,
+                "window {window} ring {ring}: row {r}: split attention differs"
+            );
             n += 1;
         }
         // Several rows in one launch (linear caches only: every position is still there).
         if ring == 0 {
             let rows: Vec<i32> = rows_all.iter().map(|&r| r as i32).collect();
             let rp = up(&s, &rows);
-            let map = RowMap { rpos: rp.addr(), caches: caches_tab.addr(), ring, ..Default::default() };
+            let map = RowMap {
+                rpos: rp.addr(),
+                caches: caches_tab.addr(),
+                ring,
+                ..Default::default()
+            };
             let gmax = attn_groups(window, t);
             let part = zeros(attn_part_bytes(rows.len(), gmax));
             let qs = zeros(rows.len() * QW * 2);
             let gs = zeros(rows.len() * QW * 4);
             for (i, &r) in rows_all.iter().enumerate() {
-                s.copy_d2d(qs.addr() + (i * QW * 2) as u64, q.addr() + (r * QW * 2) as u64, QW * 2).unwrap();
-                s.copy_d2d(gs.addr() + (i * QW * 4) as u64, qb.addr() + ((r * QKVG + GCOL) * 4) as u64, QW * 4).unwrap();
+                s.copy_d2d(
+                    qs.addr() + (i * QW * 2) as u64,
+                    q.addr() + (r * QW * 2) as u64,
+                    QW * 2,
+                )
+                .unwrap();
+                s.copy_d2d(
+                    gs.addr() + (i * QW * 4) as u64,
+                    qb.addr() + ((r * QKVG + GCOL) * 4) as u64,
+                    QW * 4,
+                )
+                .unwrap();
             }
-            attn_decode(&s, qs.addr(), gs.addr(), QW, rows.len(), &map, window, gmax, part.addr(), dec.addr()).unwrap();
+            attn_decode(
+                &s,
+                qs.addr(),
+                gs.addr(),
+                QW,
+                rows.len(),
+                &map,
+                window,
+                gmax,
+                part.addr(),
+                dec.addr(),
+            )
+            .unwrap();
             let g: Vec<u16> = s.download::<u16>(dec.addr(), rows.len() * QW).unwrap();
             for (i, w) in want.iter().enumerate() {
-                assert!(&g[i * QW..(i + 1) * QW] == &w[..], "window {window}: row {} in a launch of {} differs", rows_all[i], rows.len());
+                assert!(
+                    &g[i * QW..(i + 1) * QW] == &w[..],
+                    "window {window}: row {} in a launch of {} differs",
+                    rows_all[i],
+                    rows.len()
+                );
             }
         }
-        eprintln!("attn_decode window {window} ring {ring}: {n} rows identical to the tile-sharing kernel");
+        eprintln!(
+            "attn_decode window {window} ring {ring}: {n} rows identical to the tile-sharing kernel"
+        );
     }
 }
 
@@ -719,7 +860,9 @@ fn bench_linear() {
         ("down a4", 6656, 19968, true),
         ("head", 202048, 6656, false),
     ];
-    let only: Vec<String> = std::env::var("MUSE_BENCH").map(|v| v.split(',').map(String::from).collect()).unwrap_or_default();
+    let only: Vec<String> = std::env::var("MUSE_BENCH")
+        .map(|v| v.split(',').map(String::from).collect())
+        .unwrap_or_default();
     for &(name, n, k, a4) in shapes {
         if !only.is_empty() && !only.iter().any(|o| name.starts_with(o.as_str())) {
             continue;
@@ -729,20 +872,46 @@ fn bench_linear() {
         let w: Vec<(Nvfp4, Vec<DeviceBuffer>)> = (0..copies)
             .map(|_| {
                 let codes = DeviceBuffer::new(n * k / 2).unwrap();
-                let scales: Vec<u8> = (0..n * k / 16).map(|_| 0x18 + (rng.next_u64() % 0x48) as u8).collect();
+                let scales: Vec<u8> = (0..n * k / 16)
+                    .map(|_| 0x18 + (rng.next_u64() % 0x48) as u8)
+                    .collect();
                 let sc = up(&s, &scales);
                 s.memset(codes.addr(), 0x5a, n * k / 2).unwrap();
-                (Nvfp4 { codes: codes.addr(), scales: sc.addr(), ws2: 1e-4, n, k }, vec![codes, sc])
+                (
+                    Nvfp4 {
+                        codes: codes.addr(),
+                        scales: sc.addr(),
+                        ws2: 1e-4,
+                        n,
+                        k,
+                    },
+                    vec![codes, sc],
+                )
             })
             .collect();
         let mmax = 2048;
-        let a16: Vec<u16> = rng.vec(mmax * k, -2.0, 2.0).into_iter().map(bf16::from_f32).collect();
+        let a16: Vec<u16> = rng
+            .vec(mmax * k, -2.0, 2.0)
+            .into_iter()
+            .map(bf16::from_f32)
+            .collect();
         let ab = up(&s, &a16);
         let x = rng.vec(16 * k, -3.0, 3.0);
         let xb = up(&s, &x);
         let (codes, scales, alpha) = (zeros(mmax * k / 2), zeros(mmax * k / 16), zeros(mmax * 4));
         for r0 in (0..mmax).step_by(16) {
-            quantize(&s, xb.addr(), k, 16, k, 0.0, codes.addr() + (r0 * k / 2) as u64, scales.addr() + (r0 * k / 16) as u64, alpha.addr() + (r0 * 4) as u64).unwrap();
+            quantize(
+                &s,
+                xb.addr(),
+                k,
+                16,
+                k,
+                0.0,
+                codes.addr() + (r0 * k / 2) as u64,
+                scales.addr() + (r0 * k / 16) as u64,
+                alpha.addr() + (r0 * 4) as u64,
+            )
+            .unwrap();
         }
         let y = zeros(mmax * n * 4);
         let time = |f: &dyn Fn(&Nvfp4)| -> f64 {
@@ -761,9 +930,17 @@ fn bench_linear() {
             v.sort_by(|a, b| a.partial_cmp(b).unwrap());
             v[v.len() / 2]
         };
+        let large_only = std::env::var("MUSE_BENCH_LARGE").is_ok();
         for m in [1usize, 8, 16] {
+            if large_only {
+                break;
+            }
             let mut line = format!("{name:12} m {m:2}:");
-            let cfgs: Vec<i32> = if a4 { vec![-1, 1, 2, 3, 4] } else { vec![-1, 1, 2, 3, 4, 5, 6] };
+            let cfgs: Vec<i32> = if a4 {
+                vec![-1, 1, 2, 3, 4]
+            } else {
+                vec![-1, 1, 2, 3, 4, 5, 6]
+            };
             for cfg in cfgs {
                 if !a4 && m > 8 && [1, 2, 3, 6].contains(&cfg) {
                     continue;
@@ -771,9 +948,31 @@ fn bench_linear() {
                 let t = if a4 {
                     time(&|wi| {
                         if cfg < 0 {
-                            w4a4(&s, codes.addr(), scales.addr(), alpha.addr(), wi, y.addr(), n, m, CFG_SMALL).unwrap()
+                            w4a4(
+                                &s,
+                                codes.addr(),
+                                scales.addr(),
+                                alpha.addr(),
+                                wi,
+                                y.addr(),
+                                n,
+                                m,
+                                CFG_SMALL,
+                            )
+                            .unwrap()
                         } else {
-                            w4a4_gemv(&s, codes.addr(), scales.addr(), alpha.addr(), wi, y.addr(), n, m, cfg).unwrap()
+                            w4a4_gemv(
+                                &s,
+                                codes.addr(),
+                                scales.addr(),
+                                alpha.addr(),
+                                wi,
+                                y.addr(),
+                                n,
+                                m,
+                                cfg,
+                            )
+                            .unwrap()
                         }
                     })
                 } else {
@@ -785,17 +984,400 @@ fn bench_linear() {
                         }
                     })
                 };
-                line += &format!("  {}{cfg}: {:6.1} us {:5.0} GB/s", if cfg < 0 { "tile" } else { "gv" }, t * 1e6, bytes as f64 / t * 1e-9);
+                line += &format!(
+                    "  {}{cfg}: {:6.1} us {:5.0} GB/s",
+                    if cfg < 0 { "tile" } else { "gv" },
+                    t * 1e6,
+                    bytes as f64 / t * 1e-9
+                );
             }
             eprintln!("{line}");
         }
         for m in [2048usize] {
-            let t = if a4 {
-                time(&|wi| w4a4(&s, codes.addr(), scales.addr(), alpha.addr(), wi, y.addr(), n, m, CFG_AUTO).unwrap())
-            } else {
-                time(&|wi| w4a16(&s, ab.addr(), k, wi, y.addr(), n, m, CFG_AUTO).unwrap())
-            };
-            eprintln!("{name:12} m {m}: {:7.1} us {:6.1} TFLOPS", t * 1e6, 2.0 * (m * n * k) as f64 / t * 1e-12);
+            let cfgs: Vec<i32> = std::env::var("MUSE_BENCH_CFGS")
+                .map(|v| v.split(',').map(|c| c.parse().unwrap()).collect())
+                .unwrap_or_else(|_| vec![2, 3, 4, 5, 6, 7]);
+            let mut line = format!("{name:12} m {m}:");
+            if !a4 {
+                let wb = zeros(n * k * 2);
+                let tdq = time(&|wi| nvfp4_to_bf16(&s, wi, false, wb.addr()).unwrap());
+                line += &format!("  dequant {:6.1} us", tdq * 1e6);
+                for cfg in 1..=5 {
+                    let t = time(&|wi| {
+                        bf16_gemm(&s, ab.addr(), k, wi, wb.addr(), y.addr(), n, m, cfg).unwrap()
+                    });
+                    line += &format!(
+                        "  bf{cfg}: {:7.1} us {:6.1} TFLOPS",
+                        t * 1e6,
+                        2.0 * (m * n * k) as f64 / t * 1e-12
+                    );
+                }
+            }
+            for cfg in cfgs {
+                let t = if a4 {
+                    time(&|wi| {
+                        w4a4(
+                            &s,
+                            codes.addr(),
+                            scales.addr(),
+                            alpha.addr(),
+                            wi,
+                            y.addr(),
+                            n,
+                            m,
+                            cfg,
+                        )
+                        .unwrap()
+                    })
+                } else {
+                    time(&|wi| w4a16(&s, ab.addr(), k, wi, y.addr(), n, m, cfg).unwrap())
+                };
+                line += &format!(
+                    "  c{cfg}: {:7.1} us {:6.1} TFLOPS",
+                    t * 1e6,
+                    2.0 * (m * n * k) as f64 / t * 1e-12
+                );
+            }
+            eprintln!("{line}");
         }
     }
+}
+
+/// The gate/up GEMM with the fused SwiGLU + static quantizer epilogue against the three kernels, bitwise.
+#[test]
+#[ignore]
+fn w4a4_glu_bitwise() {
+    let s = Stream::new().unwrap();
+    let mut rng = Rng::new(31);
+    let (ff, k) = (1536usize, 2048usize);
+    let w = rand_nv(&mut rng, 2 * ff, k);
+    let (wd, _keep) = nv_dev(&s, &w, 2 * ff, k);
+    let mmax = 300;
+    let x = rng.vec(mmax * k, -3.0, 3.0);
+    let xb = up(&s, &x);
+    let (codes, scales, alpha) = (zeros(mmax * k / 2), zeros(mmax * k / 16), zeros(mmax * 4));
+    quantize(
+        &s,
+        xb.addr(),
+        k,
+        mmax,
+        k,
+        0.04557292,
+        codes.addr(),
+        scales.addr(),
+        alpha.addr(),
+    )
+    .unwrap();
+    let s_out = 0.0193f32;
+    // Reference: GEMM, SwiGLU, quantizer.
+    let gu = zeros(mmax * 2 * ff * 4);
+    let act = zeros(mmax * ff * 4);
+    let (rc, rs, ra) = (zeros(mmax * ff / 2), zeros(mmax * ff / 16), zeros(mmax * 4));
+    w4a4(
+        &s,
+        codes.addr(),
+        scales.addr(),
+        alpha.addr(),
+        &wd,
+        gu.addr(),
+        2 * ff,
+        mmax,
+        CFG_LARGE,
+    )
+    .unwrap();
+    swiglu(&s, gu.addr(), mmax, ff, act.addr(), 0).unwrap();
+    quantize(
+        &s,
+        act.addr(),
+        ff,
+        mmax,
+        ff,
+        s_out,
+        rc.addr(),
+        rs.addr(),
+        ra.addr(),
+    )
+    .unwrap();
+    let want = (
+        s.download::<u8>(rc.addr(), mmax * ff / 2).unwrap(),
+        s.download::<u8>(rs.addr(), mmax * ff / 16).unwrap(),
+        f32s(&s, ra.addr(), mmax),
+    );
+    let (gc, gs, ga) = (zeros(mmax * ff / 2), zeros(mmax * ff / 16), zeros(mmax * 4));
+    for &(m, cfg) in &[
+        (mmax, 2),
+        (mmax, 3),
+        (mmax, 4),
+        (mmax, 5),
+        (mmax, 6),
+        (1, 1),
+        (16, 1),
+        (77, 2),
+        (mmax, 1),
+    ] {
+        s.memset(gc.addr(), 0xff, mmax * ff / 2).unwrap();
+        s.memset(gs.addr(), 0xff, mmax * ff / 16).unwrap();
+        w4a4_glu(
+            &s,
+            codes.addr(),
+            scales.addr(),
+            alpha.addr(),
+            &wd,
+            m,
+            s_out,
+            gc.addr(),
+            gs.addr(),
+            ga.addr(),
+            cfg,
+        )
+        .unwrap();
+        let got_c = s.download::<u8>(gc.addr(), m * ff / 2).unwrap();
+        let got_s = s.download::<u8>(gs.addr(), m * ff / 16).unwrap();
+        let got_a = f32s(&s, ga.addr(), m);
+        assert!(
+            got_c == want.0[..m * ff / 2],
+            "GLU codes differ (m {m}, cfg {cfg})"
+        );
+        assert!(
+            got_s == want.1[..m * ff / 16],
+            "GLU scales differ (m {m}, cfg {cfg})"
+        );
+        assert!(
+            got_a
+                .iter()
+                .zip(&want.2)
+                .all(|(a, b)| a.to_bits() == b.to_bits()),
+            "GLU alpha differs (m {m}, cfg {cfg})"
+        );
+    }
+    eprintln!("w4a4_glu: codes, scales and alpha identical to w4a4 + swiglu + quantize");
+}
+
+/// The BF16 gate/up GEMM with the fused SwiGLU against the W4A16 GEMM + swiglu (BF16 output), bitwise.
+#[test]
+#[ignore]
+fn bf16_glu_bitwise() {
+    let s = Stream::new().unwrap();
+    let mut rng = Rng::new(37);
+    let (ff, k) = (1536usize, 2048usize);
+    let w = rand_nv(&mut rng, 2 * ff, k);
+    let (wd, _keep) = nv_dev(&s, &w, 2 * ff, k);
+    let mmax = 300;
+    let a16: Vec<u16> = rng
+        .vec(mmax * k, -2.0, 2.0)
+        .into_iter()
+        .map(bf16::from_f32)
+        .collect();
+    let ab = up(&s, &a16);
+    let gu = zeros(mmax * 2 * ff * 4);
+    let want = zeros(mmax * ff * 2);
+    w4a16(&s, ab.addr(), k, &wd, gu.addr(), 2 * ff, mmax, CFG_LARGE).unwrap();
+    swiglu(&s, gu.addr(), mmax, ff, 0, want.addr()).unwrap();
+    let want: Vec<u16> = s.download::<u16>(want.addr(), mmax * ff).unwrap();
+    let wb = zeros(2 * ff * k * 2);
+    nvfp4_to_bf16(&s, &wd, true, wb.addr()).unwrap();
+    let out = zeros(mmax * ff * 2);
+    for m in [mmax, 1, 129] {
+        s.memset(out.addr(), 0xff, mmax * ff * 2).unwrap();
+        bf16_glu(&s, ab.addr(), k, &wd, wb.addr(), out.addr(), ff, m).unwrap();
+        let got: Vec<u16> = s.download::<u16>(out.addr(), m * ff).unwrap();
+        assert!(
+            got == want[..m * ff],
+            "bf16_glu of {m} rows differs from w4a16 + swiglu"
+        );
+    }
+    eprintln!("bf16_glu: identical to w4a16 + swiglu");
+}
+
+/// The fused norms against norm_add + rmsnorm (+ quantize), bitwise; the W4A4 GLU GEMV against the separate
+/// kernels.
+#[test]
+#[ignore]
+fn norm_fused_and_glu_gemv_bitwise() {
+    let s = Stream::new().unwrap();
+    let mut rng = Rng::new(41);
+    let (rows, n) = (37usize, 6656usize);
+    let h0 = rng.vec(rows * n, -3.0, 3.0);
+    let y = rng.vec(rows * n, -40.0, 40.0);
+    let g1: Vec<f32> = rng.vec(n, 0.5, 1.5);
+    let g2: Vec<f32> = rng.vec(n, 0.5, 1.5);
+    let (yb, g1b, g2b) = (up(&s, &y), up(&s, &g1), up(&s, &g2));
+    for add in [false, true] {
+        for mode in 0..3 {
+            // Reference.
+            let h = up(&s, &h0);
+            if add {
+                norm_add(&s, h.addr(), yb.addr(), n, rows, n, g1b.addr(), 1e-6).unwrap();
+            }
+            let (o16, of) = (zeros(rows * n * 2), zeros(rows * n * 4));
+            let (rc, rs, ra) = (zeros(rows * n / 2), zeros(rows * n / 16), zeros(rows * 4));
+            let s_in = if mode == 1 { 0.0193f32 } else { 0.0 };
+            if mode == 0 {
+                rmsnorm(
+                    &s,
+                    h.addr(),
+                    n,
+                    rows,
+                    n,
+                    g2b.addr(),
+                    1e-5,
+                    o16.addr(),
+                    n,
+                    0,
+                    0,
+                )
+                .unwrap();
+            } else {
+                rmsnorm(
+                    &s,
+                    h.addr(),
+                    n,
+                    rows,
+                    n,
+                    g2b.addr(),
+                    1e-5,
+                    0,
+                    0,
+                    of.addr(),
+                    n,
+                )
+                .unwrap();
+                quantize(
+                    &s,
+                    of.addr(),
+                    n,
+                    rows,
+                    n,
+                    s_in,
+                    rc.addr(),
+                    rs.addr(),
+                    ra.addr(),
+                )
+                .unwrap();
+            }
+            let want_h = f32s(&s, h.addr(), rows * n);
+            // Fused.
+            let h2 = up(&s, &h0);
+            let (p16, pc, ps, pa) = (
+                zeros(rows * n * 2),
+                zeros(rows * n / 2),
+                zeros(rows * n / 16),
+                zeros(rows * 4),
+            );
+            let out = if mode == 0 {
+                NormOut::Bf16 {
+                    out: p16.addr(),
+                    ld: n,
+                }
+            } else {
+                NormOut::Codes {
+                    codes: pc.addr(),
+                    scales: ps.addr(),
+                    alpha: pa.addr(),
+                    s_in,
+                }
+            };
+            let addv = if add {
+                Some((yb.addr(), n, g1b.addr(), 1e-6f32))
+            } else {
+                None
+            };
+            norm_fused(&s, h2.addr(), addv, g2b.addr(), 1e-5, rows, n, out).unwrap();
+            let got_h = f32s(&s, h2.addr(), rows * n);
+            assert!(
+                want_h
+                    .iter()
+                    .zip(&got_h)
+                    .all(|(a, b)| a.to_bits() == b.to_bits()),
+                "norm_fused add {add} mode {mode}: h differs"
+            );
+            if mode == 0 {
+                assert!(
+                    s.download::<u16>(o16.addr(), rows * n).unwrap()
+                        == s.download::<u16>(p16.addr(), rows * n).unwrap(),
+                    "norm_fused add {add}: BF16 differs"
+                );
+            } else {
+                assert!(
+                    s.download::<u8>(rc.addr(), rows * n / 2).unwrap()
+                        == s.download::<u8>(pc.addr(), rows * n / 2).unwrap(),
+                    "norm_fused add {add} mode {mode}: codes differ"
+                );
+                assert!(
+                    s.download::<u8>(rs.addr(), rows * n / 16).unwrap()
+                        == s.download::<u8>(ps.addr(), rows * n / 16).unwrap(),
+                    "norm_fused add {add} mode {mode}: scales differ"
+                );
+                let (a1, a2) = (f32s(&s, ra.addr(), rows), f32s(&s, pa.addr(), rows));
+                assert!(
+                    a1.iter().zip(&a2).all(|(a, b)| a.to_bits() == b.to_bits()),
+                    "norm_fused add {add} mode {mode}: alpha differs"
+                );
+            }
+        }
+    }
+    eprintln!("norm_fused: identical to norm_add + rmsnorm (+ quantize), BF16, static and dynamic");
+    // GLU GEMV.
+    let (ff, k) = (1536usize, 2048usize);
+    let w = rand_nv(&mut rng, 2 * ff, k);
+    let (wd, _keep) = nv_dev(&s, &w, 2 * ff, k);
+    let x = rng.vec(16 * k, -3.0, 3.0);
+    let xb = up(&s, &x);
+    let (codes, scales, alpha) = (zeros(16 * k / 2), zeros(16 * k / 16), zeros(16 * 4));
+    quantize(
+        &s,
+        xb.addr(),
+        k,
+        16,
+        k,
+        0.04557292,
+        codes.addr(),
+        scales.addr(),
+        alpha.addr(),
+    )
+    .unwrap();
+    let s_out = 0.0193f32;
+    let (rc, rs, ra) = (zeros(16 * ff / 2), zeros(16 * ff / 16), zeros(16 * 4));
+    w4a4_glu(
+        &s,
+        codes.addr(),
+        scales.addr(),
+        alpha.addr(),
+        &wd,
+        16,
+        s_out,
+        rc.addr(),
+        rs.addr(),
+        ra.addr(),
+        2,
+    )
+    .unwrap();
+    let (gc, gs, ga) = (zeros(16 * ff / 2), zeros(16 * ff / 16), zeros(16 * 4));
+    for m in [1usize, 3, 16] {
+        w4a4_glu(
+            &s,
+            codes.addr(),
+            scales.addr(),
+            alpha.addr(),
+            &wd,
+            m,
+            s_out,
+            gc.addr(),
+            gs.addr(),
+            ga.addr(),
+            9,
+        )
+        .unwrap();
+        assert!(
+            s.download::<u8>(gc.addr(), m * ff / 2).unwrap()
+                == s.download::<u8>(rc.addr(), m * ff / 2).unwrap(),
+            "GLU GEMV of {m} rows: codes differ"
+        );
+        assert!(
+            s.download::<u8>(gs.addr(), m * ff / 16).unwrap()
+                == s.download::<u8>(rs.addr(), m * ff / 16).unwrap(),
+            "GLU GEMV of {m} rows: scales differ"
+        );
+    }
+    eprintln!("w4a4_glu GEMV: identical to the tile kernel");
 }

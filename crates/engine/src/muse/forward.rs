@@ -186,12 +186,15 @@ impl State {
     pub fn plan_bytes(model: &Model, positions: usize) -> usize {
         let piece = quench6k_cuda::vm_granularity().unwrap_or(2 << 20);
         let globals = model.layers.iter().filter(|l| !l.sliding).count();
-        Self::ring_bytes(model) * (1 + SNAPS) + positions * Self::position_bytes(model) + globals * piece
+        Self::ring_bytes(model) * (1 + SNAPS)
+            + positions * Self::position_bytes(model)
+            + globals * piece
     }
 
     /// Device memory the sequence holds now.
     pub fn device_bytes(&self) -> usize {
-        self.ring_bytes * (1 + self.snaps.len()) + self.globals.iter().map(|b| b.mapped()).sum::<usize>()
+        self.ring_bytes * (1 + self.snaps.len())
+            + self.globals.iter().map(|b| b.mapped()).sum::<usize>()
     }
 
     /// Positions every global cache has memory for.
@@ -211,7 +214,9 @@ impl State {
         if want <= self.mapped_positions() {
             return Ok(());
         }
-        let ahead = want.max(self.mapped_positions() + RESERVE_STEP).min(self.cap);
+        let ahead = want
+            .max(self.mapped_positions() + RESERVE_STEP)
+            .min(self.cap);
         for b in self.globals.iter_mut() {
             match b.map_to(ahead * KV_BYTES) {
                 Err(_) if ahead > want => b.map_to(want * KV_BYTES),
@@ -258,7 +263,11 @@ impl State {
     /// Back to position `pos` (<= the current one), e.g. after a step's rejected drafts. Fails when the rings
     /// no longer hold the window before it (more than about [`RING_MARGIN`] positions behind the furthest step).
     pub fn truncate(&mut self, pos: usize) -> Result<()> {
-        ensure!(pos <= self.pos, "truncate to {pos} past the position {}", self.pos);
+        ensure!(
+            pos <= self.pos,
+            "truncate to {pos} past the position {}",
+            self.pos
+        );
         ensure!(
             self.ring_ok(pos, self.ring_hi),
             "truncate to {pos}: the rings hold positions from {}",
@@ -302,15 +311,28 @@ impl State {
     /// held (`keys`: the prompt's images, which the sequence holds afterwards), and where the live rings or a
     /// snapshot's still hold the window before it.
     pub fn rewind(&mut self, prompt: &[i32], keys: &[(usize, u64)], s: &Stream) -> Result<usize> {
-        let common = self.history.iter().zip(prompt).take_while(|(a, b)| a == b).count();
-        let same = self.image_keys.iter().zip(keys).take_while(|(a, b)| a == b).count();
+        let common = self
+            .history
+            .iter()
+            .zip(prompt)
+            .take_while(|(a, b)| a == b)
+            .count();
+        let same = self
+            .image_keys
+            .iter()
+            .zip(keys)
+            .take_while(|(a, b)| a == b)
+            .count();
         let image_limit = match (self.image_keys.get(same), keys.get(same)) {
             (Some(a), Some(b)) => a.0.min(b.0),
             (Some(a), None) => a.0,
             (None, Some(b)) => b.0,
             (None, None) => usize::MAX,
         };
-        let limit = common.min(prompt.len().saturating_sub(1)).min(image_limit).min(self.pos);
+        let limit = common
+            .min(prompt.len().saturating_sub(1))
+            .min(image_limit)
+            .min(self.pos);
         self.image_keys = keys.to_vec();
         // The live rings, else the snapshot that keeps the most.
         let mut b = 0;
@@ -385,7 +407,11 @@ impl State {
         let mut out = Vec::new();
         for b in &self.globals {
             let n = self.pos * KV_BYTES;
-            out.push(if n == 0 { 0 } else { quench6k_cuda::device_checksum(b.addr(), n, s)? });
+            out.push(if n == 0 {
+                0
+            } else {
+                quench6k_cuda::device_checksum(b.addr(), n, s)?
+            });
         }
         // Ring slots of positions max(0, pos - window) .. pos, in position order.
         let lo = self.pos.saturating_sub(self.window);
@@ -393,7 +419,10 @@ impl State {
             return Ok(out);
         }
         let tmp = DeviceBuffer::new((self.pos - lo) * KV_BYTES)?;
-        let sliding = self.addr.iter().filter(|a| !self.globals.iter().any(|b| b.addr() == **a));
+        let sliding = self
+            .addr
+            .iter()
+            .filter(|a| !self.globals.iter().any(|b| b.addr() == **a));
         for &a in sliding {
             // At most two runs of slots (the ring wraps once within a window).
             let mut p = lo;
@@ -406,7 +435,11 @@ impl State {
                 )?;
                 p += run;
             }
-            out.push(quench6k_cuda::device_checksum(tmp.addr(), (self.pos - lo) * KV_BYTES, s)?);
+            out.push(quench6k_cuda::device_checksum(
+                tmp.addr(),
+                (self.pos - lo) * KV_BYTES,
+                s,
+            )?);
         }
         Ok(out)
     }
@@ -430,8 +463,6 @@ pub struct Workspace {
     pub h: u64,
     /// BF16 projection input [chunk, max(D, FF)].
     pub a16: u64,
-    /// FP32 norm output [chunk, D] (the MLP quantizer's input).
-    pub af: u64,
     pub qkvg: u64,
     pub q16: u64,
     pub att16: u64,
@@ -445,6 +476,14 @@ pub struct Workspace {
     pub codes: u64,
     pub scales: u64,
     pub alpha: u64,
+    /// The gate/up input's NVFP4 activations when the down input is written by the fused epilogue: codes
+    /// [chunk, D / 2], scales [chunk, D / 16], alpha [chunk].
+    codes_in: u64,
+    scales_in: u64,
+    alpha_in: u64,
+    /// BF16 weights of one projection for big steps (0: none), and its size.
+    wbf: u64,
+    wbf_bytes: usize,
     pub rope: u64,
     /// I32 [3 chunk]: a step's tokens, then its rows' positions, then their sequences.
     rows: u64,
@@ -484,7 +523,10 @@ impl Workspace {
     /// A workspace for steps of up to `chunk` rows, batched steps of up to `seqs` sequences ([`Model::step`]) and
     /// logits of up to `head_rows` rows.
     pub fn with_seqs(model: &Model, chunk: usize, head_rows: usize, seqs: usize) -> Result<Self> {
-        ensure!(chunk > 0 && head_rows > 0 && seqs > 0, "workspace of {chunk} rows, {head_rows} logit rows, {seqs} sequences");
+        ensure!(
+            chunk > 0 && head_rows > 0 && seqs > 0,
+            "workspace of {chunk} rows, {head_rows} logit rows, {seqs} sequences"
+        );
         let v = model.cfg.vocab;
         let mut bufs = Vec::new();
         let mut alloc = |bytes: usize| -> Result<u64> {
@@ -495,6 +537,12 @@ impl Workspace {
         };
         let c = chunk;
         let am_scratch = k::argmax_scratch(head_rows, v);
+        // The biggest W4A16 matrix of a block (the MLP's in BF16 mode).
+        let wbf_bytes = 2 * if model.mlp == MlpAct::Bf16 {
+            2 * FF * D
+        } else {
+            QKVG * D
+        };
         let layers = model.layers.len();
         Ok(Self {
             chunk,
@@ -502,7 +550,6 @@ impl Workspace {
             seqs,
             h: alloc(c * D * 4)?,
             a16: alloc(c * FF * 2)?,
-            af: alloc(c * D * 4)?,
             qkvg: alloc(c * QKVG * 4)?,
             q16: alloc(c * mk::QW * 2)?,
             att16: alloc(c * mk::QW * 2)?,
@@ -512,10 +559,23 @@ impl Workspace {
             codes: alloc(c * FF / 2)?,
             scales: alloc(c * FF / 16)?,
             alpha: alloc(c * 4)?,
+            codes_in: alloc(c * D / 2)?,
+            scales_in: alloc(c * D / 16)?,
+            alpha_in: alloc(c * 4)?,
+            wbf: if c >= DEQUANT_ROWS {
+                alloc(wbf_bytes)?
+            } else {
+                0
+            },
+            wbf_bytes,
             rope: alloc(c * mk::ROPE_HALF * 8)?,
             rows: alloc(3 * c * 4)?,
             tables: alloc(layers * seqs * 8)?,
-            kv_step: if c > DIRECT_ROWS { alloc(c * KV_BYTES)? } else { 0 },
+            kv_step: if c > DIRECT_ROWS {
+                alloc(c * KV_BYTES)?
+            } else {
+                0
+            },
             logits: alloc(head_rows * v * 4)?,
             targets: alloc(head_rows * 4)?,
             lse: alloc(head_rows * 4)?,
@@ -543,7 +603,8 @@ impl Workspace {
     }
 
     pub fn device_bytes(&self) -> usize {
-        self._bufs.iter().map(|b| b.bytes()).sum::<usize>() + self.part.borrow().as_ref().map_or(0, |b| b.bytes())
+        self._bufs.iter().map(|b| b.bytes()).sum::<usize>()
+            + self.part.borrow().as_ref().map_or(0, |b| b.bytes())
     }
 
     /// The decode attention's partials buffer, at least `bytes` (allocated or grown when smaller).
@@ -657,7 +718,11 @@ pub mod prof {
             v.sort_by(|a, b| b.1.0.partial_cmp(&a.1.0).unwrap());
             let mut out = format!("total {all:.2} ms\n");
             for (k, (ms, n)) in v {
-                out += &format!("  {k:16} {ms:9.3} ms {:5.1}% {n:6} calls {:8.1} us/call\n", 100.0 * ms / all, 1e3 * ms / *n as f64);
+                out += &format!(
+                    "  {k:16} {ms:9.3} ms {:5.1}% {n:6} calls {:8.1} us/call\n",
+                    100.0 * ms / all,
+                    1e3 * ms / *n as f64
+                );
             }
             out
         })
@@ -666,6 +731,22 @@ pub mod prof {
     pub fn reset() {
         TOTAL.with(|t| t.borrow_mut().clear());
     }
+}
+
+/// Steps of at least this many rows run the W4A16 projections as BF16 GEMMs on decoded weights
+/// (QUENCH6K_MUSE_DEQUANT=0: the W4A16 kernel, the same bits).
+const DEQUANT_ROWS: usize = 1024;
+
+fn dequant_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("QUENCH6K_MUSE_DEQUANT").map_or(true, |v| v != "0"))
+}
+
+/// Static-MLP steps take the gate/up GEMM with the fused SwiGLU + quantizer epilogue (QUENCH6K_MUSE_GLU=0: the
+/// separate kernels, the same bits).
+fn glu_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("QUENCH6K_MUSE_GLU").map_or(true, |v| v != "0"))
 }
 
 /// A sequence's rows in a step.
@@ -679,11 +760,23 @@ impl Model {
     /// One step of one sequence: `tokens` (1 ..= `ws.chunk`; ids < 0 are image rows, see [`ImageRows`]) at the
     /// sequence's next positions through every block. The residual after the last block stays in `ws.h` for
     /// [`Model::logits`].
-    pub fn forward(&self, st: &mut State, ws: &Workspace, s: &Stream, tokens: &[i32]) -> Result<()> {
+    pub fn forward(
+        &self,
+        st: &mut State,
+        ws: &Workspace,
+        s: &Stream,
+        tokens: &[i32],
+    ) -> Result<()> {
         let t = tokens.len();
-        ensure!((1..=ws.chunk).contains(&t), "{t} tokens in a step (1 to {})", ws.chunk);
         ensure!(
-            tokens.iter().all(|&x| x < 0 || (x as usize) < self.cfg.vocab),
+            (1..=ws.chunk).contains(&t),
+            "{t} tokens in a step (1 to {})",
+            ws.chunk
+        );
+        ensure!(
+            tokens
+                .iter()
+                .all(|&x| x < 0 || (x as usize) < self.cfg.vocab),
             "token id outside the vocabulary"
         );
         ensure!(
@@ -691,10 +784,24 @@ impl Model {
             "image placeholders without image rows"
         );
         self.prepare(st, t)?;
-        let segs = [Seg { row0: 0, t, pos0: st.pos }];
+        let segs = [Seg {
+            row0: 0,
+            t,
+            pos0: st.pos,
+        }];
         self.upload_rows(ws, s, &[&*st], &segs, &[tokens])?;
-        let images = st.images.as_deref().filter(|_| tokens.iter().any(|&x| x < 0));
-        self.run(&[&*st], &segs, ws, s, t, images.map(|img| (img, st.pos, tokens)))?;
+        let images = st
+            .images
+            .as_deref()
+            .filter(|_| tokens.iter().any(|&x| x < 0));
+        self.run(
+            &[&*st],
+            &segs,
+            ws,
+            s,
+            t,
+            images.map(|img| (img, st.pos, tokens)),
+        )?;
         Self::advance(st, tokens);
         Ok(())
     }
@@ -702,7 +809,13 @@ impl Model {
     /// One step of several sequences (at most `ws.seqs`, each with 1 ..= [`MAX_STEP`] tokens, no image rows): rows
     /// in `ws.h` sequence by sequence. Each sequence's rows, caches and logits get the bits of its step alone
     /// ([`Model::forward`]).
-    pub fn step(&self, states: &mut [&mut State], ws: &Workspace, s: &Stream, tokens: &[&[i32]]) -> Result<()> {
+    pub fn step(
+        &self,
+        states: &mut [&mut State],
+        ws: &Workspace,
+        s: &Stream,
+        tokens: &[&[i32]],
+    ) -> Result<()> {
         let n = states.len();
         ensure!(
             n == tokens.len() && (1..=ws.seqs).contains(&n),
@@ -711,7 +824,11 @@ impl Model {
             ws.seqs
         );
         let t: usize = tokens.iter().map(|x| x.len()).sum();
-        ensure!(t <= ws.chunk, "batched step of {t} rows (workspace {})", ws.chunk);
+        ensure!(
+            t <= ws.chunk,
+            "batched step of {t} rows (workspace {})",
+            ws.chunk
+        );
         let mut segs = Vec::with_capacity(n);
         let mut row0 = 0;
         for (st, toks) in states.iter_mut().zip(tokens) {
@@ -721,11 +838,16 @@ impl Model {
                 toks.len()
             );
             ensure!(
-                toks.iter().all(|&x| x >= 0 && (x as usize) < self.cfg.vocab),
+                toks.iter()
+                    .all(|&x| x >= 0 && (x as usize) < self.cfg.vocab),
                 "token id outside the vocabulary"
             );
             self.prepare(st, toks.len())?;
-            segs.push(Seg { row0, t: toks.len(), pos0: st.pos });
+            segs.push(Seg {
+                row0,
+                t: toks.len(),
+                pos0: st.pos,
+            });
             row0 += toks.len();
         }
         let refs: Vec<&State> = states.iter().map(|st| &**st).collect();
@@ -744,7 +866,10 @@ impl Model {
             st.pos + t,
             st.cap
         );
-        ensure!(st.addr.len() == self.layers.len(), "a state of another model");
+        ensure!(
+            st.addr.len() == self.layers.len(),
+            "a state of another model"
+        );
         st.reserve(st.pos + t)
     }
 
@@ -756,7 +881,14 @@ impl Model {
     }
 
     /// Tokens, row positions and sequences, and the per-layer cache tables of a step.
-    fn upload_rows(&self, ws: &Workspace, s: &Stream, states: &[&State], segs: &[Seg], tokens: &[&[i32]]) -> Result<()> {
+    fn upload_rows(
+        &self,
+        ws: &Workspace,
+        s: &Stream,
+        states: &[&State],
+        segs: &[Seg],
+        tokens: &[&[i32]],
+    ) -> Result<()> {
         let t: usize = segs.iter().map(|g| g.t).sum();
         let mut v = Vec::with_capacity(3 * ws.chunk);
         for toks in tokens {
@@ -782,14 +914,27 @@ impl Model {
     }
 
     /// The embedding (and image rows) and the blocks over a step's rows; small steps as CUDA graphs.
-    fn run(&self, states: &[&State], segs: &[Seg], ws: &Workspace, s: &Stream, t: usize, images: Option<(&dyn ImageRows, usize, &[i32])>) -> Result<()> {
+    fn run(
+        &self,
+        states: &[&State],
+        segs: &[Seg],
+        ws: &Workspace,
+        s: &Stream,
+        t: usize,
+        images: Option<(&dyn ImageRows, usize, &[i32])>,
+    ) -> Result<()> {
         prof::mark(s, "start")?;
         let plan = self.plan(states, segs, t);
         if plan.split {
             // The partials buffer before any capture (it may grow).
             ws.part(mk::attn_part_bytes(t, plan.gmax_s.max(plan.gmax_g)))?;
         }
-        let graph = plan.split && images.is_none() && ws.dump.is_none() && ws.taps.is_none() && graphs_on() && !prof::on();
+        let graph = plan.split
+            && images.is_none()
+            && ws.dump.is_none()
+            && ws.taps.is_none()
+            && graphs_on()
+            && !prof::on();
         if graph {
             let key = (t, plan.gmax_g, ws.part(0)?);
             if let Some(g) = ws.graphs.borrow().get(&key) {
@@ -820,6 +965,27 @@ impl Model {
         self.body(states, segs, ws, s, t, &plan)
     }
 
+    /// A W4A16 projection of a step's rows: big steps decode the weights to BF16 first, then the BF16 GEMM (the
+    /// same bits).
+    #[allow(clippy::too_many_arguments)]
+    fn lin16(
+        ws: &Workspace,
+        s: &Stream,
+        a: u64,
+        lda: usize,
+        w: &mk::Nvfp4,
+        y: u64,
+        ldy: usize,
+        t: usize,
+    ) -> Result<()> {
+        if t >= DEQUANT_ROWS && ws.wbf != 0 && w.n * w.k * 2 <= ws.wbf_bytes && dequant_on() {
+            mk::nvfp4_to_bf16(s, w, false, ws.wbf)?;
+            mk::bf16_gemm(s, a, lda, w, ws.wbf, y, ldy, t, mk::CFG_AUTO)
+        } else {
+            mk::w4a16(s, a, lda, w, y, ldy, t, mk::CFG_AUTO)
+        }
+    }
+
     fn plan(&self, states: &[&State], segs: &[Seg], t: usize) -> Plan {
         let n = states.len();
         // One sequence's big step: the sliding layers' keys go through the step buffer.
@@ -829,27 +995,49 @@ impl Model {
         let max_pos = segs.iter().map(|g| g.pos0 + g.t - 1).max().unwrap_or(0);
         // Global layers: groups in buckets (one graph per bucket).
         let gmax_g = mk::attn_groups(0, max_pos).next_multiple_of(GROUP_BUCKET);
-        Plan { big, split, gmax_s: mk::attn_groups(self.cfg.window, 0), gmax_g }
+        Plan {
+            big,
+            split,
+            gmax_s: mk::attn_groups(self.cfg.window, 0),
+            gmax_g,
+        }
     }
 
     /// The blocks over a step's rows (embedded in `ws.h`).
-    fn body(&self, states: &[&State], segs: &[Seg], ws: &Workspace, s: &Stream, t: usize, plan: &Plan) -> Result<()> {
+    fn body(
+        &self,
+        states: &[&State],
+        segs: &[Seg],
+        ws: &Workspace,
+        s: &Stream,
+        t: usize,
+        plan: &Plan,
+    ) -> Result<()> {
         let cfg = &self.cfg;
         let rpos = ws.rows + (ws.chunk * 4) as u64;
         let rseq = ws.rows + (2 * ws.chunk * 4) as u64;
-        let Plan { big, split, gmax_s, gmax_g } = *plan;
+        let Plan {
+            big,
+            split,
+            gmax_s,
+            gmax_g,
+        } = *plan;
         mk::rope_table_at(s, 0, rpos, t, cfg.theta, ws.rope)?;
         prof::mark(s, "rope")?;
         self.dump(ws, s, "emb", t)?;
         let cfg_auto = mk::CFG_AUTO;
         let ring = states[0].ring;
+        let a16 = mk::NormOut::Bf16 { out: ws.a16, ld: D };
+        // Each norm after the first is fused with the residual add before it (the same bits).
+        if let Some(l) = self.layers.first() {
+            mk::norm_fused(s, ws.h, None, l.norms[0], cfg.eps, t, D, a16)?;
+            prof::mark(s, "norm")?;
+        }
         for (i, l) in self.layers.iter().enumerate() {
             let ring_l = if l.sliding { ring } else { 0 };
             let kv_step = if big && l.sliding { ws.kv_step } else { 0 };
-            // Attention.
-            mk::rmsnorm(s, ws.h, D, t, D, l.norms[0], cfg.eps, ws.a16, D, 0, 0)?;
-            prof::mark(s, "norm")?;
-            mk::w4a16(s, ws.a16, D, &l.qkvg, ws.qkvg, QKVG, t, cfg_auto)?;
+            // Attention (a16: norm_pre_attn(h)).
+            Self::lin16(ws, s, ws.a16, D, &l.qkvg, ws.qkvg, QKVG, t)?;
             prof::mark(s, "qkvg")?;
             let map = mk::RowMap {
                 pos0: 0,
@@ -876,23 +1064,34 @@ impl Model {
             if split {
                 let gmax = if l.sliding { gmax_s } else { gmax_g };
                 let part = ws.part(mk::attn_part_bytes(t, gmax))?;
-                mk::attn_decode(s, ws.q16, ws.qkvg + (mk::GCOL * 4) as u64, QKVG, t, &map, window, gmax, part, ws.att16)?;
+                mk::attn_decode(
+                    s,
+                    ws.q16,
+                    ws.qkvg + (mk::GCOL * 4) as u64,
+                    QKVG,
+                    t,
+                    &map,
+                    window,
+                    gmax,
+                    part,
+                    ws.att16,
+                )?;
                 prof::mark(s, "attn_split")?;
             } else {
                 for (j, g) in segs.iter().enumerate() {
-                let q = ws.q16 + (g.row0 * mk::QW * 2) as u64;
-                mk::attention(
-                    s,
-                    q,
-                    ws.qkvg + ((g.row0 * QKVG + mk::GCOL) * 4) as u64,
-                    QKVG,
-                    g.t,
-                    g.pos0,
-                    states[j].addr[i],
-                    ring_l,
-                    window,
-                    kv_step,
-                    ws.att16 + (g.row0 * mk::QW * 2) as u64,
+                    let q = ws.q16 + (g.row0 * mk::QW * 2) as u64;
+                    mk::attention(
+                        s,
+                        q,
+                        ws.qkvg + ((g.row0 * QKVG + mk::GCOL) * 4) as u64,
+                        QKVG,
+                        g.t,
+                        g.pos0,
+                        states[j].addr[i],
+                        ring_l,
+                        window,
+                        kv_step,
+                        ws.att16 + (g.row0 * mk::QW * 2) as u64,
                     )?;
                 }
                 prof::mark(s, "attn_tiles")?;
@@ -901,40 +1100,125 @@ impl Model {
                 mk::ring_store(s, kv_step, t, segs[0].pos0, ring, states[0].addr[i])?;
                 prof::mark(s, "ring_store")?;
             }
-            mk::w4a16(s, ws.att16, mk::QW, &l.o, ws.y, D, t, cfg_auto)?;
+            Self::lin16(ws, s, ws.att16, mk::QW, &l.o, ws.y, D, t)?;
             prof::mark(s, "o")?;
-            mk::norm_add(s, ws.h, ws.y, D, t, D, l.norms[1], cfg.post_eps)?;
-            prof::mark(s, "norm_add")?;
+            // h += norm_post_attn(o); the MLP's input norm_pre_ff(h) per mode.
+            let st_in = |x: f32| if self.mlp == MlpAct::Static { x } else { 0.0 };
+            let glu = self.mlp == MlpAct::Static && glu_on();
+            let mlp_in = match self.mlp {
+                MlpAct::Bf16 => a16,
+                _ if glu => mk::NormOut::Codes {
+                    codes: ws.codes_in,
+                    scales: ws.scales_in,
+                    alpha: ws.alpha_in,
+                    s_in: l.gu_in,
+                },
+                _ => mk::NormOut::Codes {
+                    codes: ws.codes,
+                    scales: ws.scales,
+                    alpha: ws.alpha,
+                    s_in: st_in(l.gu_in),
+                },
+            };
+            mk::norm_fused(
+                s,
+                ws.h,
+                Some((ws.y, D, l.norms[1], cfg.post_eps)),
+                l.norms[2],
+                cfg.eps,
+                t,
+                D,
+                mlp_in,
+            )?;
+            prof::mark(s, "norm_add_norm")?;
             // MLP.
             match self.mlp {
+                MlpAct::Bf16 if t >= DEQUANT_ROWS && ws.wbf != 0 && dequant_on() => {
+                    // Decoded weights in the GLU order, SwiGLU in the GEMM's epilogue (the same bits).
+                    mk::nvfp4_to_bf16(s, &l.gu, true, ws.wbf)?;
+                    // BF16 act in the (FP32-sized) act buffer: a16 is the GEMM's input.
+                    mk::bf16_glu(s, ws.a16, D, &l.gu, ws.wbf, ws.act, FF, t)?;
+                    prof::mark(s, "gate_up_glu")?;
+                    Self::lin16(ws, s, ws.act, FF, &l.down, ws.y, D, t)?;
+                    prof::mark(s, "down")?;
+                }
                 MlpAct::Bf16 => {
-                    mk::rmsnorm(s, ws.h, D, t, D, l.norms[2], cfg.eps, ws.a16, D, 0, 0)?;
-                    prof::mark(s, "norm")?;
-                    mk::w4a16(s, ws.a16, D, &l.gu, ws.gu, 2 * FF, t, cfg_auto)?;
+                    Self::lin16(ws, s, ws.a16, D, &l.gu, ws.gu, 2 * FF, t)?;
                     prof::mark(s, "gate_up")?;
                     mk::swiglu(s, ws.gu, t, FF, 0, ws.a16)?;
                     prof::mark(s, "swiglu")?;
-                    mk::w4a16(s, ws.a16, FF, &l.down, ws.y, D, t, cfg_auto)?;
+                    Self::lin16(ws, s, ws.a16, FF, &l.down, ws.y, D, t)?;
+                    prof::mark(s, "down")?;
+                }
+                _ if glu => {
+                    // SwiGLU and the down input's quantizer in the gate/up GEMM's epilogue (the same bits).
+                    mk::w4a4_glu(
+                        s,
+                        ws.codes_in,
+                        ws.scales_in,
+                        ws.alpha_in,
+                        &l.gu,
+                        t,
+                        l.down_in,
+                        ws.codes,
+                        ws.scales,
+                        ws.alpha,
+                        cfg_auto,
+                    )?;
+                    prof::mark(s, "gate_up_glu")?;
+                    mk::w4a4(
+                        s, ws.codes, ws.scales, ws.alpha, &l.down, ws.y, D, t, cfg_auto,
+                    )?;
                     prof::mark(s, "down")?;
                 }
                 MlpAct::Static | MlpAct::Dynamic => {
-                    let st_in = |x: f32| if self.mlp == MlpAct::Static { x } else { 0.0 };
-                    mk::rmsnorm(s, ws.h, D, t, D, l.norms[2], cfg.eps, 0, 0, ws.af, D)?;
-                    prof::mark(s, "norm")?;
-                    mk::quantize(s, ws.af, D, t, D, st_in(l.gu_in), ws.codes, ws.scales, ws.alpha)?;
-                    prof::mark(s, "quantize")?;
-                    mk::w4a4(s, ws.codes, ws.scales, ws.alpha, &l.gu, ws.gu, 2 * FF, t, cfg_auto)?;
+                    mk::w4a4(
+                        s,
+                        ws.codes,
+                        ws.scales,
+                        ws.alpha,
+                        &l.gu,
+                        ws.gu,
+                        2 * FF,
+                        t,
+                        cfg_auto,
+                    )?;
                     prof::mark(s, "gate_up")?;
                     mk::swiglu(s, ws.gu, t, FF, ws.act, 0)?;
                     prof::mark(s, "swiglu")?;
-                    mk::quantize(s, ws.act, FF, t, FF, st_in(l.down_in), ws.codes, ws.scales, ws.alpha)?;
+                    mk::quantize(
+                        s,
+                        ws.act,
+                        FF,
+                        t,
+                        FF,
+                        st_in(l.down_in),
+                        ws.codes,
+                        ws.scales,
+                        ws.alpha,
+                    )?;
                     prof::mark(s, "quantize")?;
-                    mk::w4a4(s, ws.codes, ws.scales, ws.alpha, &l.down, ws.y, D, t, cfg_auto)?;
+                    mk::w4a4(
+                        s, ws.codes, ws.scales, ws.alpha, &l.down, ws.y, D, t, cfg_auto,
+                    )?;
                     prof::mark(s, "down")?;
                 }
             }
-            mk::norm_add(s, ws.h, ws.y, D, t, D, l.norms[3], cfg.post_eps)?;
-            prof::mark(s, "norm_add")?;
+            // h += norm_post_ff(mlp); the next layer's norm_pre_attn(h).
+            match self.layers.get(i + 1) {
+                Some(next) => mk::norm_fused(
+                    s,
+                    ws.h,
+                    Some((ws.y, D, l.norms[3], cfg.post_eps)),
+                    next.norms[0],
+                    cfg.eps,
+                    t,
+                    D,
+                    a16,
+                )?,
+                None => mk::norm_add(s, ws.h, ws.y, D, t, D, l.norms[3], cfg.post_eps)?,
+            }
+            prof::mark(s, "norm_add_norm")?;
             if let Some(taps) = ws.taps
                 && let Some(j) = TAP_LAYERS.iter().position(|&x| x == i)
             {
@@ -960,17 +1244,41 @@ impl Model {
 
     /// Logits FP32 [rows, vocab] in `ws.logits` of rows row0 .. row0 + rows of the last step.
     pub fn logits(&self, ws: &Workspace, s: &Stream, row0: usize, rows: usize) -> Result<()> {
-        ensure!(rows <= ws.head_rows, "{rows} logit rows (workspace {})", ws.head_rows);
+        ensure!(
+            rows <= ws.head_rows,
+            "{rows} logit rows (workspace {})",
+            ws.head_rows
+        );
         if rows == 0 {
             bail!("no logit rows");
         }
         let v = self.cfg.vocab;
         let h = ws.h + (row0 * D * 4) as u64;
-        mk::rmsnorm(s, h, D, rows, D, self.final_norm, self.cfg.eps, ws.a16, D, 0, 0)?;
+        mk::rmsnorm(
+            s,
+            h,
+            D,
+            rows,
+            D,
+            self.final_norm,
+            self.cfg.eps,
+            ws.a16,
+            D,
+            0,
+            0,
+        )?;
         prof::mark(s, "final_norm")?;
         mk::w4a16(s, ws.a16, D, &self.head, ws.logits, v, rows, mk::CFG_AUTO)?;
         prof::mark(s, "head")?;
-        mk::softcap(s, ws.logits, rows, v, v, self.cfg.output_multiplier, self.cfg.softcap)?;
+        mk::softcap(
+            s,
+            ws.logits,
+            rows,
+            v,
+            v,
+            self.cfg.output_multiplier,
+            self.cfg.softcap,
+        )?;
         prof::mark(s, "softcap")?;
         prof::flush()
     }

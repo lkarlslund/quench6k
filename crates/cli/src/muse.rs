@@ -232,10 +232,24 @@ pub fn run(cmd: MuseCmd) -> Result<()> {
             let (m, s) = load(&model, mlp.as_deref(), layers)?;
             let prompts = fixture
                 .iter()
-                .map(|f| Ok((f.file_name().map(|x| x.to_string_lossy().to_string()).unwrap_or_default(), prompt_of(f)?)))
+                .map(|f| {
+                    Ok((
+                        f.file_name()
+                            .map(|x| x.to_string_lossy().to_string())
+                            .unwrap_or_default(),
+                        prompt_of(f)?,
+                    ))
+                })
                 .collect::<Result<Vec<_>>>()?;
             let ok = batch_check(&m, &s, &prompts, n, chunk, rows)?;
-            println!("{}", if ok { "batch-check: all identical" } else { "batch-check: DIFFERENCES" });
+            println!(
+                "{}",
+                if ok {
+                    "batch-check: all identical"
+                } else {
+                    "batch-check: DIFFERENCES"
+                }
+            );
             ensure!(ok, "batch-check found differences");
             Ok(())
         }
@@ -742,7 +756,12 @@ fn generate(
 }
 
 /// Checksums of logit rows row0 .. row0 + rows.
-fn logit_sums(m: &Model, ws: &Workspace, s: &quench6k_cuda::Stream, rows: usize) -> Result<Vec<u64>> {
+fn logit_sums(
+    m: &Model,
+    ws: &Workspace,
+    s: &quench6k_cuda::Stream,
+    rows: usize,
+) -> Result<Vec<u64>> {
     let v = m.cfg.vocab;
     (0..rows)
         .map(|r| quench6k_cuda::device_checksum(ws.logits + (r * v * 4) as u64, v * 4, s))
@@ -750,7 +769,14 @@ fn logit_sums(m: &Model, ws: &Workspace, s: &quench6k_cuda::Stream, rows: usize)
 }
 
 /// A prompt prefilled in steps of `chunk`; the logits of its last row.
-fn prefill(m: &Model, ws: &Workspace, s: &quench6k_cuda::Stream, st: &mut State, prompt: &[i32], chunk: usize) -> Result<()> {
+fn prefill(
+    m: &Model,
+    ws: &Workspace,
+    s: &quench6k_cuda::Stream,
+    st: &mut State,
+    prompt: &[i32],
+    chunk: usize,
+) -> Result<()> {
     let mut at = 0;
     let mut last = 0;
     while at < prompt.len() {
@@ -764,11 +790,20 @@ fn prefill(m: &Model, ws: &Workspace, s: &quench6k_cuda::Stream, st: &mut State,
 
 /// A small deterministic generator for the kept-row counts.
 fn lcg(x: &mut u64) -> u64 {
-    *x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+    *x = x
+        .wrapping_mul(6364136223846793005)
+        .wrapping_add(1442695040888963407);
     *x >> 33
 }
 
-fn batch_check(m: &Model, s: &quench6k_cuda::Stream, prompts: &[(String, Vec<i32>)], n: usize, chunk: usize, rows: usize) -> Result<bool> {
+fn batch_check(
+    m: &Model,
+    s: &quench6k_cuda::Stream,
+    prompts: &[(String, Vec<i32>)],
+    n: usize,
+    chunk: usize,
+    rows: usize,
+) -> Result<bool> {
     let k = prompts.len();
     let cap = prompts.iter().map(|p| p.1.len()).max().unwrap_or(0) + n + 2 * MAX_STEP + 8;
     let ws = Workspace::with_seqs(m, chunk.max(k * MAX_STEP), k * MAX_STEP, k)?;
@@ -800,7 +835,10 @@ fn batch_check(m: &Model, s: &quench6k_cuda::Stream, prompts: &[(String, Vec<i32
         alone.push((out, sums));
     }
     let alone_secs = t0.elapsed().as_secs_f64();
-    let caches: Vec<Vec<u64>> = states.iter().map(|st| st.checksums(s)).collect::<Result<_>>()?;
+    let caches: Vec<Vec<u64>> = states
+        .iter()
+        .map(|st| st.checksums(s))
+        .collect::<Result<_>>()?;
     // Together: one batched step per token.
     for (i, st) in states.iter_mut().enumerate() {
         st.restore(&saved[i], s)?;
@@ -857,7 +895,11 @@ fn batch_check(m: &Model, s: &quench6k_cuda::Stream, prompts: &[(String, Vec<i32
                     alone[i].0[done[i]..done[i] + r].to_vec()
                 })
                 .collect();
-            let groups: Vec<Vec<usize>> = if batched { vec![(0..act.len()).collect()] } else { (0..act.len()).map(|j| vec![j]).collect() };
+            let groups: Vec<Vec<usize>> = if batched {
+                vec![(0..act.len()).collect()]
+            } else {
+                (0..act.len()).map(|j| vec![j]).collect()
+            };
             for g in groups {
                 let refs: Vec<&[i32]> = g.iter().map(|&j| feeds[j].as_slice()).collect();
                 let total: usize = refs.iter().map(|r| r.len()).sum();
@@ -891,7 +933,11 @@ fn batch_check(m: &Model, s: &quench6k_cuda::Stream, prompts: &[(String, Vec<i32
             }
             steps += 1;
         }
-        println!("verification steps of up to {rows} rows ({}): {steps} steps, {}", if batched { "batched" } else { "alone" }, if good { "identical" } else { "DIFFERENT" });
+        println!(
+            "verification steps of up to {rows} rows ({}): {steps} steps, {}",
+            if batched { "batched" } else { "alone" },
+            if good { "identical" } else { "DIFFERENT" }
+        );
         ok &= good;
     }
     // Canonical prefill: prompt + completion teacher-forced in steps of `chunk`; the completion rows' logits
@@ -923,7 +969,10 @@ fn batch_check(m: &Model, s: &quench6k_cuda::Stream, prompts: &[(String, Vec<i32
             }
             at += c;
         }
-        println!("{name}: prefill of prompt + completion in steps of {chunk}: {}", if good { "identical" } else { "DIFFERENT" });
+        println!(
+            "{name}: prefill of prompt + completion in steps of {chunk}: {}",
+            if good { "identical" } else { "DIFFERENT" }
+        );
         ok &= good;
     }
     // Rewind after the rings moved on: a snapshot at the prompt's end, the completion, then the prompt plus
@@ -976,7 +1025,18 @@ fn gpu_line() -> String {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn bench(m: &Model, s: &quench6k_cuda::Stream, dir: &Path, src: &[i32], ctxs: &[usize], n: usize, chunk: usize, seqs: usize, show: bool, prof: bool) -> Result<()> {
+fn bench(
+    m: &Model,
+    s: &quench6k_cuda::Stream,
+    dir: &Path,
+    src: &[i32],
+    ctxs: &[usize],
+    n: usize,
+    chunk: usize,
+    seqs: usize,
+    show: bool,
+    prof: bool,
+) -> Result<()> {
     use quench6k_engine::muse::forward::prof as pf;
     ensure!(!src.is_empty() && seqs >= 1, "empty token source");
     let ws = Workspace::with_seqs(m, chunk.max(seqs), seqs.max(1) * MAX_STEP, seqs)?;
