@@ -96,6 +96,8 @@ pub struct Workspace {
     /// Appends each step's residual rows after every block to `<dir>/h-NN.f32` (FP32 [rows, D], block NN) and the
     /// embedding rows to `h-emb.f32` (checks against other engines' streams).
     pub dump: Option<std::path::PathBuf>,
+    /// Image rows (FP32 [*, D], vision::Embeddings) for steps with image tokens: a token id -1 - k takes row k.
+    pub image_rows: u64,
     _bufs: Vec<DeviceBuffer>,
 }
 
@@ -138,6 +140,7 @@ impl Workspace {
             argmax_scratch: alloc(am_scratch)?,
             taps: None,
             dump: None,
+            image_rows: 0,
             _bufs: bufs,
         })
     }
@@ -180,13 +183,16 @@ impl Model {
         ensure!(
             tokens
                 .iter()
-                .all(|&x| x >= 0 && (x as usize) < self.cfg.vocab),
+                .all(|&x| (x as usize) < self.cfg.vocab || (x < 0 && ws.image_rows != 0)),
             "token id outside the vocabulary"
         );
         let cfg = &self.cfg;
         let pos0 = st.pos;
         s.upload_to(ws.tokens, tokens)?;
         mk::embed(s, ws.tokens, t, &self.embed, cfg.eps, ws.h)?;
+        if tokens.iter().any(|&x| x < 0) {
+            quench6k_cuda::muse_vision::splice(s, ws.h, t, D, ws.tokens, ws.image_rows)?;
+        }
         mk::rope_table(s, pos0, t, cfg.theta, ws.rope)?;
         self.dump(ws, s, "emb", t)?;
         let cfg_auto = mk::CFG_AUTO;

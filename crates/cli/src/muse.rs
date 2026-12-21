@@ -1,4 +1,5 @@
-//! Commands for Meta Muse Glimmer 1.5 (the ModelOpt NVFP4 package; text only so far).
+//! Commands for Meta Muse Glimmer 1.5 (the ModelOpt NVFP4 package): text, and image input through the vision
+//! encoder (`--image`, or a fixture's reference pixel arrays).
 
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -10,6 +11,8 @@ use quench6k_cuda::muse as mk;
 use quench6k_engine::checkpoint::{Checkpoint, DType};
 use quench6k_engine::flint::modelopt::{self, QuantConfig};
 use quench6k_engine::muse::forward::{State, TOP_K, Workspace};
+use quench6k_engine::muse::image::{self as mimg, Pixels as MusePixels};
+use quench6k_engine::muse::vision as mv;
 use quench6k_engine::muse::{self as me, Config, LoadOptions, MlpAct, Model};
 use quench6k_engine::oracle::{DistributionMeta, Distributions};
 
@@ -72,6 +75,8 @@ pub enum MuseCmd {
         /// Residual dumps after every block (h-NN.f32, FP32 [T, D]) under <dir>/<fixture>.
         #[arg(long)]
         dump: Option<PathBuf>,
+        #[command(flatten)]
+        img: ImageArgs,
     },
     /// Greedy generation from token ids; prints the ids and, with the model's tokenizer.json, the text.
     Generate {
@@ -100,7 +105,50 @@ pub enum MuseCmd {
         mlp: Option<String>,
         #[arg(long)]
         layers: Option<usize>,
+        #[command(flatten)]
+        img: ImageArgs,
     },
+    /// Image rows of the vision encoder for image files (preprocessed here) or reference pixel arrays
+    /// (`--reference` directories with pixel_values.npy and grid_thw.npy). With both, the preprocessing is checked
+    /// bitwise against the reference's pixels; with a reference's embeds.npy, the rows are compared (cosine and
+    /// relative RMS per image).
+    Vision {
+        #[arg(long)]
+        model: Option<PathBuf>,
+        #[arg(long, num_args = 1..)]
+        image: Vec<PathBuf>,
+        #[arg(long, num_args = 1..)]
+        reference: Vec<PathBuf>,
+        /// Activations into the MXFP8 projections: bf16 (default) or mxfp8.
+        #[arg(long)]
+        act: Option<String>,
+        /// Writes rows-N.npy (FP32 [tokens, 6656]) per image here.
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Writes the first image group's stages (vision-*.npy, grid order) here.
+        #[arg(long)]
+        dump: Option<PathBuf>,
+        /// Only preprocess (no GPU).
+        #[arg(long)]
+        preprocess_only: bool,
+        /// Encode this many times: checks that the rows are bit-identical and prints the median time.
+        #[arg(long, default_value_t = 1)]
+        repeat: usize,
+    },
+}
+
+/// Images of a prompt, in order: files, or the fixture's reference pixel arrays (`image-N-pixel_values.npy`).
+#[derive(clap::Args, Clone, Debug, Default)]
+pub struct ImageArgs {
+    /// Image files, one per `<|patch|>` placeholder of a collapsed prompt or per image run of an expanded one.
+    #[arg(long, num_args = 1..)]
+    image: Vec<PathBuf>,
+    /// Activations into the vision tower's MXFP8 projections: bf16 (default) or mxfp8.
+    #[arg(long)]
+    vision_act: Option<String>,
+    /// Use the fixture's reference image rows (image-N-embeds.npy) instead of the encoder's.
+    #[arg(long)]
+    reference_rows: bool,
 }
 
 pub fn run(cmd: MuseCmd) -> Result<()> {
@@ -127,12 +175,14 @@ pub fn run(cmd: MuseCmd) -> Result<()> {
             mlp,
             layers,
             dump,
+            img,
         } => {
             ensure!(
                 repeat > 0 && !fixture.is_empty(),
                 "score needs at least one fixture and a positive repeat count"
             );
             let (m, s) = load(&model, mlp.as_deref(), layers)?;
+            let mut vision = None;
             for f in &fixture {
                 let name = f
                     .file_name()
@@ -143,6 +193,7 @@ pub fn run(cmd: MuseCmd) -> Result<()> {
                 if let Some(d) = &dump_dir {
                     let _ = std::fs::remove_dir_all(d);
                 }
+                let images = fixture_images(&model, &s, f, &img, &mut vision, &sequence(f)?.0)?;
                 let first = score(
                     &m,
                     &s,
@@ -151,6 +202,7 @@ pub fn run(cmd: MuseCmd) -> Result<()> {
                     chunk,
                     limit,
                     dump_dir,
+                    images.as_ref(),
                 )?;
                 for r in 1..repeat {
                     let again = score(
@@ -161,6 +213,7 @@ pub fn run(cmd: MuseCmd) -> Result<()> {
                         chunk,
                         limit,
                         None,
+                        images.as_ref(),
                     )?;
                     check_repeat(&first, &again).with_context(|| format!("{name}: repeat {r}"))?;
                     println!("{name}: repeat {r}: identical");
@@ -179,6 +232,7 @@ pub fn run(cmd: MuseCmd) -> Result<()> {
             out,
             mlp,
             layers,
+            img,
         } => {
             let prompt = match (&fixture, ids_file) {
                 (Some(f), _) => prompt_of(f)?,
@@ -196,9 +250,244 @@ pub fn run(cmd: MuseCmd) -> Result<()> {
             } else {
                 stop
             };
-            generate(&m, &s, &model, &prompt, n, chunk, &stop, out.as_deref())
+            let mut img = img;
+            if img.image.is_empty()
+                && let Some(f) = &fixture
+            {
+                img.image = request_images(f)?;
+            }
+            let mut vision = None;
+            let (prompt, images) = match &fixture {
+                Some(f) if img.image.is_empty() => {
+                    let im = fixture_images(&model, &s, f, &img, &mut vision, &prompt)?;
+                    (prompt, im)
+                }
+                _ if img.image.is_empty() => (prompt, None),
+                _ => {
+                    let px = load_images(&img.image)?;
+                    let prompt = mv::expand_prompt(&prompt, &px.iter().map(|p| p.tokens()).collect::<Vec<_>>())?;
+                    let v = vision_model(&model, &s, &img, &mut vision)?;
+                    let t0 = Instant::now();
+                    let e = v.encode(&s, &px, None)?;
+                    eprintln!("{} images: {} rows in {:.3}s", px.len(), e.rows, t0.elapsed().as_secs_f64());
+                    let r = mv::ImageRows::new(e, &prompt)?;
+                    (prompt, Some(r))
+                }
+            };
+            generate(&m, &s, &model, &prompt, n, chunk, &stop, out.as_deref(), images.as_ref())
+        }
+        MuseCmd::Vision {
+            model,
+            image,
+            reference,
+            act,
+            out,
+            dump,
+            preprocess_only,
+            repeat,
+        } => vision_cmd(model.as_deref(), &image, &reference, act.as_deref(), out.as_deref(), dump.as_deref(), preprocess_only, repeat),
+    }
+}
+
+/// Image files named by a fixture's request.json (`{"type": "image", "file": ...}` parts, in `<fixture>/../images`).
+fn request_images(fixture: &Path) -> Result<Vec<PathBuf>> {
+    let p = fixture.join("request.json");
+    if !p.exists() {
+        return Ok(Vec::new());
+    }
+    let v: serde_json::Value = serde_json::from_slice(&std::fs::read(&p)?)?;
+    let dir = fixture.parent().unwrap_or(Path::new(".")).join("images");
+    let mut out = Vec::new();
+    for m in v["messages"].as_array().into_iter().flatten() {
+        for part in m["content"].as_array().into_iter().flatten() {
+            if part["type"].as_str() == Some("image")
+                && let Some(f) = part["file"].as_str()
+            {
+                out.push(dir.join(f));
+            }
         }
     }
+    Ok(out)
+}
+
+fn load_images(files: &[PathBuf]) -> Result<Vec<MusePixels>> {
+    files
+        .iter()
+        .map(|f| {
+            let b = std::fs::read(f).with_context(|| f.display().to_string())?;
+            mimg::preprocess(&b, 1 << 28).with_context(|| f.display().to_string())
+        })
+        .collect()
+}
+
+fn vision_model<'a>(dir: &Path, s: &quench6k_cuda::Stream, img: &ImageArgs, slot: &'a mut Option<mv::Vision>) -> Result<&'a mv::Vision> {
+    if slot.is_none() {
+        let act = match &img.vision_act {
+            Some(a) => mv::VisionAct::parse(a)?,
+            None => mv::VisionAct::from_env()?,
+        };
+        let t0 = Instant::now();
+        let v = mv::Vision::load(dir, s, act)?;
+        eprintln!("vision encoder: {:.2} GiB in {:.1}s, activations {}", gib(v.device_bytes), t0.elapsed().as_secs_f64(), act.name());
+        *slot = Some(v);
+    }
+    Ok(slot.as_ref().unwrap())
+}
+
+/// The image rows of a fixture's sequence `tokens`: its images from `--image` files, else its reference pixel
+/// arrays (image-N-pixel_values.npy); the reference's rows with `--reference-rows`. None without images.
+fn fixture_images(
+    dir: &Path,
+    s: &quench6k_cuda::Stream,
+    fixture: &Path,
+    img: &ImageArgs,
+    vision: &mut Option<mv::Vision>,
+    tokens: &[i32],
+) -> Result<Option<mv::ImageRows>> {
+    if !tokens.contains(&mv::IMAGE_TOKEN) {
+        return Ok(None);
+    }
+    let px = if img.image.is_empty() { mv::fixture_pixels(fixture)? } else { load_images(&img.image)? };
+    ensure!(!px.is_empty(), "{}: image tokens but no images (--image or image-N-pixel_values.npy)", fixture.display());
+    let per: Vec<usize> = px.iter().map(|p| p.tokens()).collect();
+    mv::expand_prompt(tokens, &per).context("the sequence's image tokens")?;
+    let t0 = Instant::now();
+    let e = if img.reference_rows {
+        let mut all = Vec::new();
+        for i in 0..px.len() {
+            let (shape, v) = mv::read_npy_f32(&fixture.join(format!("image-{i}-embeds.npy")))?;
+            ensure!(shape == [per[i], mv::D], "image-{i}-embeds.npy: shape {shape:?}");
+            all.extend(v);
+        }
+        mv::Embeddings::from_host(s, &all, per)?
+    } else {
+        vision_model(dir, s, img, vision)?.encode(s, &px, None)?
+    };
+    eprintln!(
+        "{}: {} images, {} rows ({}) in {:.3}s",
+        fixture.display(),
+        px.len(),
+        e.rows,
+        if img.reference_rows { "reference" } else { "encoder" },
+        t0.elapsed().as_secs_f64()
+    );
+    Ok(Some(mv::ImageRows::new(e, tokens)?))
+}
+
+/// Cosine similarity and relative RMS difference (|a - b| / |b|) of two equal-length vectors, in f64.
+fn agreement(a: &[f32], b: &[f32]) -> (f64, f64) {
+    let (mut ab, mut aa, mut bb, mut dd) = (0f64, 0f64, 0f64, 0f64);
+    for (&x, &y) in a.iter().zip(b) {
+        let (x, y) = (x as f64, y as f64);
+        ab += x * y;
+        aa += x * x;
+        bb += y * y;
+        dd += (x - y) * (x - y);
+    }
+    (ab / (aa.sqrt() * bb.sqrt()).max(1e-300), (dd / bb.max(1e-300)).sqrt())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn vision_cmd(
+    model: Option<&Path>,
+    image: &[PathBuf],
+    reference: &[PathBuf],
+    act: Option<&str>,
+    out: Option<&Path>,
+    dump: Option<&Path>,
+    preprocess_only: bool,
+    repeat: usize,
+) -> Result<()> {
+    ensure!(!image.is_empty() || !reference.is_empty(), "no images (--image or --reference)");
+    ensure!(image.is_empty() || reference.is_empty() || image.len() == reference.len(), "--image and --reference pair up: give as many of each");
+    let mut px = Vec::new();
+    let n = image.len().max(reference.len());
+    for i in 0..n {
+        let t0 = Instant::now();
+        let mine = image.get(i).map(|f| load_images(std::slice::from_ref(f)).map(|mut v| v.remove(0))).transpose()?;
+        let secs = t0.elapsed().as_secs_f64();
+        let theirs = reference.get(i).map(|d| mv::read_pixels(d, "")).transpose()?;
+        match (mine, theirs) {
+            (Some(m), Some(r)) => {
+                ensure!((m.gh, m.gw) == (r.gh, r.gw), "image {i}: grid {} x {}, the reference's {} x {}", m.gh, m.gw, r.gh, r.gw);
+                let diff = m.data.iter().zip(&r.data).filter(|(a, b)| a != b).count();
+                println!(
+                    "image {i}: grid {} x {} patches ({} tokens), preprocessed in {secs:.3}s: {} of {} values differ from the reference",
+                    m.gh,
+                    m.gw,
+                    m.tokens(),
+                    diff,
+                    m.data.len()
+                );
+                ensure!(diff == 0, "image {i}: preprocessing differs from the reference");
+                px.push(m);
+            }
+            (Some(m), None) => {
+                println!("image {i}: grid {} x {} patches ({} tokens), preprocessed in {secs:.3}s", m.gh, m.gw, m.tokens());
+                px.push(m);
+            }
+            (None, Some(r)) => px.push(r),
+            (None, None) => unreachable!(),
+        }
+    }
+    if preprocess_only {
+        return Ok(());
+    }
+    let model = model.context("--model")?;
+    quench6k_cuda::set_device(0)?;
+    let s = quench6k_cuda::Stream::new()?;
+    let args = ImageArgs { vision_act: act.map(str::to_string), ..Default::default() };
+    let mut slot = None;
+    let v = vision_model(model, &s, &args, &mut slot)?;
+    let mut times = Vec::new();
+    let mut first: Option<Vec<f32>> = None;
+    let mut e = None;
+    for r in 0..repeat.max(1) {
+        s.synchronize()?;
+        let t0 = Instant::now();
+        let enc = v.encode(&s, &px, if r == 0 { dump } else { None })?;
+        times.push(t0.elapsed().as_secs_f64());
+        let host = enc.download(&s)?;
+        if let Some(f) = &first {
+            ensure!(f.iter().zip(&host).all(|(a, b)| a.to_bits() == b.to_bits()), "repeat {r}: rows differ");
+        } else {
+            first = Some(host);
+        }
+        e = Some(enc);
+    }
+    let e = e.unwrap();
+    times.sort_by(f64::total_cmp);
+    println!(
+        "{} images, {} rows {:?}: {:.1} ms (median of {}{})",
+        px.len(),
+        e.rows,
+        e.per_image,
+        times[times.len() / 2] * 1e3,
+        times.len(),
+        if times.len() > 1 { ", bit-identical" } else { "" }
+    );
+    let rows = first.unwrap();
+    let mut r0 = 0;
+    for (i, &cnt) in e.per_image.iter().enumerate() {
+        let mine = &rows[r0 * mv::D..(r0 + cnt) * mv::D];
+        if let Some(o) = out {
+            std::fs::create_dir_all(o)?;
+            mv::write_npy(&o.join(format!("rows-{i}.npy")), mine, &[cnt, mv::D])?;
+        }
+        if let Some(d) = reference.get(i)
+            && d.join("embeds.npy").exists()
+        {
+            let (shape, theirs) = mv::read_npy_f32(&d.join("embeds.npy"))?;
+            ensure!(shape == [cnt, mv::D], "{}: embeds shape {shape:?}", d.display());
+            let (cos, rel) = agreement(mine, &theirs);
+            let worst = (0..cnt)
+                .map(|t| agreement(&mine[t * mv::D..(t + 1) * mv::D], &theirs[t * mv::D..(t + 1) * mv::D]).0)
+                .fold(1.0f64, f64::min);
+            println!("image {i}: rows vs reference: cosine {cos:.6} (lowest row {worst:.6}), relative RMS {rel:.5}");
+        }
+        r0 += cnt;
+    }
+    Ok(())
 }
 
 fn gib(b: usize) -> f64 {
@@ -501,6 +790,7 @@ fn score(
     chunk: usize,
     limit: usize,
     dump: Option<PathBuf>,
+    images: Option<&mv::ImageRows>,
 ) -> Result<Distributions> {
     let (mut tokens, prompt_len) = sequence(fixture)?;
     if limit > 0 {
@@ -516,6 +806,9 @@ fn score(
     let head_rows = 64;
     let mut ws = Workspace::new(model, chunk, head_rows)?;
     ws.dump = dump;
+    if let Some(r) = images {
+        ws.image_rows = r.emb.addr();
+    }
     let mut st = State::new(model, tokens.len() + 8, chunk)?;
     let p = tokens.len() - 1;
     let (mut lse, mut target, mut top_ids, mut top_logits) = (vec![], vec![], vec![], vec![]);
@@ -523,7 +816,11 @@ fn score(
     let mut at = 0;
     while at < p {
         let n = chunk.min(tokens.len() - at);
-        model.forward(&mut st, &ws, s, &tokens[at..at + n])?;
+        let ids = match images {
+            Some(r) => r.tokens(&tokens[at..at + n], at),
+            None => tokens[at..at + n].to_vec(),
+        };
+        model.forward(&mut st, &ws, s, &ids)?;
         let rows = n.min(p - at);
         for r0 in (0..rows).step_by(head_rows) {
             let rr = head_rows.min(rows - r0);
@@ -610,15 +907,23 @@ fn generate(
     chunk: usize,
     stop: &[i32],
     out: Option<&Path>,
+    images: Option<&mv::ImageRows>,
 ) -> Result<()> {
-    let ws = Workspace::new(model, chunk, 1)?;
+    let mut ws = Workspace::new(model, chunk, 1)?;
+    if let Some(r) = images {
+        ws.image_rows = r.emb.addr();
+    }
     let mut st = State::new(model, prompt.len() + n + 8, chunk)?;
     let t0 = Instant::now();
     let mut at = 0;
     let mut last = 0;
     while at < prompt.len() {
         let m = chunk.min(prompt.len() - at);
-        model.forward(&mut st, &ws, s, &prompt[at..at + m])?;
+        let ids = match images {
+            Some(r) => r.tokens(&prompt[at..at + m], at),
+            None => prompt[at..at + m].to_vec(),
+        };
+        model.forward(&mut st, &ws, s, &ids)?;
         at += m;
         last = m - 1;
     }
