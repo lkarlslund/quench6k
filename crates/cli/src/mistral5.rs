@@ -7,10 +7,11 @@ use anyhow::{Context, Result, ensure};
 use clap::Subcommand;
 use quench6k_cuda::kernels as k;
 use quench6k_engine::checkpoint::Checkpoint;
-use quench6k_engine::oracle::Distributions;
+use quench6k_engine::hy4::policy::DraftPolicy;
 use quench6k_engine::mistral5::forward::{MAX_DRAFTS, MAX_VERIFY, State, TOP_K, Workspace};
 use quench6k_engine::mistral5::vision::{self as m5v, ImageRows, Vision};
 use quench6k_engine::mistral5::{self as m5e, Config, Model};
+use quench6k_engine::oracle::Distributions;
 
 #[derive(Subcommand)]
 pub enum Mistral5Cmd {
@@ -179,8 +180,12 @@ pub enum Mistral5Cmd {
         #[arg(long, default_value_t = 1)]
         seed: u64,
         /// Draft another token only while the product of the drafts' stated probabilities is at least this.
-        #[arg(long, default_value_t = 0.0)]
-        stop_conf: f32,
+        /// Defaults to 0 for fixed widths and 0.7 with --adaptive.
+        #[arg(long)]
+        stop_conf: Option<f32>,
+        /// Use the service's single-request policy to skip drafts and choose how many to verify.
+        #[arg(long)]
+        adaptive: bool,
         /// Heads to draft with at each width, in turn: `draft` (the draft head QUENCH6K_M5_DRAFT_HEAD and
         /// QUENCH6K_M5_DRAFT_VOCAB set up; `draftN` the Nth when it lists several) and `full` (the model's head).
         #[arg(long, value_delimiter = ',', default_values_t = [String::from("draft")])]
@@ -233,7 +238,8 @@ pub fn run(cmd: Mistral5Cmd) -> Result<()> {
             ensure!(all, "batched steps changed the output");
             Ok(())
         }
-        Mistral5Cmd::MtpCheck { model, fixture, ids_file, n, chunk, stop, widths, reps, temperature, seed, stop_conf, heads, save } => {
+        Mistral5Cmd::MtpCheck { model, fixture, ids_file, n, chunk, stop, widths, reps, temperature, seed, stop_conf, adaptive, heads, save } => {
+            let stop_conf = stop_conf.unwrap_or(if adaptive { STOP_CONF } else { 0.0 });
             let prompts = prompt_list(&fixture, &ids_file)?;
             ensure!(widths.iter().all(|&w| (1..=MAX_DRAFTS).contains(&w)), "widths 1 to {MAX_DRAFTS}");
             let (m, s) = load(&model)?;
@@ -244,7 +250,7 @@ pub fn run(cmd: Mistral5Cmd) -> Result<()> {
                 println!("draft{i}: {} rows, {:?}", d.rows, d.format);
             }
             let sample = (temperature > 0.0).then_some((temperature, seed));
-            let same = mtp_check(&m, &s, &model, &prompts, n, chunk, &stop, &widths, reps, sample, stop_conf, &heads, save.as_deref())?;
+            let same = mtp_check(&m, &s, &model, &prompts, n, chunk, &stop, &widths, reps, sample, stop_conf, adaptive, &heads, save.as_deref())?;
             println!("{}", if same { "mtp-check: all identical" } else { "mtp-check: DIFFERENCES" });
             ensure!(same, "speculative decoding changed the output");
             Ok(())
@@ -655,7 +661,7 @@ fn generate(
     quench6k_engine::mistral5::forward::prof::reset();
     let t1 = Instant::now();
     // Drafting stops once the drafts' stated probabilities multiply to under 0.7 (measured best at 2 drafts).
-    let stats = decode_with(model, &mut st, &ws, s, &mut completion, n, stop, mtp, None, 0.7)?;
+    let stats = decode_with(model, &mut st, &ws, s, &mut completion, n, stop, mtp, None, STOP_CONF, false)?;
     let decode = t1.elapsed().as_secs_f64();
     if mtp > 0 {
         eprintln!("{}", stats.line(mtp, completion.len() - 1));
@@ -678,10 +684,25 @@ fn generate(
     Ok(())
 }
 
+pub(crate) const STOP_CONF: f32 = 0.7;
+
+/// Initial seconds for one verification row, each extra row and the draft pass.
+/// Shared by the service and the single-request adaptive check.
+pub(crate) fn draft_costs(model: &Model, drafts: usize) -> (f64, f64, f64) {
+    // At three drafts the verification width can reach four rows. Start with
+    // measured single-row and marginal costs before the policy has timed them.
+    if drafts == 3 && model.draft_head().is_some() {
+        (0.0054, 0.0010, 0.0004)
+    } else {
+        (0.0070, 0.0004, if model.draft_head().is_none() { 0.0013 } else { 0.0004 })
+    }
+}
+
 /// Acceptance counts of a speculative decode.
 #[derive(Default)]
 struct MtpStats {
     steps: usize,
+    proposed: usize,
     fed: usize,
     accepted: usize,
     /// Per draft position: drafts judged, drafts accepted.
@@ -743,7 +764,7 @@ fn picks(model: &Model, ws: &Workspace, s: &quench6k_cuda::Stream, rows: usize, 
 /// (temperature, seed): drafts are greedy MTP drafts, accepted while the token sampled for their row equals
 /// them (the scheduler's scheme).
 #[allow(clippy::too_many_arguments)]
-fn decode_with(model: &Model, st: &mut State, ws: &Workspace, s: &quench6k_cuda::Stream, completion: &mut Vec<i32>, n: usize, stop: &[i32], mtp: usize, sample: Option<(f32, u64)>, stop_conf: f32) -> Result<MtpStats> {
+fn decode_with(model: &Model, st: &mut State, ws: &Workspace, s: &quench6k_cuda::Stream, completion: &mut Vec<i32>, n: usize, stop: &[i32], mtp: usize, sample: Option<(f32, u64)>, stop_conf: f32, adaptive: bool) -> Result<MtpStats> {
     let mut more = |c: &[f32]| c.iter().product::<f32>() >= stop_conf;
     let mut stats = MtpStats::default();
     let mut next = *completion.last().context("no first token")?;
@@ -760,11 +781,28 @@ fn decode_with(model: &Model, st: &mut State, ws: &Workspace, s: &quench6k_cuda:
     if completion.len() >= n || stop.contains(&next) {
         return Ok(stats);
     }
-    let mut drafts = model.commit_with(st, ws, s, 0, Some(next), mtp, &mut more)?.tokens;
+    let mut policy = adaptive.then(|| {
+        let (step, row, draft) = draft_costs(model, mtp);
+        DraftPolicy::new(mtp, step, row, draft)
+    });
+    let mut keep = 0;
     loop {
+        let mut want = mtp.min(n - completion.len() - 1);
+        if policy.as_ref().is_some_and(|p| !p.want_draft()) {
+            want = 0;
+        }
+        let started = policy.as_ref().map(|_| Instant::now());
+        let d = model.commit_with(st, ws, s, keep, (want > 0).then_some(next), want, &mut more)?;
+        let draft_secs = started.filter(|_| want > 0).map(|t| t.elapsed().as_secs_f64());
+        let mut drafts = d.tokens;
+        stats.proposed += drafts.len();
+        if let Some(p) = &policy {
+            drafts.truncate(p.drafts_conf(&d.conf));
+        }
         let mut feed = vec![next];
         feed.extend_from_slice(&drafts);
         let pos = st.pos;
+        let verify = policy.as_ref().map(|_| Instant::now());
         model.verify(st, ws, s, &feed)?;
         model.logits(ws, s, 0, feed.len())?;
         let picks = picks(model, ws, s, feed.len(), pos, sample)?;
@@ -791,7 +829,10 @@ fn decode_with(model: &Model, st: &mut State, ws: &Workspace, s: &quench6k_cuda:
             break;
         }
         stats.accepted += j;
-        drafts = model.commit_with(st, ws, s, j + 1, Some(next), mtp, &mut more)?.tokens;
+        if let (Some(p), Some(verify)) = (&mut policy, verify) {
+            p.update_conf(&d.conf, drafts.len(), j, verify.elapsed().as_secs_f64(), draft_secs);
+        }
+        keep = j + 1;
     }
 }
 
@@ -862,7 +903,7 @@ fn batch_check(model: &Model, s: &quench6k_cuda::Stream, dir: &Path, prompts: &[
         st.restore(&saved[i], s)?;
         st.pause_mtp(w == 0);
         let mut out = vec![firsts[i]];
-        let stats = decode_with(model, st, &ws, s, &mut out, n, stop, w, None, stop_conf)?;
+        let stats = decode_with(model, st, &ws, s, &mut out, n, stop, w, None, stop_conf, false)?;
         st.pause_mtp(false);
         s.synchronize()?;
         total += out.len() - 1;
@@ -881,9 +922,9 @@ fn batch_check(model: &Model, s: &quench6k_cuda::Stream, dir: &Path, prompts: &[
     s.synchronize()?;
     quench6k_engine::mistral5::forward::prof::reset();
     let t1 = Instant::now();
-    if w > 0 {
+    if w > 0 && n > 2 {
         for &i in &active {
-            drafts[i] = model.commit_with(&mut states[i], &ws, s, 0, Some(firsts[i]), w, &mut more)?.tokens;
+            drafts[i] = model.commit_with(&mut states[i], &ws, s, 0, Some(firsts[i]), w.min(n - 2), &mut more)?.tokens;
         }
     }
     let (mut steps, mut seqsum) = (0, 0);
@@ -934,8 +975,9 @@ fn batch_check(model: &Model, s: &quench6k_cuda::Stream, dir: &Path, prompts: &[
                 next.push(None);
                 want.push(0);
             } else {
-                next.push(Some(*outs[i].last().unwrap()));
-                want.push(w);
+                let count = w.min(n - outs[i].len() - 1);
+                next.push((count > 0).then_some(*outs[i].last().unwrap()));
+                want.push(count);
                 still.push(i);
             }
         }
@@ -996,7 +1038,7 @@ fn head_index(name: &str) -> Option<usize> {
 /// Plain greedy decode and speculative decode at each width from one prefill per prompt: the tokens must be the
 /// same; prints acceptance and decode speed (each decode `reps` times, the last timed).
 #[allow(clippy::too_many_arguments)]
-fn mtp_check(model: &Model, s: &quench6k_cuda::Stream, dir: &Path, prompts: &[Prompt], n: usize, chunk: usize, stop: &[i32], widths: &[usize], reps: usize, sample: Option<(f32, u64)>, stop_conf: f32, heads: &[String], save: Option<&Path>) -> Result<bool> {
+fn mtp_check(model: &Model, s: &quench6k_cuda::Stream, dir: &Path, prompts: &[Prompt], n: usize, chunk: usize, stop: &[i32], widths: &[usize], reps: usize, sample: Option<(f32, u64)>, stop_conf: f32, adaptive: bool, heads: &[String], save: Option<&Path>) -> Result<bool> {
     let mut all_same = true;
     let mut vision: Option<Vision> = None;
     for (name, prompt, fixture) in prompts {
@@ -1029,21 +1071,38 @@ fn mtp_check(model: &Model, s: &quench6k_cuda::Stream, dir: &Path, prompts: &[Pr
         println!("{name}: prompt {} tokens, prefill {:.1}s", prompt.len(), t0.elapsed().as_secs_f64());
         let saved = st.save(s)?;
         let mut plain = Vec::new();
+        let mut mtp_state = None;
         let runs = std::iter::once((0, "draft")).chain(widths.iter().flat_map(|&w| heads.iter().map(move |h| (w, h.as_str()))));
         for (wi, (w, head)) in runs.enumerate() {
             model.draft_sel.store(head_index(head).unwrap_or(usize::MAX), std::sync::atomic::Ordering::Relaxed);
             let mut secs = 0.0;
             let mut out = Vec::new();
             let mut stats = MtpStats::default();
-            for _ in 0..reps.max(1) {
+            for rep in 0..reps.max(1) {
                 st.restore(&saved, s)?;
                 st.pause_mtp(w == 0);
                 out = vec![first];
                 s.synchronize()?;
                 let t = Instant::now();
-                stats = decode_with(model, &mut st, &ws, s, &mut out, n, stop, w, sample, stop_conf)?;
+                stats = decode_with(model, &mut st, &ws, s, &mut out, n, stop, w, sample, stop_conf, adaptive)?;
                 s.synchronize()?;
                 secs = t.elapsed().as_secs_f64();
+                // Adaptive timing can choose different widths on a replay. Check warmups too.
+                if wi == 0 && rep == 0 {
+                    plain.clone_from(&out);
+                }
+                if rep + 1 < reps || wi == 0 {
+                    ensure!(out == plain, "{name}: width {w} {head} repetition {rep} disagrees with plain decode");
+                }
+                if wi > 0 && out == plain {
+                    // Plain runs pause the MTP cache, so compare committed state among MTP runs.
+                    let state = (st.pos, st.mtp_pos, st.checksums(s)?);
+                    if let Some(expected) = &mtp_state {
+                        ensure!(&state == expected, "{name}: MTP {w} {head} repetition {rep} changed the committed state");
+                    } else {
+                        mtp_state = Some(state);
+                    }
+                }
                 st.pause_mtp(false);
             }
             let tps = (out.len() - 1) as f64 / secs.max(1e-9);
@@ -1053,7 +1112,6 @@ fn mtp_check(model: &Model, s: &quench6k_cuda::Stream, dir: &Path, prompts: &[Pr
                     std::fs::create_dir_all(dir)?;
                     std::fs::write(dir.join(format!("{name}.json")), serde_json::to_string(&out)?)?;
                 }
-                plain = out;
                 continue;
             }
             let same = out == plain;
@@ -1064,7 +1122,10 @@ fn mtp_check(model: &Model, s: &quench6k_cuda::Stream, dir: &Path, prompts: &[Pr
                 let i = out.iter().zip(&plain).take_while(|(a, b)| a == b).count();
                 format!("DIFFER at {i} ({} vs {} tokens)", out.len(), plain.len())
             };
-            let label = if heads.len() > 1 { format!(" [{head}]") } else { String::new() };
+            let mut label = if heads.len() > 1 { format!(" [{head}]") } else { String::new() };
+            if adaptive {
+                label.push_str(&format!(" [adaptive, {} proposed]", stats.proposed));
+            }
             println!("  {}; {tps:.1} tok/s; {verdict}{label}", stats.line(w, out.len() - 1));
         }
         model.draft_sel.store(0, std::sync::atomic::Ordering::Relaxed);

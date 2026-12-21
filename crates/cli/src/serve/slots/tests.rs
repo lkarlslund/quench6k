@@ -380,6 +380,7 @@ impl SlotEngine for Mock {
             tokens.push(t);
         }
         tokens.push(tok_of(x) % 40 + 1);
+        self.log.lock().unwrap().push(format!("draft room {room}"));
         anyhow::ensure!(room >= 1, "a drafter pass for no drafts");
         // A drafter computing only the drafts that can be used (the first ones are the same).
         tokens.truncate(room);
@@ -709,6 +710,23 @@ fn error_isolation() {
         let (g, e) = collect(srv.send(p.clone(), 20, mtp));
         assert_eq!((g, e), (expected(&p, 20, &[]), Ok((Finish::Length, 0))));
         srv.stop();
+    }
+}
+
+#[test]
+fn draft_only_for_extra_predictions() {
+    for drafter in [Drafter::Count, Drafter::Conf] {
+        for budget in 2..=3 {
+            let srv = server(1, 64, Opts { drafter, ..Default::default() });
+            let p = prompt(1, 10);
+            let (g, end) = collect(srv.send(p.clone(), budget, true));
+            assert_eq!(end, Ok((Finish::Length, 0)));
+            assert_eq!(g, expected(&p, budget, &[]));
+            let log = srv.log();
+            let rooms: Vec<_> = log.iter().filter_map(|line| line.strip_prefix("draft room ")).collect();
+            assert_eq!(rooms, if budget == 2 { vec![] } else { vec!["1"] }, "{log:?}");
+            srv.stop();
+        }
     }
 }
 

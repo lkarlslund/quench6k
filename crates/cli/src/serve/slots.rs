@@ -587,9 +587,15 @@ impl Req {
         kept / judged
     }
 
+    /// The pending token already gives us one prediction. Each draft adds
+    /// one more, so the last output position never needs a draft of its own.
+    fn remaining_drafts(&self) -> usize {
+        self.budget.saturating_sub(self.generated.len() + 1)
+    }
+
     /// What a sequence wants from a batched step's draft plan.
     fn want(&self, max_step: usize) -> Want {
-        let most = if self.mode == Mode::Plain { 0 } else { (max_step - 1).min(self.budget.saturating_sub(self.generated.len())) };
+        let most = if self.mode == Mode::Plain { 0 } else { (max_step - 1).min(self.remaining_drafts()) };
         let kept = (self.mode == Mode::Conf).then_some(self.kept);
         let mut q = self.q;
         for k in 1..MAX_DRAFTS {
@@ -641,7 +647,7 @@ impl Req {
             max_step - 1
         };
         self.limit = limit;
-        self.room = (self.budget - self.generated.len()).min(context.saturating_sub(pos + 1)).min(limit);
+        self.room = self.remaining_drafts().min(context.saturating_sub(pos + 1)).min(limit);
         match self.mode {
             Mode::Plain => None,
             Mode::Lookup => {

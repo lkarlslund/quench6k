@@ -30,7 +30,7 @@ const CHUNK: usize = 8192;
 /// Drafts per pass by default (QUENCH6K_M5_DRAFTS).
 const DRAFTS: usize = 2;
 /// Drafting stops once the drafts' stated probabilities multiply below this (QUENCH6K_M5_STOP_CONF).
-const STOP_CONF: f32 = 0.7;
+const STOP_CONF: f32 = crate::mistral5::STOP_CONF;
 /// Image embeddings kept for reuse (a conversation sends its images again with every turn).
 const IMAGE_CACHE: usize = 16;
 
@@ -113,9 +113,7 @@ impl<'m> SlotEngine for Engine<'m> {
         Drafting {
             kind: if self.drafts > 0 { Drafter::Conf } else { Drafter::None },
             drafts: self.drafts,
-            // A one-token step about 7 ms, each further verified row about 0.4 ms, a draft pass about 0.4 ms
-            // with the draft head (1.3 ms with the full head).
-            costs: (0.0070, 0.0004, if self.model.draft.is_empty() { 0.0013 } else { 0.0004 }),
+            costs: crate::mistral5::draft_costs(self.model, self.drafts),
             lookup: false,
         }
     }
