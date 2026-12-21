@@ -15,6 +15,8 @@
 //! the MLP per [`MlpAct`]. Residual lanes FP32.
 
 pub mod forward;
+pub mod image;
+pub mod vision;
 
 use std::collections::BTreeMap;
 use std::path::Path;
