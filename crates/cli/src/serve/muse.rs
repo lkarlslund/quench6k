@@ -267,7 +267,7 @@ impl Dflash {
     /// Up to 15 drafts per pass, each with its probability among the drafter's candidates. Costs (450 W, short
     /// context): a one-row step 11.7 ms, each further row about 0.11 ms, a pass 3.5 ms.
     fn drafting() -> Drafting {
-        Drafting { kind: Drafter::Conf, drafts: df::DRAFTS, costs: (0.0117, 0.00011, 0.0035), lookup: false }
+        Drafting { kind: Drafter::Conf, drafts: df::DRAFTS, costs: df::POLICY_COSTS, lookup: false }
     }
 }
 

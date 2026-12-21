@@ -665,15 +665,24 @@ is kept when it is the token the sampler picks at its position). Under an adapte
 the edited target (its taps). Verification steps take the split decode attention and CUDA graphs like decode
 steps; on the global layers, rows of one sequence share key / value tiles once a step's keys pass 48K positions
 (`attn_verify`, up to 4 rows per CTA, the same bits as a row per CTA; `QUENCH6K_MUSE_VERIFY_RPC=1|2|4` fixes it):
-a 16-row verification at 256K positions takes 31 ms instead of 51. In the server the drafter's confidence-driven
-policy picks how many drafts each step verifies (`Drafter::Conf`).
+a 16-row verification at 256K positions takes 31 ms instead of 51.
+
+How many drafts a step verifies: in the server, the draft policy of drafters that state probabilities
+(`Drafter::Conf`: the count with the most expected tokens per second, from the stated probabilities as
+calibrated on the request's drafts so far and the timed steps; batched steps plan the rows across sequences).
+Measured single-sequence at 450 W (`spec-bench`, 256 tokens after 4K and 64K filler, code / prose / Danish / a tool
+call): a cutoff on the product of the stated probabilities of 0.1 to 0.3 is the best choice or within 2% of it
+everywhere; all 15 drafts are as good on code at 4K but up to 20% slower on prose and Danish, where most drafts
+are rejected and a 16-row verification costs 14 ms (4K) to 18 ms (64K) against 12.5 to 13.5 ms for two rows.
+Greedy output does not depend on the width.
 
 `quench6k muse spec-check --model DIR --drafter DIR --fixture F ... [--width 15,p0.3] [--batch] [--adapter FILE]`
 decodes each fixture greedily with and without drafts (and with `--batch` all fixtures together; with
 `--adapter` the even fixtures adapted and the odd ones base) and requires identical tokens; it prints tokens per
 verification and accepted drafts by position beside vLLM's DFlash run of the same prompt (the fixture's
 `chat-dflash.json`, whose prompt and completion length it uses). `--width` is a fixed count of drafts or
-`p<cutoff>` (drafts while the product of their stated probabilities stays at or above the cutoff).
+`p<cutoff>` (drafts while the product of their stated probabilities stays at or above the cutoff) or `policy` (the
+server's draft policy, the drafter run every round).
 `muse spec-bench --source F ... --filler F --ctx 0,4096,65536` times decoding with and without drafts after
 filler tokens; `muse draft-dump` writes the drafter's inputs and outputs at cut points of fixtures for
 `tools/ref/muse_dflash_ref.py`, an FP32 reference on the dequantized weights.

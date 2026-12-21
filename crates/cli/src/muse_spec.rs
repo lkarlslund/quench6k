@@ -11,6 +11,7 @@ use quench6k_cuda::Stream;
 use quench6k_engine::muse::Model;
 use quench6k_engine::muse::dflash::{self as df, DState, Drafter, RoundSeq, Scratch};
 use quench6k_engine::muse::forward::{MAX_STEP, State, TAP_LAYERS, Workspace};
+use quench6k_engine::hy4::policy::DraftPolicy;
 use quench6k_engine::muse::vision as mv;
 
 /// How many of a round's drafts are verified.
@@ -20,16 +21,22 @@ pub enum Width {
     Fixed(usize),
     /// The drafts while the product of their stated probabilities stays at or above p (at least one).
     Cutoff(f32),
+    /// The server's choice ([`DraftPolicy::drafts_conf`]: the count with the most expected tokens per second,
+    /// from the stated probabilities as calibrated so far and the timed steps), the drafter run every round.
+    Policy,
 }
 
 impl Width {
     pub fn parse(s: &str) -> Result<Self> {
+        if s == "policy" {
+            return Ok(Width::Policy);
+        }
         if let Some(p) = s.strip_prefix('p') {
             let p: f32 = p.parse().with_context(|| format!("width {s:?}"))?;
             ensure!((0.0..=1.0).contains(&p), "cutoff {p} outside 0..1");
             return Ok(Width::Cutoff(p));
         }
-        let w: usize = s.parse().with_context(|| format!("width {s:?}: a count 1..15 or p<cutoff>"))?;
+        let w: usize = s.parse().with_context(|| format!("width {s:?}: a count 1..15, p<cutoff> or policy"))?;
         ensure!((1..=df::DRAFTS).contains(&w), "width {w} outside 1..{}", df::DRAFTS);
         Ok(Width::Fixed(w))
     }
@@ -38,13 +45,15 @@ impl Width {
         match self {
             Width::Fixed(w) => w.to_string(),
             Width::Cutoff(p) => format!("p{p}"),
+            Width::Policy => "policy".into(),
         }
     }
 
-    /// Drafts to verify given their stated probabilities.
-    pub fn pick(&self, conf: &[f32]) -> usize {
+    /// Drafts to verify given their stated probabilities (`policy`: the sequence's draft policy).
+    pub fn pick(&self, conf: &[f32], policy: &DraftPolicy) -> usize {
         match *self {
             Width::Fixed(w) => w.min(conf.len()),
+            Width::Policy => policy.drafts_conf(conf),
             Width::Cutoff(p) => {
                 let mut prod = 1.0f32;
                 let mut n = 0;
@@ -75,6 +84,14 @@ pub struct SpecSeq {
     pub done: bool,
     /// Rounds whose draft k was accepted (k < 15).
     pub per_pos: [usize; df::DRAFTS],
+    /// For `Width::Policy`.
+    pub policy: DraftPolicy,
+}
+
+/// A new sequence's draft policy, with the server's priors.
+pub fn new_policy() -> DraftPolicy {
+    let (step, row, draft) = df::POLICY_COSTS;
+    DraftPolicy::new(df::DRAFTS, step, row, draft)
 }
 
 /// Prefills `ids` (image rows as negative ids) with the drafter's context from the last RING positions; returns
@@ -128,7 +145,7 @@ pub fn round(m: &Model, d: &Drafter, sc: &mut Scratch, ws: &Workspace, s: &Strea
     for (j, &i) in live.iter().enumerate() {
         let q = &seqs[i];
         let room = n.saturating_sub(q.out.len()).max(1);
-        let w = width.pick(&drafts.conf[j]).min(room - 1).min(MAX_STEP - 1);
+        let w = width.pick(&drafts.conf[j], &q.policy).min(room - 1).min(MAX_STEP - 1);
         let mut t = vec![q.anchor];
         t.extend_from_slice(&drafts.tokens[j][..w]);
         toks.push(t);
@@ -158,6 +175,9 @@ pub fn round(m: &Model, d: &Drafter, sc: &mut Scratch, ws: &Workspace, s: &Strea
         }
         let q = &mut *seqs[i];
         q.st.truncate(at[j] + a + 1)?;
+        if width == Width::Policy {
+            q.policy.update_conf(&drafts.conf[j], w, a, t1.elapsed().as_secs_f64(), Some((t1 - t0).as_secs_f64()));
+        }
         q.rounds += 1;
         q.accepted += a;
         for k in 0..a {
@@ -303,6 +323,7 @@ pub fn spec_check(
                 accepted: 0,
                 done: false,
                 per_pos: [0; df::DRAFTS],
+                policy: new_policy(),
             };
             q.st.set_overlay_scale(scale_of(ci), &s)?;
             q.st.images = c.images.clone().map(|r| r as std::sync::Arc<dyn quench6k_engine::muse::forward::ImageRows>);
@@ -365,6 +386,7 @@ pub fn spec_check(
                 accepted: 0,
                 done: false,
                 per_pos: [0; df::DRAFTS],
+                policy: new_policy(),
             };
             q.st.set_overlay_scale(scale_of(ci), &s)?;
             q.st.images = c.images.clone().map(|r| r as std::sync::Arc<dyn quench6k_engine::muse::forward::ImageRows>);
@@ -560,6 +582,7 @@ pub fn spec_bench(
                     accepted: 0,
                     done: false,
                     per_pos: [0; df::DRAFTS],
+                    policy: new_policy(),
                 };
                 q.st.reserve(cap)?;
                 q.st.set_overlay_scale(scale, &s)?;

@@ -32,6 +32,9 @@ use crate::model::Linear;
 use quench6k_cuda::kernels::WeightFormat;
 
 pub use dk::{BLOCK, DRAFTS, RING};
+/// Priors of the draft policy's costs (seconds; refined as steps are timed): a one-token target step, each
+/// further row of a verification step, a drafting round (one sequence, 450 W).
+pub const POLICY_COSTS: (f64, f64, f64) = (0.0125, 0.00013, 0.0037);
 
 pub const LAYERS: usize = 5;
 const QKV: usize = (dk::QH + 2 * dk::KVH) * dk::HD;
