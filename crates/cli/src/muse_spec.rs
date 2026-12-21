@@ -249,7 +249,9 @@ pub fn spec_check(
     adapter: Option<&Path>,
 ) -> Result<()> {
     let (m, s) = super::muse::load_with(model_dir, mlp, None, adapter)?;
-    let scale = super::muse::overlay_scale(&m);
+    // With an overlay: the even fixtures adapted, the odd ones base (mixed in batched steps).
+    let scale_all = super::muse::overlay_scale(&m);
+    let scale_of = |i: usize| if i % 2 == 0 { scale_all } else { 0.0 };
     let d = Drafter::load(drafter_dir, &m, &s)?;
     let seqs = if batch { fixtures.len().max(1) } else { 1 };
     let mut ws = Workspace::with_seqs(&m, chunk.max(seqs * MAX_STEP), seqs * MAX_STEP, seqs)?;
@@ -275,18 +277,18 @@ pub fn spec_check(
     println!("{}", super::muse::gpu_line());
     // Plain greedy decoding, each fixture alone.
     let mut plains = Vec::new();
-    for c in &cases {
+    for (ci, c) in cases.iter().enumerate() {
         let mut st = State::new(&m, c.prompt.len() + n_of(c) + 2 * MAX_STEP, &s)?;
-        st.set_overlay_scale(scale, &s)?;
+        st.set_overlay_scale(scale_of(ci), &s)?;
         st.images = c.images.clone().map(|r| r as std::sync::Arc<dyn quench6k_engine::muse::forward::ImageRows>);
         let (out, secs) = plain(&m, &ws, &s, &mut st, &ids_of(c), chunk, n_of(c), &stop)?;
-        println!("{:22} plain: {} tokens, {:.1} tok/s", c.name, out.len(), (out.len() - 1) as f64 / secs);
+        println!("{:22} plain: {} tokens, {:.1} tok/s, overlay scale {}", c.name, out.len(), (out.len() - 1) as f64 / secs, scale_of(ci));
         plains.push(out);
     }
     for &width in widths {
         // Each fixture alone.
         let (mut tot_r, mut tot_t) = (0usize, 0usize);
-        for (c, want) in cases.iter().zip(&plains) {
+        for (ci, (c, want)) in cases.iter().zip(&plains).enumerate() {
             let nn = n_of(c);
             let mut q = SpecSeq {
                 st: State::new(&m, c.prompt.len() + nn + 2 * MAX_STEP, &s)?,
@@ -300,7 +302,7 @@ pub fn spec_check(
                 done: false,
                 per_pos: [0; df::DRAFTS],
             };
-            q.st.set_overlay_scale(scale, &s)?;
+            q.st.set_overlay_scale(scale_of(ci), &s)?;
             q.st.images = c.images.clone().map(|r| r as std::sync::Arc<dyn quench6k_engine::muse::forward::ImageRows>);
             q.anchor = prefill(&m, Some((&d, &sc, &mut q.dst)), &ws, &s, &mut q.st, &ids_of(c), chunk)?;
             q.out.push(q.anchor);
@@ -348,7 +350,7 @@ pub fn spec_check(
         }
         // All fixtures in batched rounds.
         let mut qs = Vec::new();
-        for c in &cases {
+        for (ci, c) in cases.iter().enumerate() {
             let nn = n_of(c);
             let mut q = SpecSeq {
                 st: State::new(&m, c.prompt.len() + nn + 2 * MAX_STEP, &s)?,
@@ -362,7 +364,7 @@ pub fn spec_check(
                 done: false,
                 per_pos: [0; df::DRAFTS],
             };
-            q.st.set_overlay_scale(scale, &s)?;
+            q.st.set_overlay_scale(scale_of(ci), &s)?;
             q.st.images = c.images.clone().map(|r| r as std::sync::Arc<dyn quench6k_engine::muse::forward::ImageRows>);
             q.anchor = prefill(&m, Some((&d, &sc, &mut q.dst)), &ws, &s, &mut q.st, &ids_of(c), chunk)?;
             q.out.push(q.anchor);

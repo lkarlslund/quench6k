@@ -192,7 +192,8 @@ pub enum MuseCmd {
         /// stays at or above the cutoff).
         #[arg(long, value_delimiter = ',', default_values_t = [String::from("15")])]
         width: Vec<String>,
-        /// An abliteration edit run at scale 1 (QUENCH6K_ADAPTER_SCALE) on every sequence.
+        /// An abliteration edit, run at scale 1 (QUENCH6K_ADAPTER_SCALE): spec-check on the even fixtures (the odd
+        /// ones base, mixed in batched steps), spec-bench on every sequence.
         #[arg(long)]
         adapter: Option<PathBuf>,
         #[arg(long, default_value_t = 2048)]
@@ -220,7 +221,8 @@ pub enum MuseCmd {
         n: usize,
         #[arg(long, value_delimiter = ',', default_values_t = [String::from("15")])]
         width: Vec<String>,
-        /// An abliteration edit run at scale 1 (QUENCH6K_ADAPTER_SCALE) on every sequence.
+        /// An abliteration edit, run at scale 1 (QUENCH6K_ADAPTER_SCALE): spec-check on the even fixtures (the odd
+        /// ones base, mixed in batched steps), spec-bench on every sequence.
         #[arg(long)]
         adapter: Option<PathBuf>,
         #[arg(long, default_value_t = 2048)]
