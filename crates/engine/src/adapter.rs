@@ -372,10 +372,25 @@ impl BlockEdit {
     }
 }
 
+/// One residual writer's projection in the per-writer layout ([`EditFile::per_writer`]): layer `layer`'s
+/// attention output (`mlp` false: `o_proj`) or MLP output (`mlp` true: `down_proj`).
+#[derive(Clone, Debug)]
+pub struct WriterEdit {
+    pub layer: usize,
+    pub mlp: bool,
+    /// The projection (its `block` is the layer).
+    pub edit: BlockEdit,
+}
+
+/// The method the per-writer layout must state (its metadata's `how` or `method`).
+pub const PER_WRITER_METHOD: &str = "W' = (I - s V V^T) W";
+
 /// A published abliteration edit (OpenUncensored's `abliteration_edit.safetensors`): the projections that
 /// edit a model's residual writers, applied at run time instead of loading edited weights. The reader is
 /// generic (F32 tensors, metadata); [`EditFile::per_block`] reads the per-block layout, `B.<block>` [d, r]
-/// and `s.<block>` [r] with `W' = W - s B B^T W` on every residual writer of the block (Mistral 5 Nano).
+/// and `s.<block>` [r] with `W' = W - s B B^T W` on every residual writer of the block (Mistral 5 Nano);
+/// [`EditFile::per_writer`] the per-writer layout, `V.layers.<i>.<attn|mlp>.V` [d, r] and `.s` [r] with
+/// `W' = (I - s V V^T) W` on layer i's `o_proj` or `down_proj` (Muse Glimmer).
 pub struct EditFile {
     pub path: std::path::PathBuf,
     pub metadata: std::collections::BTreeMap<String, String>,
@@ -476,6 +491,102 @@ impl EditFile {
     }
 }
 
+impl EditFile {
+    /// The per-writer layout: `V.layers.<i>.<attn|mlp>.V` [d, r] (orthonormal columns: unit norm at rank 1)
+    /// with its `V.layers.<i>.<attn|mlp>.s` [r] or [1] for layers below `layers`, width `d`. Besides those only
+    /// informational tensors, which record how V was made and are checked for consistency, not used:
+    /// `direction` [d] (the refusal direction r), per edited layer `layers.<i>.B` [d, 1] (the layer's
+    /// direction, unit norm) and `layers.<i>.s` [1] (its strength: the layer's writers' s), and per edited
+    /// writer `gain.<i>.<attn|mlp>` [d] (its post-norm gain 1 + w), with V = ±(gain ⊙ r) / |gain ⊙ r| for the
+    /// layer's direction r (|cos| >= 1 - 1e-4): the projection removes r from what the writer adds after its
+    /// norm. The metadata's `how` (or `method`) must state `W' = (I - s V V^T) W`. Sorted by layer, attention
+    /// first.
+    pub fn per_writer(&self, d: usize, layers: usize) -> Result<Vec<WriterEdit>> {
+        let how = self.metadata.get("how").or_else(|| self.metadata.get("method")).map(String::as_str).unwrap_or("");
+        ensure!(
+            how.contains(PER_WRITER_METHOD),
+            "{}: the metadata does not state {PER_WRITER_METHOD} (how: {how:?})",
+            self.path.display()
+        );
+        // (layer, mlp) -> which of V and s are present; gains by writer.
+        let mut writers: std::collections::BTreeMap<(usize, bool), [bool; 2]> = std::collections::BTreeMap::new();
+        let mut gains = std::collections::BTreeSet::new();
+        // Layers with a direction (`layers.<i>.B`) or strength (`layers.<i>.s`) of their own.
+        let mut per_layer: std::collections::BTreeMap<usize, [bool; 2]> = std::collections::BTreeMap::new();
+        let writer = |layer: &str, kind: &str, name: &str| -> Result<(usize, bool)> {
+            let i: usize = layer.parse().with_context(|| format!("{name}: layer index"))?;
+            ensure!(i.to_string() == layer, "{name}: layer index");
+            ensure!(i < layers, "{name}: layer {i} out of range (the model has {layers})");
+            let mlp = match kind {
+                "attn" => false,
+                "mlp" => true,
+                _ => anyhow::bail!("{name}: writer {kind:?} (attn or mlp)"),
+            };
+            Ok((i, mlp))
+        };
+        for (name, (shape, _)) in &self.tensors {
+            let parts: Vec<&str> = name.split('.').collect();
+            match parts.as_slice() {
+                ["V", "layers", layer, kind, which @ ("V" | "s")] => {
+                    let w = writer(layer, kind, name)?;
+                    writers.entry(w).or_default()[(*which == "s") as usize] = true;
+                }
+                ["gain", layer, kind] => {
+                    ensure!(shape == &[d], "{name}: shape {shape:?}, want [{d}]");
+                    gains.insert(writer(layer, kind, name)?);
+                }
+                ["direction"] => ensure!(shape == &[d], "{name}: shape {shape:?}, want [{d}]"),
+                ["layers", layer, which @ ("B" | "s")] => {
+                    let (i, _) = writer(layer, "attn", name)?;
+                    let want: &[usize] = if *which == "B" { &[d, 1] } else { &[1] };
+                    ensure!(shape == want, "{name}: shape {shape:?}, want {want:?}");
+                    per_layer.entry(i).or_default()[(*which == "s") as usize] = true;
+                }
+                _ => anyhow::bail!("{name}: not V.layers.<i>.<attn|mlp>.<V|s>, layers.<i>.<B|s>, gain.<i>.<attn|mlp> or direction"),
+            }
+        }
+        ensure!(!writers.is_empty(), "{}: no edits", self.path.display());
+        let mut out = Vec::with_capacity(writers.len());
+        for (&(layer, mlp), have) in &writers {
+            let base = format!("V.layers.{layer}.{}", if mlp { "mlp" } else { "attn" });
+            ensure!(have[0] && have[1], "{base}: needs both .V and .s");
+            let edit = self.projection(layer, &format!("{base}.V"), &format!("{base}.s"), d)?;
+            out.push(WriterEdit { layer, mlp, edit });
+        }
+        for g in &gains {
+            ensure!(writers.contains_key(g), "gain.{}.{}: a writer without an edit", g.0, if g.1 { "mlp" } else { "attn" });
+        }
+        // The informational tensors agree with V (rank 1): a layer's direction is unit, its strength the
+        // writers' s, and each writer's V lies along its gain times the layer's direction.
+        for &i in per_layer.keys() {
+            ensure!(writers.contains_key(&(i, false)) || writers.contains_key(&(i, true)), "layers.{i}: a layer without an edit");
+            if let Some((_, b)) = self.tensors.get(&format!("layers.{i}.B")) {
+                let n = b.iter().map(|x| x * x).sum::<f64>().sqrt();
+                ensure!((n - 1.0).abs() <= 1e-5, "layers.{i}.B: norm {n:.6} (a unit direction)");
+            }
+            if let Some((_, ls)) = self.tensors.get(&format!("layers.{i}.s")) {
+                for e in out.iter().filter(|e| e.layer == i) {
+                    ensure!(e.edit.s.iter().all(|x| (x - ls[0]).abs() <= 1e-6), "layers.{i}.s {} but the writers' s {:?}", ls[0], e.edit.s);
+                }
+            }
+        }
+        for e in out.iter().filter(|e| e.edit.r == 1) {
+            let kind = if e.mlp { "mlp" } else { "attn" };
+            let r = self.tensors.get(&format!("layers.{}.B", e.layer)).or_else(|| self.tensors.get("direction"));
+            let (Some((_, r)), Some((_, g))) = (r, self.tensors.get(&format!("gain.{}.{kind}", e.layer))) else { continue };
+            let u: Vec<f64> = g.iter().zip(r).map(|(g, r)| g * r).collect();
+            let n = u.iter().map(|x| x * x).sum::<f64>().sqrt();
+            let cos = u.iter().zip(&e.edit.b).map(|(a, b)| a * b).sum::<f64>() / n.max(1e-300);
+            ensure!(
+                cos.abs() >= 1.0 - 1e-4,
+                "V.layers.{}.{kind}.V is not along gain ⊙ direction (cos {cos:.6})",
+                e.layer
+            );
+        }
+        Ok(out)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -556,6 +667,76 @@ mod tests {
         assert!(refuse(&[method[0], ("blocks", "1-3")], &good));
         std::fs::write(dir.join("adapter_config.json"), "{}").unwrap();
         assert!(edit_file(&dir).is_none(), "a PEFT directory is not an edit file");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn edit_file_per_writer() {
+        use super::{EDIT_FILE, EditFile};
+        let dir = std::env::temp_dir().join(format!("q6k-edit-w-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(EDIT_FILE);
+        let how = [("how", "for each edited layer i and kind in {attn, mlp}: W' = (I - s V V^T) W on o_proj / down_proj")];
+        // d = 4: direction r = (1, 1, 0, 0) / sqrt 2; gains (1, 3, 1, 1) and (2, 2, 1, 1); V = ±norm(gain ⊙ r).
+        let h = std::f32::consts::FRAC_1_SQRT_2;
+        let r = vec![h, h, 0.0, 0.0];
+        let (g0, g1) = (vec![1.0, 3.0, 1.0, 1.0], vec![2.0, 2.0, 1.0, 1.0]);
+        let n0 = 10f32.sqrt();
+        let v0 = vec![1.0 / n0, 3.0 / n0, 0.0, 0.0];
+        let v1 = vec![-h, -h, 0.0, 0.0];
+        let good = vec![
+            ("V.layers.0.attn.V", vec![4, 1], v0.clone()),
+            ("V.layers.0.attn.s", vec![1], vec![1.0]),
+            ("V.layers.2.mlp.V", vec![4, 1], v1.clone()),
+            ("V.layers.2.mlp.s", vec![1], vec![0.5]),
+            ("gain.0.attn", vec![4], g0.clone()),
+            ("gain.2.mlp", vec![4], g1.clone()),
+            ("direction", vec![4], r.clone()),
+            ("layers.2.B", vec![4, 1], r.clone()),
+            ("layers.2.s", vec![1], vec![0.5]),
+        ];
+        write_edit(&path, &how, &good);
+        let e = EditFile::read(&path).unwrap().per_writer(4, 3).unwrap();
+        assert_eq!(e.iter().map(|x| (x.layer, x.mlp, x.edit.r)).collect::<Vec<_>>(), [(0, false, 1), (2, true, 1)]);
+        assert_eq!(e[1].edit.s, [0.5]);
+        let (u, v) = e[1].edit.factors();
+        assert_eq!(v, v1);
+        assert_eq!(u, [0.5 * h, 0.5 * h, 0.0, 0.0]);
+        // Without the informational tensors it reads the same; "method" also names the form.
+        write_edit(&path, &[("method", how[0].1)], &good[..4]);
+        assert_eq!(EditFile::read(&path).unwrap().per_writer(4, 3).unwrap().len(), 2);
+        let refuse = |meta: &[(&str, &str)], t: &[(&str, Vec<usize>, Vec<f32>)]| {
+            write_edit(&path, meta, t);
+            EditFile::read(&path).and_then(|f| f.per_writer(4, 3)).is_err()
+        };
+        let with = |i: usize, x: (&'static str, Vec<usize>, Vec<f32>)| {
+            let mut t = good.clone();
+            t[i] = x;
+            t
+        };
+        // Refused: another method, a layer out of range, another width, V not of unit norm, a strength that is
+        // not finite, an s without its V, another writer kind, a stray tensor, a gain of a writer without an
+        // edit, V not along gain ⊙ direction, a per-block file.
+        assert!(refuse(&[("how", "W' = W - s B B^T W")], &good));
+        assert!(EditFile::read(&path).and_then(|f| f.per_writer(4, 2)).is_err());
+        write_edit(&path, &how, &good);
+        assert!(EditFile::read(&path).unwrap().per_writer(4, 2).is_err());
+        assert!(EditFile::read(&path).unwrap().per_writer(8, 3).is_err());
+        assert!(refuse(&how, &with(0, ("V.layers.0.attn.V", vec![4, 1], vec![1.0, 1.0, 0.0, 0.0]))));
+        assert!(refuse(&how, &with(1, ("V.layers.0.attn.s", vec![1], vec![f32::INFINITY]))));
+        assert!(refuse(&how, &good[1..]));
+        assert!(refuse(&how, &with(0, ("V.layers.0.ffn.V", vec![4, 1], v0.clone()))));
+        assert!(refuse(&how, &with(6, ("extra", vec![4], r.clone()))));
+        assert!(refuse(&how, &with(4, ("gain.1.attn", vec![4], g0.clone()))));
+        assert!(refuse(&how, &with(4, ("gain.0.attn", vec![4], g1.clone()))));
+        assert!(refuse(&how, &[("B.1", vec![4, 1], v1.clone()), ("s.1", vec![1], vec![1.0])]));
+        // The per-layer direction and strength: a layer's strength is its writers' s, its direction a unit
+        // vector along which V lies (after the gain), of an edited layer.
+        assert!(refuse(&how, &with(8, ("layers.2.s", vec![1], vec![1.0]))));
+        assert!(refuse(&how, &with(7, ("layers.2.B", vec![4, 1], vec![1.0, 1.0, 0.0, 0.0]))));
+        assert!(refuse(&how, &with(7, ("layers.2.B", vec![4, 1], vec![0.0, 0.0, 1.0, 0.0]))));
+        assert!(refuse(&how, &with(7, ("layers.1.B", vec![4, 1], r.clone()))));
+        assert!(refuse(&how, &with(7, ("layers.2.B", vec![4], r.clone()))));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

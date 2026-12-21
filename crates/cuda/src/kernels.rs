@@ -2422,6 +2422,28 @@ pub fn project_rows(s: &Stream, y: u64, y2: u64, ld: usize, d: usize, u: u64, v:
     )
 }
 
+/// [`project_rows`] with each row's scale from device tables: row i takes `seq_scale[row_seq[i]]` (I32
+/// [t] and F32 [sequences]), the form a CUDA graph can replay for any mix of sequences (0 writes nothing).
+#[allow(clippy::too_many_arguments)]
+pub fn project_rows_seq(s: &Stream, y: u64, y2: u64, ld: usize, d: usize, t: usize, u: u64, v: u64, r: usize, row_seq: u64, seq_scale: u64) -> Result<()> {
+    launch!(
+        "project_rows_seq",
+        ffi::quench6k_project_rows_seq(
+            fm(y),
+            f(y2),
+            n32(ld),
+            n32(d),
+            n32(t),
+            f(u),
+            f(v),
+            n32(r),
+            row_seq as *const i32,
+            f(seq_scale),
+            s.raw()
+        )
+    )
+}
+
 /// Vision activation epilogues (SPEC §14).
 #[derive(Clone, Copy, Debug)]
 pub enum VitAct {

@@ -76,6 +76,10 @@ pub enum MuseCmd {
         /// Residual dumps after every block (h-NN.f32, FP32 [T, D]) under <dir>/<fixture>.
         #[arg(long)]
         dump: Option<PathBuf>,
+        /// An abliteration edit file (or its directory), applied at run time (QUENCH6K_ADAPTER_SCALE: its
+        /// scale, default 1; 0 runs the base model with the edit loaded).
+        #[arg(long)]
+        adapter: Option<PathBuf>,
         #[command(flatten)]
         img: ImageArgs,
     },
@@ -106,6 +110,9 @@ pub enum MuseCmd {
         mlp: Option<String>,
         #[arg(long)]
         layers: Option<usize>,
+        /// An abliteration edit file (or its directory), as for score.
+        #[arg(long)]
+        adapter: Option<PathBuf>,
         #[command(flatten)]
         img: ImageArgs,
     },
@@ -131,6 +138,10 @@ pub enum MuseCmd {
         mlp: Option<String>,
         #[arg(long)]
         layers: Option<usize>,
+        /// An abliteration edit file (or its directory): the odd sequences run adapted (scale 1), mixed with
+        /// base ones in the batched steps.
+        #[arg(long)]
+        adapter: Option<PathBuf>,
     },
     /// Speed: prefill of a prompt of --ctx tokens (from a fixture's prompt, repeated) in steps of --chunk, then
     /// --n greedy decode steps; one line per context with the GPU's clock, temperature and power.
@@ -158,6 +169,10 @@ pub enum MuseCmd {
         /// Per-op GPU times of prefill and decode (needs QUENCH6K_MUSE_PROF=1: eager steps).
         #[arg(long)]
         prof: bool,
+        /// An abliteration edit file (or its directory): every sequence adapted (QUENCH6K_ADAPTER_SCALE as for
+        /// score).
+        #[arg(long)]
+        adapter: Option<PathBuf>,
     },
     /// Image rows of the vision encoder for image files (preprocessed here) or reference pixel arrays
     /// (`--reference` directories with pixel_values.npy and grid_thw.npy). With both, the preprocessing is checked
@@ -226,13 +241,14 @@ pub fn run(cmd: MuseCmd) -> Result<()> {
             mlp,
             layers,
             dump,
+            adapter,
             img,
         } => {
             ensure!(
                 repeat > 0 && !fixture.is_empty(),
                 "score needs at least one fixture and a positive repeat count"
             );
-            let (m, s) = load(&model, mlp.as_deref(), layers)?;
+            let (m, s) = load_with(&model, mlp.as_deref(), layers, adapter.as_deref())?;
             let mut vision = None;
             for f in &fixture {
                 let name = f
@@ -280,10 +296,11 @@ pub fn run(cmd: MuseCmd) -> Result<()> {
             rows,
             mlp,
             layers,
+            adapter,
         } => {
             ensure!((1..=8).contains(&fixture.len()), "1 to 8 fixtures");
             ensure!((2..=MAX_STEP).contains(&rows), "--rows 2 to {MAX_STEP}");
-            let (m, s) = load(&model, mlp.as_deref(), layers)?;
+            let (m, s) = load_with(&model, mlp.as_deref(), layers, adapter.as_deref())?;
             let prompts = fixture
                 .iter()
                 .map(|f| {
@@ -317,8 +334,9 @@ pub fn run(cmd: MuseCmd) -> Result<()> {
             mlp,
             show,
             prof,
+            adapter,
         } => {
-            let (m, s) = load(&model, mlp.as_deref(), None)?;
+            let (m, s) = load_with(&model, mlp.as_deref(), None, adapter.as_deref())?;
             let src = prompt_of(&source)?;
             bench(&m, &s, &model, &src, &ctx, n, chunk, seqs, show, prof)
         }
@@ -333,6 +351,7 @@ pub fn run(cmd: MuseCmd) -> Result<()> {
             out,
             mlp,
             layers,
+            adapter,
             img,
         } => {
             let prompt = match (&fixture, ids_file) {
@@ -345,7 +364,7 @@ pub fn run(cmd: MuseCmd) -> Result<()> {
                 (None, None) => ids,
             };
             ensure!(!prompt.is_empty(), "no prompt ids");
-            let (m, s) = load(&model, mlp.as_deref(), layers)?;
+            let (m, s) = load_with(&model, mlp.as_deref(), layers, adapter.as_deref())?;
             let stop = if stop.is_empty() {
                 m.cfg.stop.clone()
             } else {
@@ -620,9 +639,36 @@ fn load(
     Ok((m, s))
 }
 
-/// The model for the server (MLP activations from QUENCH6K_MUSE_MLP or the default).
-pub(crate) fn load_serve(dir: &Path) -> Result<(Model, quench6k_cuda::Stream)> {
-    load(dir, None, None)
+/// The model for the server (MLP activations from QUENCH6K_MUSE_MLP or the default), with an abliteration
+/// edit file as its overlay.
+pub(crate) fn load_serve(dir: &Path, adapter: Option<&Path>) -> Result<(Model, quench6k_cuda::Stream)> {
+    load_with(dir, None, None, adapter)
+}
+
+fn load_with(dir: &Path, mlp: Option<&str>, layers: Option<usize>, adapter: Option<&Path>) -> Result<(Model, quench6k_cuda::Stream)> {
+    let (mut m, s) = load(dir, mlp, layers)?;
+    if let Some(a) = adapter {
+        let o = quench6k_engine::muse::overlay::Overlay::load(a, &m, &s)?;
+        let e = o.edited();
+        eprintln!(
+            "adapter {}: projection overlay on {} writers ({} attention, {} MLP; layers {}-{})",
+            a.display(),
+            e.len(),
+            e.iter().filter(|w| !w.1).count(),
+            e.iter().filter(|w| w.1).count(),
+            e.first().map_or(0, |w| w.0),
+            e.last().map_or(0, |w| w.0)
+        );
+        m.overlay = Some(o);
+    }
+    Ok((m, s))
+}
+
+/// The overlay scale of the commands' sequences: 1 with an overlay loaded (QUENCH6K_ADAPTER_SCALE: another
+/// scale, e.g. 0 for the base model with it loaded), else 0.
+fn overlay_scale(m: &Model) -> f32 {
+    let set = std::env::var("QUENCH6K_ADAPTER_SCALE").ok().and_then(|v| v.parse().ok());
+    if m.overlay.is_some() { set.unwrap_or(1.0) } else { 0.0 }
 }
 
 fn plan(dir: &Path, drafter: Option<&Path>, ctx: usize, chunk: usize) -> Result<()> {
@@ -914,6 +960,7 @@ fn score(
     let mut ws = Workspace::new(model, chunk, head_rows)?;
     ws.dump = dump;
     let mut st = State::new(model, tokens.len() + 8, s)?;
+    st.set_overlay_scale(overlay_scale(model), s)?;
     st.images = images.map(|r| r.clone() as Arc<dyn mf::ImageRows>);
     let p = tokens.len() - 1;
     let (mut lse, mut target, mut top_ids, mut top_logits) = (vec![], vec![], vec![], vec![]);
@@ -1016,6 +1063,7 @@ fn generate(
 ) -> Result<()> {
     let ws = Workspace::new(model, chunk, 1)?;
     let mut st = State::new(model, prompt.len() + n + 8, s)?;
+    st.set_overlay_scale(overlay_scale(model), s)?;
     st.images = images.map(|r| r.clone() as Arc<dyn mf::ImageRows>);
     let t0 = Instant::now();
     let mut at = 0;
@@ -1119,13 +1167,16 @@ fn batch_check(
     let mut states = Vec::with_capacity(k);
     let mut saved = Vec::with_capacity(k);
     let mut firsts = Vec::with_capacity(k);
-    for (name, prompt) in prompts {
+    // With an overlay, the odd sequences run adapted.
+    let scale_of = |i: usize| if m.overlay.is_some() && i % 2 == 1 { 1.0 } else { 0.0 };
+    for (i, (name, prompt)) in prompts.iter().enumerate() {
         let mut st = State::growable(m, cap, s)?;
+        st.set_overlay_scale(scale_of(i), s)?;
         prefill(m, &ws, s, &mut st, prompt, chunk)?;
         firsts.push(m.argmax(&ws, s, 1)?[0]);
         saved.push(st.save(s)?);
         states.push(st);
-        println!("{name}: prompt {} tokens", prompt.len());
+        println!("{name}: prompt {} tokens{}", prompt.len(), if scale_of(i) != 0.0 { " (adapted)" } else { "" });
     }
     // Alone: n greedy tokens per sequence, a checksum of every logit row.
     let mut alone: Vec<(Vec<i32>, Vec<u64>)> = Vec::with_capacity(k);
@@ -1252,6 +1303,7 @@ fn batch_check(
     // and argmax as decoded.
     for (i, (name, prompt)) in prompts.iter().enumerate() {
         let mut st = State::growable(m, cap, s)?;
+        st.set_overlay_scale(scale_of(i), s)?;
         let mut seq = prompt.clone();
         seq.extend_from_slice(&alone[i].0[..n - 1]);
         let mut at = 0;
@@ -1284,23 +1336,24 @@ fn batch_check(
         ok &= good;
     }
     // Rewind after the rings moved on: a snapshot at the prompt's end, the completion, then the prompt plus
-    // its first token again (reuses the prompt from the snapshot) and the decode once more.
-    {
-        let (name, prompt) = &prompts[0];
-        let st = &mut states[0];
-        st.restore(&saved[0], s)?;
+    // its first token again (reuses the prompt from the snapshot) and the decode once more. With an overlay,
+    // also for the first adapted sequence.
+    for i in 0..k.min(if m.overlay.is_some() { 2 } else { 1 }) {
+        let (name, prompt) = &prompts[i];
+        let st = &mut states[i];
+        st.restore(&saved[i], s)?;
         st.snapshot(s)?;
-        let mut out = vec![firsts[0]];
+        let mut out = vec![firsts[i]];
         while out.len() < n {
             m.forward(st, &ws, s, &[*out.last().unwrap()])?;
             m.logits(&ws, s, 0, 1)?;
             out.push(m.argmax(&ws, s, 1)?[0]);
         }
         let mut again = prompt.clone();
-        again.push(firsts[0]);
+        again.push(firsts[i]);
         let b = st.rewind(&again, &[], s)?;
         let mut good = b == prompt.len();
-        let mut out2 = vec![firsts[0]];
+        let mut out2 = vec![firsts[i]];
         let mut sums = Vec::new();
         if good {
             while out2.len() < n {
@@ -1309,7 +1362,7 @@ fn batch_check(
                 sums.extend(logit_sums(m, &ws, s, 1)?);
                 out2.push(m.argmax(&ws, s, 1)?[0]);
             }
-            good = out2 == alone[0].0 && sums == alone[0].1;
+            good = out2 == alone[i].0 && sums == alone[i].1;
         }
         println!(
             "{name}: rewind to {b} of {} (snapshots {:?}) after {} decoded positions: {}",
@@ -1355,6 +1408,7 @@ fn bench(
         let mut pre = 0.0;
         for j in 0..seqs {
             let mut st = State::growable(m, prompt.len() + n + 8, s)?;
+            st.set_overlay_scale(overlay_scale(m), s)?;
             st.reserve(prompt.len() + n + 8)?;
             s.synchronize()?;
             let t0 = Instant::now();

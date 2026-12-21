@@ -16,6 +16,7 @@
 
 pub mod forward;
 pub mod image;
+pub mod overlay;
 pub mod vision;
 
 use std::collections::BTreeMap;
@@ -459,6 +460,8 @@ pub struct Model {
     /// FP32 gain w of the final norm.
     pub final_norm: u64,
     pub layers: Vec<Layer>,
+    /// A published abliteration edit applied at run time ([`overlay`]), at each sequence's scale.
+    pub overlay: Option<overlay::Overlay>,
     pub device_bytes: usize,
     pub parts: Vec<(String, usize)>,
     _buffers: Vec<DeviceBuffer>,
@@ -644,6 +647,7 @@ impl Model {
             head,
             final_norm,
             layers,
+            overlay: None,
             device_bytes,
             parts,
             _buffers: buffers,
