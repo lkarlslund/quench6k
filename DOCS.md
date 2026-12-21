@@ -554,7 +554,10 @@ take BF16 activations (W4A16). The MLP's activations are chosen by `--mlp` or `Q
 | `dynamic` | NVFP4 with a scale per token (global scale amax / 2688, the rule of the quantization-aware training) |
 | `bf16` | BF16 (W4A16) |
 
-The default will be set by the quality comparison against the reference. Residual lanes, norms, the SwiGLU
+Against an independent FP32 reference of the same weights without activation quantization, over 17 text
+fixtures (6,765 teacher-forced completion positions, top-32 KL): `bf16` 2.5e-5 (7 top-1 differences), `static`
+1.4e-2 (237), `dynamic` 1.4e-2 (235); vLLM serving the package 1.4e-2 (216). The default is not settled yet.
+Residual lanes, norms, the SwiGLU
 product and logits are FP32 (vLLM keeps the residual, the embedding and the logits in BF16). Keys and values are
 cached in BF16: the sliding layers in rings of window + step positions, the global layers for the whole
 sequence (13 KiB per position). Each GEMM output is one FP32 accumulator over the inputs in ascending order and
