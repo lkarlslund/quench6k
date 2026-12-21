@@ -424,6 +424,8 @@ struct App {
     adapted: Option<String>,
     tool_retries: usize,
     default_max_tokens: usize,
+    /// top_k for requests that set none (the checkpoint's generation_config for Muse Glimmer, else 20).
+    default_top_k: usize,
     /// The server's thinking default (`--no-thinking`: false), for requests that do not choose.
     thinking: bool,
     tool_call_token: Option<i32>,
@@ -456,6 +458,14 @@ impl App {
                 self.metrics.queued.fetch_sub(1, Ordering::Relaxed);
             })
     }
+}
+
+/// The checkpoint's sampling top_k (`generation_config.json`; its temperature 1 and top_p 0.95 are the
+/// server's defaults already).
+fn generation_top_k(model: &std::path::Path) -> Option<usize> {
+    let text = std::fs::read_to_string(model.join("generation_config.json")).ok()?;
+    let v: Value = serde_json::from_str(&text).ok()?;
+    v.get("top_k").and_then(Value::as_u64).map(|k| k as usize)
 }
 
 pub fn run(opts: ServeOptions) -> Result<()> {
@@ -582,7 +592,13 @@ pub fn run(opts: ServeOptions) -> Result<()> {
                     exit
                 })
             } else if muse {
-                Err(anyhow::anyhow!("Muse Glimmer: the serving engine is not wired yet"))
+                weights(|| crate::muse::load_serve(&model_dir)).and_then(|(model, stream)| {
+                    let engine = muse::Engine::new(&model, &stream, cfg.slots, m5_eos.clone());
+                    let exit = serve_slots(engine, &mut cfg, first, |c| started(&mut ready, c), &jobs_rx, &metrics, &mut waiting);
+                    drop(model);
+                    drop(stream);
+                    exit
+                })
             } else if nemotron {
                 weights(|| crate::nemotron::load(&model_dir)).and_then(|(model, stream)| {
                     let engine = nemotron::Engine::new(&model, &stream);
@@ -770,6 +786,7 @@ pub fn run(opts: ServeOptions) -> Result<()> {
         adapted,
         tool_retries: opts.tool_retries,
         default_max_tokens: opts.default_max_tokens,
+        default_top_k: if muse { generation_top_k(&opts.model).unwrap_or(20) } else { 20 },
         thinking: opts.thinking,
         tool_call_token,
         capture_dir: opts.capture_dir.clone(),
@@ -1779,7 +1796,7 @@ fn prepare_ids(
         .and_then(Value::as_f64)
         .unwrap_or(1.0) as f32;
     let top_p = req.get("top_p").and_then(Value::as_f64).unwrap_or(0.95) as f32;
-    let top_k = req.get("top_k").and_then(Value::as_u64).unwrap_or(20) as usize;
+    let top_k = req.get("top_k").and_then(Value::as_u64).map_or(app.default_top_k, |k| k as usize);
     let min_p = req
         .get("min_p")
         .and_then(Value::as_f64)

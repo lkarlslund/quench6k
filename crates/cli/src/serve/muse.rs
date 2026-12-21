@@ -1,12 +1,188 @@
-//! Muse Glimmer 1.5 in the server: requests rendered by the checkpoint's chat template over the request
-//! as sent ([`render`]; the format and its output parsing are in [`crate::muse_chat`]).
+//! Muse Glimmer 1.5 in the server's slot scheduler ([`super::slots`]): each slot's sequence its own growable
+//! [`State`] (global-layer caches mapped as it grows, sliding-layer rings, snapshots at prompt ends), one shared
+//! [`Workspace`]. A cached prefix is reused at any position ([`State::rewind`]); the forward pass's rows do not
+//! depend on how a sequence is split into steps or batched, so prefill is canonical in any chunks. The decoding
+//! sequences step together through [`Model::step`] with prompt-lookup drafts (no drafter yet). Requests are
+//! rendered by the checkpoint's chat template over the request as sent ([`render`]; the format and its
+//! output parsing are in [`crate::muse_chat`]).
 
 use std::sync::Arc;
 
+use anyhow::{Result, anyhow, ensure};
+use quench6k_cuda::Stream;
+use quench6k_engine::muse::Model;
+use quench6k_engine::muse::forward::{MAX_STEP, State, Workspace};
 use quench6k_engine::session::ImageInput;
 
+use super::slots::{After, Draft, Drafter, Drafting, Fed, GpuSampler, Shared, SlotEngine, SlotSampler, StepCandidates};
 use crate::chat::Chat;
 use crate::mistral5_chat::Json;
+
+/// Tokens per prefill step by default (QUENCH6K_MUSE_CHUNK).
+const CHUNK: usize = 4096;
+
+pub(super) struct Engine<'m> {
+    model: &'m Model,
+    s: &'m Stream,
+    ws: Workspace,
+    /// Sampling candidates of the last batched step.
+    cand: Option<Shared>,
+    eos: Vec<i32>,
+}
+
+impl<'m> Engine<'m> {
+    /// `seqs`: the scheduler's slots (sequences of one batched step at most); `eos`: the stop tokens.
+    pub(super) fn new(model: &'m Model, s: &'m Stream, seqs: usize, eos: Vec<i32>) -> Result<Self> {
+        let seqs = seqs.max(1);
+        let free = quench6k_cuda::mem_info().map_or(0, |(f, _)| f);
+        let chunk = std::env::var("QUENCH6K_MUSE_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(CHUNK).max(seqs * MAX_STEP);
+        let ws = Workspace::with_seqs(model, chunk, seqs * MAX_STEP, seqs)?;
+        eprintln!(
+            "muse worker: workspace {:.2} GiB ({chunk}-token prefill steps); {} bytes per position, {:.0} MiB of rings per sequence (and per snapshot)",
+            free.saturating_sub(quench6k_cuda::mem_info().map_or(0, |(f, _)| f)) as f64 / (1u64 << 30) as f64,
+            State::position_bytes(model),
+            State::ring_bytes(model) as f64 / (1u64 << 20) as f64
+        );
+        let cand = StepCandidates::shared("muse", model.cfg.vocab, seqs * MAX_STEP)?;
+        Ok(Self { model, s, ws, cand, eos })
+    }
+}
+
+impl<'m> SlotEngine for Engine<'m> {
+    type State = State;
+    type Sampler = GpuSampler<'m>;
+
+    fn name(&self) -> &'static str {
+        "muse"
+    }
+    fn chunk(&self) -> usize {
+        self.ws.chunk
+    }
+    fn max_step(&self) -> usize {
+        MAX_STEP
+    }
+    fn eos(&self) -> &[i32] {
+        &self.eos
+    }
+    fn drafting(&self) -> Drafting {
+        Drafting {
+            kind: Drafter::None,
+            drafts: 0,
+            costs: (0.012, 0.0005, 0.0),
+            lookup: quench6k_cuda::variants::get("muse.lookup", 1) != 0,
+        }
+    }
+    fn new_sampler(&self) -> Result<Self::Sampler> {
+        GpuSampler::new(self.s, self.model.cfg.vocab, self.cand.clone())
+    }
+    fn new_state(&mut self, capacity: usize) -> Result<State> {
+        State::growable(self.model, capacity, self.s)
+    }
+    fn growable(&self) -> bool {
+        true
+    }
+    fn batched(&self) -> bool {
+        true
+    }
+    fn reserve(&mut self, st: &mut State, positions: usize) -> Result<()> {
+        st.reserve(positions)
+    }
+    fn trim(&mut self, st: &mut State, positions: usize) {
+        if let Err(e) = st.trim(positions, self.s) {
+            eprintln!("muse worker: trim: {e:#}");
+        }
+    }
+    fn device_bytes(&self, st: &State) -> usize {
+        st.device_bytes()
+    }
+    fn bytes_per_position(&self) -> usize {
+        State::position_bytes(self.model)
+    }
+    fn plan_bytes(&self, positions: usize) -> usize {
+        State::plan_bytes(self.model, positions)
+    }
+    fn free_bytes(&self) -> usize {
+        quench6k_cuda::mem_info().map_or(0, |(f, _)| f)
+    }
+    fn history<'a>(&self, st: &'a State) -> &'a [i32] {
+        &st.history
+    }
+    fn pos(&self, st: &State) -> usize {
+        st.pos
+    }
+    fn last_t(&self, st: &State) -> usize {
+        st.last_t
+    }
+    fn rewind(&mut self, st: &mut State, prompt: &[i32]) -> Result<usize> {
+        // Text only so far: no image keys (the vision stage passes the prompt's images here).
+        st.rewind(prompt, &[], self.s)
+    }
+    fn snapshot(&mut self, st: &mut State) -> Result<()> {
+        st.snapshot(self.s)
+    }
+    fn reset(&mut self, st: &mut State) {
+        st.images = None;
+        if let Err(e) = st.reset(self.s) {
+            eprintln!("muse worker: reset: {e:#}");
+        }
+    }
+    fn sync(&self) -> Result<()> {
+        self.s.synchronize()
+    }
+    fn prefill(&mut self, st: &mut State, tokens: &[i32], last: bool) -> Result<u64> {
+        if let Some(c) = &self.cand {
+            // The logits are about to be overwritten.
+            c.borrow_mut().invalidate();
+        }
+        self.model.forward(st, &self.ws, self.s, tokens)?;
+        if last {
+            self.model.logits(&self.ws, self.s, tokens.len() - 1, 1)?;
+        }
+        Ok(self.ws.logits)
+    }
+    fn draft(&mut self, _st: &mut State, _token: i32, _row: usize, _room: usize) -> Result<Draft> {
+        Ok(Draft { tokens: Vec::new(), conf: Vec::new(), secs: 0.0 })
+    }
+    fn step(
+        &mut self,
+        states: &mut [&mut State],
+        tokens: &[&[i32]],
+        after: &mut After<'_, <Self::Sampler as SlotSampler>::Src>,
+    ) -> Vec<Result<Option<Draft>>> {
+        let started = std::time::Instant::now();
+        let at: Vec<usize> = states.iter().map(|st| st.pos).collect();
+        let rows: usize = tokens.iter().map(|t| t.len()).sum();
+        if let Some(c) = &self.cand {
+            c.borrow_mut().invalidate();
+        }
+        let run = self
+            .model
+            .step(states, &self.ws, self.s, tokens)
+            .and_then(|()| self.model.logits(&self.ws, self.s, 0, rows))
+            .and_then(|()| match &self.cand {
+                Some(c) => c.borrow_mut().launch(self.s, self.ws.logits, rows),
+                None => Ok(()),
+            });
+        if let Err(e) = run {
+            let msg = format!("{e:#}");
+            return states.iter().map(|_| Err(anyhow!("{msg}"))).collect();
+        }
+        // Logits sequence by sequence, row by row.
+        let row_bytes = (self.model.cfg.vocab * 4) as u64;
+        let mut row = 0;
+        let mut out = Vec::with_capacity(states.len());
+        for (i, st) in states.iter_mut().enumerate() {
+            let src = self.ws.logits + row as u64 * row_bytes;
+            row += tokens[i].len();
+            out.push(after(i, src, Fed { at: at[i], started }).and_then(|v| {
+                ensure!(v.keep >= 1, "a step keeps its first row");
+                st.truncate(at[i] + v.keep)?;
+                Ok(None)
+            }));
+        }
+        out
+    }
+}
 
 /// The bytes of an image part's URL (a base64 data URL; the server fetches no URLs).
 pub(super) type Fetch<'a> = &'a dyn Fn(&str) -> Result<Vec<u8>, String>;

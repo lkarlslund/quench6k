@@ -312,6 +312,11 @@ fn load(
     Ok((m, s))
 }
 
+/// The model for the server (MLP activations from QUENCH6K_MUSE_MLP or the default).
+pub(crate) fn load_serve(dir: &Path) -> Result<(Model, quench6k_cuda::Stream)> {
+    load(dir, None, None)
+}
+
 fn plan(dir: &Path, drafter: Option<&Path>, ctx: usize, chunk: usize) -> Result<()> {
     let cfg = Config::load(dir)?;
     let qc = QuantConfig::read(dir)?;

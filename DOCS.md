@@ -536,8 +536,8 @@ token ID, including the first draft's scores with `--mtp`.
 ### Muse Glimmer 1.5 (text, in development)
 
 Meta's Muse Glimmer 1.5 30B (`MuseGlimmerForConditionalGeneration`) loads from the ModelOpt MIXED_PRECISION
-NVFP4 package (`Muse-Glimmer-1.5-30B-NVFP4`): the text model so far, no vision tower, drafter, server or chat
-template. The text model: 52 blocks with sandwich norms (gain 1 + w; the two post-norms with eps 1e-8), 32
+NVFP4 package (`Muse-Glimmer-1.5-30B-NVFP4`): the text model and its chat format in the server so far, no
+vision tower or drafter. The text model: 52 blocks with sandwich norms (gain 1 + w; the two post-norms with eps 1e-8), 32
 query and 2 key/value heads of 128 with weightless per-head q/k norms (queries times 3.87) and a sigmoid output
 gate, NeoX RoPE (base 5e5) and a 2048-position sliding window on 39 layers and full causal attention without
 positional encoding on the global layers 3, 7, ..., 51, a SwiGLU MLP of 19968, embedding rows normalized
@@ -571,6 +571,36 @@ bit for bit (`--bf16 DIR`: the first rows of each matrix against the BF16 releas
 greedily from token ids or a fixture's prompt; `score` writes teacher-forced distributions
 (oracle.distributions/1; `--repeat N` checks that repeated runs are bit-identical; `--dump DIR` writes the
 residual after each block).
+
+#### Muse Glimmer in the server
+
+`quench6k serve --model DIR` serves the package in the slot scheduler (`crates/cli/src/serve/muse.rs`): each
+slot's sequence has its own growable state (global caches mapped as it grows, sliding rings of window + 16 + 64
+positions, ring snapshots at the two latest prompt ends), so a conversation's next turn reuses its cached
+prefix; the decoding sequences step together (`Model::step`, each sequence's bits as alone) with prompt-lookup
+drafts until the DFlash2 drafter is in. Requests without sampling settings use the checkpoint's
+generation config (temperature 1, top_p 0.95, top_k 64). Image and video parts are refused for now.
+
+Prompts are rendered by the checkpoint's own `chat_template.jinja` over the request as sent, keys in their
+order (`crates/cli/src/muse_chat.rs`): `{%- generation %}` blocks kept as plain blocks, `strftime_now` for the
+"Current date" line, `tojson` as Python's `json.dumps`, and trim/lstrip blocks as transformers renders it.
+`reasoning_effort` (or `chat_template_kwargs.reasoning_effort`) is `low`, `medium`, `high` or `xhigh` (the
+template's default, "Reasoning strength" 8, 32, 256 and 512); `max` is `xhigh`; `none`, `minimal`, `off` and
+thinking turned off (`enable_thinking: false`, Anthropic `thinking.type: disabled`) close an empty `self` message
+and let the reply start at the next message. Generation stops at `<|end_of_text|>` and `<|eot|>`; `<|eom|>` ends
+one message of a reply.
+
+A reply is a run of messages `assistant to=RECIPIENT<|message|>BODY<|eom|>`: `self` is reasoning, `user` and
+`commentary` are content, any other recipient is a tool call whose body is ATEM XML
+(`<atem:function_calls><atem:invoke name=...><atem:parameter name=...>value</atem:parameter>...`); consecutive
+tool messages are parallel calls. Parameter values are typed by the tool's declared schema: a string parameter
+keeps its text, others parse as JSON (an unparsable value stays a string). A recipient `f.f`, or `f.x` when no
+tool is named `f.*`, is the tool `f`. Streams hold back a header's text until it is known, so no markup reaches
+the client; the server rewinds a malformed call to its header and retries as for other models. Against the
+transformers renders (`out/muse/oracle/renders.json`: 40 renders and 3 errors) and vLLM's prompts and parsed
+replies for the oracle's chat fixtures, rendering is token-identical and the parsed reasoning, content and tool
+calls are equal (`QUENCH6K_TEST_MUSE`, `QUENCH6K_TEST_MUSE_FIXTURES`, `QUENCH6K_TEST_MUSE_ORACLE` and
+`QUENCH6K_TEST_MUSE_CHAT` point the tests at them).
 
 ### Nemotron 3 Super / Munin 2.0
 
