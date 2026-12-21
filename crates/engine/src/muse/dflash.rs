@@ -297,6 +297,7 @@ impl DState {
 /// positions `pos .. pos + c`) and its anchor (the token at position `pos + c`, the first not yet in the target).
 #[derive(Clone, Copy, Debug)]
 pub struct RoundSeq {
+    pub pos: usize,
     pub row0: usize,
     pub c: usize,
     pub anchor: i32,
@@ -553,7 +554,6 @@ impl Drafter {
 
     /// A drafting round for `states` (at most `sc.seqs`): each sequence's context rows from the target's last step
     /// (tap rows of `taps`, FP32 [TAP_LAYERS, tap_ld, D]) into its rings, then the block pass from its anchor.
-    /// Sequence z's context rows are at positions `states[z].hi ..` (so `c` rows end at the anchor's position).
     /// Runs as a CUDA graph per sequence count.
     pub fn round(
         &self,
@@ -570,10 +570,8 @@ impl Drafter {
         let mut hdrs = Vec::with_capacity(n);
         for (st, q) in states.iter_mut().zip(seqs) {
             ensure!(q.c <= ROUND_CAP, "{} context rows in a drafting round", q.c);
-            let pos = st.hi;
-            if q.c > 0 {
-                st.begin(pos);
-            }
+            let pos = q.pos;
+            st.begin(pos);
             let blk = pos + q.c;
             hdrs.push(header(st.first(), pos, q.c, q.row0, blk, q.anchor, self.mask));
             // The rings hold the new rows once the round has run.

@@ -117,6 +117,9 @@ pub struct State {
     addr: Vec<u64>,
     eager: bool,
     snaps: Vec<Snap>,
+    /// The DFlash2 drafter's state of the sequence when it drafts ([`super::dflash::DState`]: positions follow
+    /// the sequence's).
+    pub draft: Option<super::dflash::DState>,
 }
 
 impl State {
@@ -170,6 +173,7 @@ impl State {
             addr,
             eager,
             snaps: Vec::new(),
+            draft: None,
         })
     }
 
@@ -278,6 +282,9 @@ impl State {
         self.pos = pos;
         self.history.truncate(pos);
         self.snaps.retain(|sn| sn.at <= pos);
+        if let Some(d) = &mut self.draft {
+            d.truncate(pos);
+        }
         Ok(())
     }
 
@@ -365,6 +372,9 @@ impl State {
         self.history.truncate(b);
         self.last_t = 0;
         self.snaps.retain(|sn| sn.at <= b);
+        if let Some(d) = &mut self.draft {
+            d.truncate(b);
+        }
         Ok(b)
     }
 
@@ -389,6 +399,9 @@ impl State {
         self.ring_hi = v.ring_hi;
         self.history.clone_from(&v.history);
         self.snaps.retain(|sn| sn.at <= v.pos);
+        if let Some(d) = &mut self.draft {
+            d.truncate(v.pos);
+        }
         Ok(())
     }
 
@@ -400,6 +413,9 @@ impl State {
         self.last_t = 0;
         self.snaps.clear();
         self.image_keys.clear();
+        if let Some(d) = &mut self.draft {
+            d.reset();
+        }
         Ok(())
     }
 
@@ -635,6 +651,19 @@ const DECODE_ATTN_ROWS: usize = MAX_STEP;
 fn decode_attn_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("QUENCH6K_MUSE_DECODE_ATTN").map_or(true, |v| v != "0"))
+}
+
+/// Rows of a sequence sharing key tiles in split attention (QUENCH6K_MUSE_VERIFY_RPC: 1 = each row on its own, 2,
+/// or 4; the same bits).
+fn verify_rpc() -> usize {
+    static R: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *R.get_or_init(|| {
+        std::env::var("QUENCH6K_MUSE_VERIFY_RPC")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|r| [1, 2, 4].contains(r))
+            .unwrap_or(4)
+    })
 }
 
 /// Steps of up to 64 rows run as CUDA graphs (QUENCH6K_MUSE_GRAPHS=0: eagerly), one per row count and bucket of
@@ -1071,18 +1100,36 @@ impl Model {
             if split {
                 let gmax = if l.sliding { gmax_s } else { gmax_g };
                 let part = ws.part(mk::attn_part_bytes(t, gmax))?;
-                mk::attn_decode(
-                    s,
-                    ws.q16,
-                    ws.qkvg + (mk::GCOL * 4) as u64,
-                    QKVG,
-                    t,
-                    &map,
-                    window,
-                    gmax,
-                    part,
-                    ws.att16,
-                )?;
+                let rpc = verify_rpc();
+                if t > states.len() && rpc > 1 {
+                    // A sequence with several rows: their key tiles shared (the same bits).
+                    mk::attn_verify(
+                        s,
+                        ws.q16,
+                        ws.qkvg + (mk::GCOL * 4) as u64,
+                        QKVG,
+                        t,
+                        &map,
+                        window,
+                        gmax,
+                        rpc,
+                        part,
+                        ws.att16,
+                    )?;
+                } else {
+                    mk::attn_decode(
+                        s,
+                        ws.q16,
+                        ws.qkvg + (mk::GCOL * 4) as u64,
+                        QKVG,
+                        t,
+                        &map,
+                        window,
+                        gmax,
+                        part,
+                        ws.att16,
+                    )?;
+                }
                 prof::mark(s, "attn_split")?;
             } else {
                 for (j, g) in segs.iter().enumerate() {

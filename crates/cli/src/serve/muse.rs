@@ -2,15 +2,16 @@
 //! [`State`] (global-layer caches mapped as it grows, sliding-layer rings, snapshots at prompt ends), one shared
 //! [`Workspace`]. A cached prefix is reused at any position ([`State::rewind`]); the forward pass's rows do not
 //! depend on how a sequence is split into steps or batched, so prefill is canonical in any chunks. The decoding
-//! sequences step together through [`Model::step`] with prompt-lookup drafts (no drafter yet). Requests are
-//! rendered by the checkpoint's chat template over the request as sent ([`render`]; the format and its
-//! output parsing are in [`crate::muse_chat`]).
+//! sequences step together through [`Model::step`] with the drafts of the DFlash2 drafter when one is given
+//! (`--dflash`, [`Dflash`]), else prompt-lookup drafts. Requests are rendered by the checkpoint's chat template
+//! over the request as sent ([`render`]; the format and its output parsing are in [`crate::muse_chat`]).
 
 use std::sync::Arc;
 
 use anyhow::{Result, anyhow, ensure};
 use quench6k_cuda::Stream;
 use quench6k_engine::muse::Model;
+use quench6k_engine::muse::dflash::{self as df, DState, RoundSeq};
 use quench6k_engine::muse::forward::{MAX_STEP, State, Workspace};
 use quench6k_engine::session::ImageInput;
 
@@ -28,6 +29,8 @@ pub(super) struct Engine<'m> {
     /// Sampling candidates of the last batched step.
     cand: Option<Shared>,
     eos: Vec<i32>,
+    /// The DFlash2 drafter (`--dflash`).
+    dflash: Option<Dflash>,
 }
 
 impl<'m> Engine<'m> {
@@ -36,7 +39,8 @@ impl<'m> Engine<'m> {
         let seqs = seqs.max(1);
         let free = quench6k_cuda::mem_info().map_or(0, |(f, _)| f);
         let chunk = std::env::var("QUENCH6K_MUSE_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(CHUNK).max(seqs * MAX_STEP);
-        let ws = Workspace::with_seqs(model, chunk, seqs * MAX_STEP, seqs)?;
+        let mut ws = Workspace::with_seqs(model, chunk, seqs * MAX_STEP, seqs)?;
+        let dflash = Dflash::load(model, s, seqs, &mut ws)?;
         eprintln!(
             "muse worker: workspace {:.2} GiB ({chunk}-token prefill steps); {} bytes per position, {:.0} MiB of rings per sequence (and per snapshot)",
             free.saturating_sub(quench6k_cuda::mem_info().map_or(0, |(f, _)| f)) as f64 / (1u64 << 30) as f64,
@@ -44,7 +48,7 @@ impl<'m> Engine<'m> {
             State::ring_bytes(model) as f64 / (1u64 << 20) as f64
         );
         let cand = StepCandidates::shared("muse", model.cfg.vocab, seqs * MAX_STEP)?;
-        Ok(Self { model, s, ws, cand, eos })
+        Ok(Self { model, s, ws, cand, eos, dflash })
     }
 }
 
@@ -65,6 +69,9 @@ impl<'m> SlotEngine for Engine<'m> {
         &self.eos
     }
     fn drafting(&self) -> Drafting {
+        if self.dflash.is_some() {
+            return Dflash::drafting();
+        }
         Drafting {
             kind: Drafter::None,
             drafts: 0,
@@ -76,7 +83,11 @@ impl<'m> SlotEngine for Engine<'m> {
         GpuSampler::new(self.s, self.model.cfg.vocab, self.cand.clone())
     }
     fn new_state(&mut self, capacity: usize) -> Result<State> {
-        State::growable(self.model, capacity, self.s)
+        let mut st = State::growable(self.model, capacity, self.s)?;
+        if self.dflash.is_some() {
+            st.draft = Some(DState::new()?);
+        }
+        Ok(st)
     }
     fn growable(&self) -> bool {
         true
@@ -93,13 +104,13 @@ impl<'m> SlotEngine for Engine<'m> {
         }
     }
     fn device_bytes(&self, st: &State) -> usize {
-        st.device_bytes()
+        st.device_bytes() + st.draft.as_ref().map_or(0, |_| DState::bytes())
     }
     fn bytes_per_position(&self) -> usize {
         State::position_bytes(self.model)
     }
     fn plan_bytes(&self, positions: usize) -> usize {
-        State::plan_bytes(self.model, positions)
+        State::plan_bytes(self.model, positions) + if self.dflash.is_some() { DState::bytes() } else { 0 }
     }
     fn free_bytes(&self) -> usize {
         quench6k_cuda::mem_info().map_or(0, |(f, _)| f)
@@ -135,13 +146,14 @@ impl<'m> SlotEngine for Engine<'m> {
             c.borrow_mut().invalidate();
         }
         self.model.forward(st, &self.ws, self.s, tokens)?;
+        self.prefill_context(st, tokens.len())?;
         if last {
             self.model.logits(&self.ws, self.s, tokens.len() - 1, 1)?;
         }
         Ok(self.ws.logits)
     }
-    fn draft(&mut self, _st: &mut State, _token: i32, _row: usize, _room: usize) -> Result<Draft> {
-        Ok(Draft { tokens: Vec::new(), conf: Vec::new(), secs: 0.0 })
+    fn draft(&mut self, st: &mut State, token: i32, _row: usize, room: usize) -> Result<Draft> {
+        self.draft_after_prefill(st, token, room)
     }
     fn step(
         &mut self,
@@ -171,16 +183,140 @@ impl<'m> SlotEngine for Engine<'m> {
         let row_bytes = (self.model.cfg.vocab * 4) as u64;
         let mut row = 0;
         let mut out = Vec::with_capacity(states.len());
+        let mut kept = Vec::with_capacity(states.len());
         for (i, st) in states.iter_mut().enumerate() {
             let src = self.ws.logits + row as u64 * row_bytes;
+            let row0 = row;
             row += tokens[i].len();
-            out.push(after(i, src, Fed { at: at[i], started }).and_then(|v| {
+            let v = after(i, src, Fed { at: at[i], started }).and_then(|v| {
                 ensure!(v.keep >= 1, "a step keeps its first row");
                 st.truncate(at[i] + v.keep)?;
-                Ok(None)
-            }));
+                Ok(v)
+            });
+            kept.push(v.as_ref().ok().map(|v| (row0, v.keep, v.draft)));
+            out.push(v.map(|_| None));
+        }
+        if self.dflash.is_some() {
+            self.draft_round(states, &at, &kept, &mut out);
         }
         out
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Drafting with the DFlash2 drafter (`--dflash`): the target's taps go into each sequence's drafter rings as its
+// positions are committed (prefill chunks, the kept rows of each step); after a step, one batched drafting round
+// for the sequences that go on with drafts. Under an adapter overlay the drafter drafts for the edited target.
+
+/// The drafter and its step buffers.
+pub(super) struct Dflash {
+    d: df::Drafter,
+    sc: df::Scratch,
+}
+
+impl Dflash {
+    /// The drafter of `--dflash`, when given (the target's workspace then keeps the taps).
+    fn load(model: &Model, s: &Stream, seqs: usize, ws: &mut Workspace) -> Result<Option<Self>> {
+        let Some(dir) = crate::DFLASH.get().and_then(Option::as_ref) else { return Ok(None) };
+        let d = df::Drafter::load(dir, model, s)?;
+        let sc = df::Scratch::new(model, seqs)?;
+        ws.enable_taps()?;
+        eprintln!(
+            "muse worker: DFlash2 drafter {:.2} GiB, buffers {:.2} GiB, {:.0} MiB per sequence",
+            d.device_bytes as f64 / (1u64 << 30) as f64,
+            sc.device_bytes() as f64 / (1u64 << 30) as f64,
+            DState::bytes() as f64 / (1u64 << 20) as f64
+        );
+        Ok(Some(Self { d, sc }))
+    }
+
+    /// Up to 15 drafts per pass, each with its probability among the drafter's candidates. Costs (450 W, short
+    /// context): a one-row step 11.7 ms, each further row about 0.11 ms, a pass 3.5 ms.
+    fn drafting() -> Drafting {
+        Drafting { kind: Drafter::Conf, drafts: df::DRAFTS, costs: (0.0117, 0.00011, 0.0035), lookup: false }
+    }
+}
+
+impl Engine<'_> {
+    /// A prefill chunk's rows (the last `rows` positions of `st`) into the drafter's rings.
+    fn prefill_context(&mut self, st: &mut State, rows: usize) -> Result<()> {
+        let (Some(f), Some(dst), Some(taps)) = (&self.dflash, st.draft.as_mut(), self.ws.taps) else { return Ok(()) };
+        f.d.context(&f.sc, dst, self.s, taps, self.ws.chunk, 0, rows, st.pos - rows)
+    }
+
+    /// Drafts after a prompt: the anchor `token` at the state's position (its context is in the rings).
+    fn draft_after_prefill(&mut self, st: &mut State, token: i32, room: usize) -> Result<Draft> {
+        let empty = Draft { tokens: Vec::new(), conf: Vec::new(), secs: 0.0 };
+        let Some(f) = &mut self.dflash else { return Ok(empty) };
+        let Some(dst) = st.draft.as_mut() else { return Ok(empty) };
+        let t = std::time::Instant::now();
+        let taps = self.ws.taps.unwrap_or(0);
+        let q = RoundSeq { pos: st.pos, row0: 0, c: 0, anchor: token };
+        let d = f.d.round(self.model, &mut f.sc, self.s, &mut [dst], &[q], taps, self.ws.chunk)?;
+        Ok(Self::take(d.tokens[0].clone(), d.conf[0].clone(), room, t.elapsed().as_secs_f64()))
+    }
+
+    fn take(mut tokens: Vec<i32>, mut conf: Vec<f32>, room: usize, secs: f64) -> Draft {
+        tokens.truncate(room);
+        conf.truncate(room);
+        Draft { tokens, conf, secs }
+    }
+
+    /// After a step: each sequence's kept rows into its drafter rings, then one drafting round for those that
+    /// asked for drafts (`kept[i]`: the sequence's first step row, rows kept, the anchor and room asked for). An
+    /// error fails the sequences that asked.
+    fn draft_round(&mut self, states: &mut [&mut State], at: &[usize], kept: &[Option<(usize, usize, Option<(i32, usize, usize)>)>], out: &mut [Result<Option<Draft>>]) {
+        let Some(f) = &mut self.dflash else { return };
+        let Some(taps) = self.ws.taps else { return };
+        let t = std::time::Instant::now();
+        let mut asked = Vec::new();
+        let mut rs = Vec::new();
+        let mut res: Result<()> = Ok(());
+        for (i, st) in states.iter_mut().enumerate() {
+            let (Some((row0, keep, draft)), Some(dst)) = (kept[i], st.draft.as_mut()) else { continue };
+            match draft {
+                Some((anchor, _, room)) => {
+                    asked.push((i, room));
+                    rs.push(RoundSeq { pos: at[i], row0, c: keep, anchor });
+                }
+                // No drafts wanted: the kept rows still go into the rings.
+                None => res = res.and_then(|()| f.d.context(&f.sc, dst, self.s, taps, self.ws.chunk, row0, keep, at[i])),
+            }
+        }
+        if let Err(e) = res {
+            let msg = format!("{e:#}");
+            for o in out.iter_mut() {
+                *o = Err(anyhow!("drafter context: {msg}"));
+            }
+            return;
+        }
+        if asked.is_empty() {
+            return;
+        }
+        let mut dsts: Vec<&mut DState> = Vec::with_capacity(asked.len());
+        let mut it = asked.iter().map(|a| a.0).peekable();
+        for (i, st) in states.iter_mut().enumerate() {
+            if it.peek() == Some(&i) {
+                it.next();
+                dsts.push(st.draft.as_mut().expect("drafter state"));
+            }
+        }
+        match f.d.round(self.model, &mut f.sc, self.s, &mut dsts, &rs, taps, self.ws.chunk) {
+            Ok(d) => {
+                let secs = t.elapsed().as_secs_f64() / asked.len() as f64;
+                for (j, &(i, room)) in asked.iter().enumerate() {
+                    if out[i].is_ok() {
+                        out[i] = Ok(Some(Self::take(d.tokens[j].clone(), d.conf[j].clone(), room, secs)));
+                    }
+                }
+            }
+            Err(e) => {
+                let msg = format!("{e:#}");
+                for &(i, _) in &asked {
+                    out[i] = Err(anyhow!("drafter: {msg}"));
+                }
+            }
+        }
     }
 }
 

@@ -109,7 +109,10 @@ pub fn round(m: &Model, d: &Drafter, sc: &mut Scratch, ws: &Workspace, s: &Strea
         return Ok((0.0, 0.0));
     }
     let taps = ws.taps.context("taps off")?;
-    let rs: Vec<RoundSeq> = live.iter().map(|&i| RoundSeq { row0: seqs[i].row0, c: seqs[i].c, anchor: seqs[i].anchor }).collect();
+    let rs: Vec<RoundSeq> = live
+        .iter()
+        .map(|&i| RoundSeq { pos: seqs[i].st.pos - seqs[i].c, row0: seqs[i].row0, c: seqs[i].c, anchor: seqs[i].anchor })
+        .collect();
     let drafts = {
         let mut dsts: Vec<&mut DState> = Vec::with_capacity(live.len());
         for (i, q) in seqs.iter_mut().enumerate() {
@@ -467,7 +470,7 @@ pub fn draft_dump(model_dir: &Path, drafter_dir: &Path, fixtures: &[std::path::P
             let mut dst = DState::new()?;
             d.context(&sc, &mut dst, &s, buf.addr(), df::RING, 0, rows, p0)?;
             let anchor = tokens[p];
-            let dr = d.round(&m, &mut sc, &s, &mut [&mut dst], &[RoundSeq { row0: 0, c: 0, anchor }], buf.addr(), df::RING)?;
+            let dr = d.round(&m, &mut sc, &s, &mut [&mut dst], &[RoundSeq { pos: p, row0: 0, c: 0, anchor }], buf.addr(), df::RING)?;
             let (ids, vals, hp) = d.last_candidates(&sc, &s)?;
             cuts_json.push(serde_json::json!({
                 "pos": p, "anchor": anchor, "drafts": dr.tokens[0], "conf": dr.conf[0],

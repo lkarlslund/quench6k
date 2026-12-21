@@ -1098,6 +1098,7 @@ struct AttnDecSmem {
 // would, and accumulates P.V for its 16 of the 128 dims. Rows are placed by the RowMap (positions, sequences,
 // caches); keys come from the caches (a decode step writes its keys there first).
 constexpr int AD_WARPS = 8, AD_NT = AT_TILE / 8 / AD_WARPS, AD_DN = HD / 8 / AD_WARPS;
+constexpr int AV_QLD = HD + 8;  // BF16 per query head row in attn_verify_kernel's shared memory
 __global__ void __launch_bounds__(AD_WARPS * 32) attn_decode_kernel(const bf16* __restrict__ qin, RowMap map, int window, int group, int gmax,
                                                                      AttnPart* __restrict__ part) {
     pdl_launch_dependents();
@@ -1254,6 +1255,205 @@ __global__ void __launch_bounds__(AD_WARPS * 32) attn_decode_kernel(const bf16* 
         const int dn = AD_DN * warp + i;
 #pragma unroll
         for (int c = 0; c < 4; ++c) out.acc[(g8 + 8 * (c >> 1)) * HD + dn * 8 + t4 * 2 + (c & 1)] = acc[i][c];
+    }
+}
+
+// Verification steps (several consecutive rows of one sequence): attn_decode_kernel's per-row arithmetic with the
+// key / value tiles shared by up to RPC rows. Grid (gmax + 1, KVH, rows), 8 warps: CTA (x, g, z) works only when row
+// z leads a chunk (the first row of its sequence in the step, or RPC rows after a leader), for the chunk's rows of the
+// same sequence (consecutive positions) and absolute key group G = lo(z) / group + x. Each row of the chunk runs,
+// in order, exactly the tiles attn_decode_kernel's CTA for (its group index G - lo(row) / group, g, row) runs, with
+// the same masks and the same arithmetic (queries from shared memory by ldmatrix: the same fragments), and writes
+// the same partial; tiles outside a row's range are skipped by that row. Keys and values two tiles deep.
+template <int RPC>
+struct AttnVerSmem {
+    __align__(16) bf16 k[2][AT_TILE * HD];
+    __align__(16) bf16 v[2][AT_TILE * HD];
+    __align__(16) bf16 q[RPC][QPK * AV_QLD];
+    float sc[QPK * AD_SLD];
+};
+
+template <int RPC>
+__global__ void __launch_bounds__(AD_WARPS * 32) attn_verify_kernel(const bf16* __restrict__ qin, RowMap map, int rows, int window, int group, int gmax,
+                                                                    AttnPart* __restrict__ part) {
+    pdl_launch_dependents();
+    pdl_wait();
+    extern __shared__ __align__(16) unsigned char av_smem[];
+    AttnVerSmem<RPC>& sm = *reinterpret_cast<AttnVerSmem<RPC>*>(av_smem);
+    const int gx = blockIdx.x, g = blockIdx.y, z = blockIdx.z;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g8 = lane >> 2, t4 = lane & 3;
+    auto seq = [&](int r) { return map.rseq ? __ldcg(map.rseq + r) : 0; };
+    const int sz = seq(z);
+    int first = z;
+    while (first > 0 && seq(first - 1) == sz) --first;
+    if ((z - first) % RPC != 0) return;
+    int n = 1;
+    while (n < RPC && z + n < rows && seq(z + n) == sz) ++n;
+    int pos[RPC], lo[RPC];
+#pragma unroll
+    for (int i = 0; i < RPC; ++i) {
+        pos[i] = row_pos(map, z + min(i, n - 1));
+        lo[i] = window > 0 ? max(0, pos[i] - window + 1) : 0;
+    }
+    const int G = lo[0] / group + gx;
+    const int pos_hi = row_pos(map, z + n - 1);
+    if (G > pos_hi / group) return;
+    // Each row's tile range in group G (empty: t0 > t1).
+    int t0[RPC], t1[RPC];
+    int u0 = 0x7fffffff, u1 = -1;
+#pragma unroll
+    for (int i = 0; i < RPC; ++i) {
+        const bool in = i < n && G >= lo[i] / group && G <= pos[i] / group;
+        t0[i] = in ? max(G * group, lo[i]) / AT_TILE : 1;
+        t1[i] = in ? min(G * group + group - 1, pos[i]) / AT_TILE : 0;
+        if (in) u0 = min(u0, t0[i]), u1 = max(u1, t1[i]);
+    }
+    if (u1 < 0) return;
+    const int klo = lo[0], khi = pos_hi;
+    const bf16* base = map.caches ? reinterpret_cast<const bf16*>(__ldcg(map.caches + sz)) : map.cache;
+    const int ld_c = (threadIdx.x % (HD / 8)) * 8, ld_r = threadIdx.x / (HD / 8);
+    constexpr int LD_STEP = AD_WARPS * 32 / (HD / 8);
+    auto load = [&](int prt, bf16* dst, int t) {
+        const int j0 = t * AT_TILE;
+        int slot0 = map.ring ? j0 % map.ring : j0;
+        const bf16* src = base + (prt ? KVH * HD : 0) + g * HD + ld_c;
+#pragma unroll
+        for (int kr = ld_r; kr < AT_TILE; kr += LD_STEP) {
+            const int j = j0 + kr;
+            const bool ok = j >= klo && j <= khi;
+            int sl = slot0 + kr;
+            if (map.ring && sl >= map.ring) sl -= map.ring;
+            cp_async16(dst + swzd(kr, ld_c), src + (size_t)(ok ? sl : 0) * KV_ROW, ok);
+        }
+    };
+    // The rows' queries (16 heads x 128), padded rows.
+    for (int e = threadIdx.x; e < RPC * QPK * (HD / 8); e += AD_WARPS * 32) {
+        const int i = e / (QPK * (HD / 8)), rem = e % (QPK * (HD / 8)), h = rem / (HD / 8), c = (rem % (HD / 8)) * 8;
+        uint4 v = make_uint4(0, 0, 0, 0);
+        if (i < n) v = __ldcg(reinterpret_cast<const uint4*>(qin + (size_t)(z + i) * QW + (size_t)(g * QPK + h) * HD + c));
+        *reinterpret_cast<uint4*>(&sm.q[i][h * AV_QLD + c]) = v;
+    }
+    float m[RPC][2], l[RPC][2], acc[RPC][AD_DN][4];
+#pragma unroll
+    for (int i = 0; i < RPC; ++i) {
+        m[i][0] = m[i][1] = -INFINITY;
+        l[i][0] = l[i][1] = 0.0f;
+#pragma unroll
+        for (int d = 0; d < AD_DN; ++d) acc[i][d][0] = acc[i][d][1] = acc[i][d][2] = acc[i][d][3] = 0.0f;
+    }
+    load(0, sm.k[0], u0);
+    load(1, sm.v[0], u0);
+    cp_async_commit();
+    for (int t = u0; t <= u1; ++t) {
+        const int it = t - u0;
+        cp_async_wait<0>();
+        __syncthreads();  // tile t is in; every warp is done with tile t - 1
+        if (t + 1 <= u1) {
+            load(0, sm.k[(it + 1) & 1], t + 1);
+            load(1, sm.v[(it + 1) & 1], t + 1);
+        }
+        cp_async_commit();
+        const bf16* tk = sm.k[it & 1];
+        const bf16* tv = sm.v[it & 1];
+        const int j0 = t * AT_TILE;
+#pragma unroll
+        for (int i = 0; i < RPC; ++i) {
+            if (t < t0[i] || t > t1[i]) continue;  // uniform over the CTA
+            float* scs = sm.sc;
+            {
+                const int nt = warp;  // AD_NT == 1
+                float sc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+                for (int kk = 0; kk < HD / 16; ++kk) {
+                    uint32_t qa[4];
+                    ldmatrix_x4(qa, &sm.q[i][(lane & 15) * AV_QLD + kk * 16 + (lane >> 4) * 8]);
+                    const int kr = nt * 8 + g8;
+                    const uint32_t b[2] = {*reinterpret_cast<const uint32_t*>(&tk[swzd(kr, kk * 16 + t4 * 2)]),
+                                           *reinterpret_cast<const uint32_t*>(&tk[swzd(kr, kk * 16 + t4 * 2 + 8)])};
+                    mma_bf16(sc, qa, b);
+                }
+#pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    const int j = j0 + nt * 8 + t4 * 2 + (c & 1);
+                    scs[(g8 + 8 * (c >> 1)) * AD_SLD + nt * 8 + t4 * 2 + (c & 1)] = j >= lo[i] && j <= pos[i] ? __fmul_rn(sc[c], SCORE_C) : -INFINITY;
+                }
+            }
+            __syncthreads();
+            float sc[AT_TILE / 8][4];
+#pragma unroll
+            for (int nt = 0; nt < AT_TILE / 8; ++nt)
+#pragma unroll
+                for (int c = 0; c < 4; ++c) sc[nt][c] = scs[(g8 + 8 * (c >> 1)) * AD_SLD + nt * 8 + t4 * 2 + (c & 1)];
+            __syncthreads();  // the scores are read before the next row writes them
+            float mx[2] = {-INFINITY, -INFINITY};
+#pragma unroll
+            for (int nt = 0; nt < AT_TILE / 8; ++nt)
+#pragma unroll
+                for (int c = 0; c < 4; ++c) mx[c >> 1] = fmaxf(mx[c >> 1], sc[nt][c]);
+            float alpha[2], mn[2];
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                mx[h] = fmaxf(mx[h], __shfl_xor_sync(0xffffffff, mx[h], 1));
+                mx[h] = fmaxf(mx[h], __shfl_xor_sync(0xffffffff, mx[h], 2));
+                mn[h] = fmaxf(m[i][h], mx[h]);
+                alpha[h] = exp2f(__fsub_rn(m[i][h], mn[h]));
+                m[i][h] = mn[h];
+            }
+            float sum[2] = {0.0f, 0.0f};
+            uint32_t pa[AT_TILE / 16][4];
+#pragma unroll
+            for (int nt = 0; nt < AT_TILE / 8; ++nt) {
+                float pv[4];
+#pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    const float p = exp2f(__fsub_rn(sc[nt][c], mn[c >> 1]));
+                    sum[c >> 1] = __fadd_rn(sum[c >> 1], p);
+                    pv[c] = p;
+                }
+                pa[nt >> 1][(nt & 1) * 2] = pack_bf16(pv[0], pv[1]);
+                pa[nt >> 1][(nt & 1) * 2 + 1] = pack_bf16(pv[2], pv[3]);
+            }
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                sum[h] = __fadd_rn(sum[h], __shfl_xor_sync(0xffffffff, sum[h], 1));
+                sum[h] = __fadd_rn(sum[h], __shfl_xor_sync(0xffffffff, sum[h], 2));
+                l[i][h] = __fadd_rn(__fmul_rn(l[i][h], alpha[h]), sum[h]);
+            }
+#pragma unroll
+            for (int d = 0; d < AD_DN; ++d) {
+                acc[i][d][0] = __fmul_rn(acc[i][d][0], alpha[0]);
+                acc[i][d][1] = __fmul_rn(acc[i][d][1], alpha[0]);
+                acc[i][d][2] = __fmul_rn(acc[i][d][2], alpha[1]);
+                acc[i][d][3] = __fmul_rn(acc[i][d][3], alpha[1]);
+            }
+#pragma unroll
+            for (int d = 0; d < AD_DN; d += 2) {
+                const int dn = AD_DN * warp + d;
+#pragma unroll
+                for (int kk = 0; kk < AT_TILE / 16; ++kk) {
+                    uint32_t b[4];
+                    const int mm = lane >> 3;
+                    ldmatrix_x4_trans(b, &tv[swzd(kk * 16 + (mm & 1) * 8 + (lane & 7), (dn + (mm >> 1)) * 8)]);
+                    mma_bf16(acc[i][d], pa[kk], b);
+                    mma_bf16(acc[i][d + 1], pa[kk], b + 2);
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < RPC; ++i) {
+        if (t0[i] > t1[i]) continue;
+        AttnPart& out = part[((size_t)(z + i) * KVH + g) * gmax + (G - lo[i] / group)];
+        if (warp == 0 && t4 == 0) {
+            out.m[g8] = m[i][0], out.m[g8 + 8] = m[i][1];
+            out.l[g8] = l[i][0], out.l[g8 + 8] = l[i][1];
+        }
+#pragma unroll
+        for (int d = 0; d < AD_DN; ++d) {
+            const int dn = AD_DN * warp + d;
+#pragma unroll
+            for (int c = 0; c < 4; ++c) out.acc[(g8 + 8 * (c >> 1)) * HD + dn * 8 + t4 * 2 + (c & 1)] = acc[i][d][c];
+        }
     }
 }
 
@@ -1819,6 +2019,33 @@ cudaError_t quench6k_muse_attn_decode(const void* q, const float* gate, int ldg,
     const int group = at_group(window);
     SQ_CHECK_LAUNCH(sq_launch(attn_decode_kernel, dim3(gmax, KVH, rows), AD_WARPS * 32, sizeof(AttnDecSmem), st, (const bf16*)q, map, window, group, gmax,
                               (AttnPart*)part));
+    SQ_CHECK_LAUNCH(sq_launch(attn_combine_kernel, dim3(rows, KVH), 256, 0, st, (const AttnPart*)part, map, window, group, gmax, gate, ldg, (bf16*)out));
+    SQ_RETURN_LAUNCH();
+}
+
+// attn_decode's partials and output with the key / value tiles shared by up to rpc (2 or 4) consecutive rows of a
+// sequence (the same bits).
+cudaError_t quench6k_muse_attn_verify(const void* q, const float* gate, int ldg, int rows, const int* rpos, const int* rseq, const unsigned long long* caches,
+                                      int ring, int window, int gmax, int rpc, void* part, void* out, cudaStream_t st) {
+    if (rows == 0) return cudaSuccess;
+    const RowMap map{0, rpos, rseq, caches, nullptr, ring, nullptr};
+    const int group = at_group(window);
+#define AV_LAUNCH(R)                                                                                                                       \
+    do {                                                                                                                                   \
+        static bool once = false;                                                                                                          \
+        if (!once) {                                                                                                                       \
+            SQ_CHECK_LAUNCH(smem_opt_in(attn_verify_kernel<R>, sizeof(AttnVerSmem<R>)));                                                   \
+            once = true;                                                                                                                   \
+        }                                                                                                                                  \
+        SQ_CHECK_LAUNCH(sq_launch(attn_verify_kernel<R>, dim3(gmax + 1, KVH, rows), AD_WARPS * 32, sizeof(AttnVerSmem<R>), st, (const bf16*)q, map, \
+                                  rows, window, group, gmax, (AttnPart*)part));                                                           \
+    } while (0)
+    switch (rpc) {
+        case 2: AV_LAUNCH(2); break;
+        case 4: AV_LAUNCH(4); break;
+        default: return cudaErrorInvalidValue;
+    }
+#undef AV_LAUNCH
     SQ_CHECK_LAUNCH(sq_launch(attn_combine_kernel, dim3(rows, KVH), 256, 0, st, (const AttnPart*)part, map, window, group, gmax, gate, ldg, (bf16*)out));
     SQ_RETURN_LAUNCH();
 }
