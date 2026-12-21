@@ -598,9 +598,15 @@ impl Workspace {
 
     /// Keeps the residual after each of [`TAP_LAYERS`] for the step's rows (the drafter's context features).
     pub fn enable_taps(&mut self) -> Result<()> {
+        if self.taps.is_some() {
+            return Ok(());
+        }
         let b = DeviceBuffer::zeroed(TAP_LAYERS.len() * self.chunk * D * 4)?;
         self.taps = Some(b.addr());
         self._bufs.push(b);
+        // Captured steps do not copy the taps.
+        self.graphs.borrow_mut().clear();
+        self.seen.borrow_mut().clear();
         Ok(())
     }
 
@@ -934,7 +940,6 @@ impl Model {
         let graph = plan.split
             && images.is_none()
             && ws.dump.is_none()
-            && ws.taps.is_none()
             && graphs_on()
             && !prof::on();
         if graph {

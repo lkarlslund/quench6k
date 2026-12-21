@@ -12,6 +12,7 @@ mod mistral5;
 mod mistral5_chat;
 mod muse;
 mod muse_chat;
+mod muse_spec;
 mod nemotron;
 mod gpumon;
 mod kbench;

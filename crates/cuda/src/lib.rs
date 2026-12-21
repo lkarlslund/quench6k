@@ -1282,6 +1282,7 @@ pub mod kernels;
 pub mod mistral5;
 pub mod mistral5_vision;
 pub mod muse;
+pub mod muse_dflash;
 pub mod muse_vision;
 pub mod nemotron;
 
