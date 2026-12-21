@@ -233,9 +233,14 @@ impl<'m> SlotEngine for Engine<'m> {
 }
 
 // ---------------------------------------------------------------------------------------------------------
+
 // Drafting with the DFlash2 drafter (`--dflash`): the target's taps go into each sequence's drafter rings as its
 // positions are committed (prefill chunks, the kept rows of each step); after a step, one batched drafting round
 // for the sequences that go on with drafts. Under an adapter overlay the drafter drafts for the edited target.
+
+/// A sequence's rows after a step: its first row in the step, the rows kept, and the drafts it asked for (the
+/// anchor, its row and the room for drafts; see `Verdict`).
+type Kept = Option<(usize, usize, Option<(i32, usize, usize)>)>;
 
 /// The drafter and its step buffers.
 pub(super) struct Dflash {
@@ -294,7 +299,7 @@ impl Engine<'_> {
     /// After a step: each sequence's kept rows into its drafter rings, then one drafting round for those that
     /// asked for drafts (`kept[i]`: the sequence's first step row, rows kept, the anchor and room asked for). An
     /// error fails the sequences that asked.
-    fn draft_round(&mut self, states: &mut [&mut State], at: &[usize], kept: &[Option<(usize, usize, Option<(i32, usize, usize)>)>], out: &mut [Result<Option<Draft>>]) {
+    fn draft_round(&mut self, states: &mut [&mut State], at: &[usize], kept: &[Kept], out: &mut [Result<Option<Draft>>]) {
         let Some(f) = &mut self.dflash else { return };
         let Some(taps) = self.ws.taps else { return };
         let t = std::time::Instant::now();

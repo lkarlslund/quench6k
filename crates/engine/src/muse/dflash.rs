@@ -555,6 +555,7 @@ impl Drafter {
     /// A drafting round for `states` (at most `sc.seqs`): each sequence's context rows from the target's last step
     /// (tap rows of `taps`, FP32 [TAP_LAYERS, tap_ld, D]) into its rings, then the block pass from its anchor.
     /// Runs as a CUDA graph per sequence count.
+    #[allow(clippy::too_many_arguments)]
     pub fn round(
         &self,
         model: &Model,

@@ -102,6 +102,7 @@ pub fn prefill(m: &Model, d: Option<(&Drafter, &Scratch, &mut DState)>, ws: &Wor
 
 /// A drafting round and a verification step for every sequence not done (batched), greedy: each keeps its
 /// drafts up to the first that differs from the target's argmax, then the target's token.
+#[allow(clippy::too_many_arguments)]
 pub fn round(m: &Model, d: &Drafter, sc: &mut Scratch, ws: &Workspace, s: &Stream, seqs: &mut [&mut SpecSeq], width: Width, n: usize, stop: &[i32]) -> Result<(f64, f64)> {
     let t0 = Instant::now();
     let live: Vec<usize> = (0..seqs.len()).filter(|&i| !seqs[i].done).collect();
@@ -222,6 +223,7 @@ fn case(f: &Path, images: Option<std::sync::Arc<mv::ImageRows>>) -> Result<Case>
 }
 
 /// Greedy decoding without drafts: the prefill's token and n - 1 more (until a stop token).
+#[allow(clippy::too_many_arguments)]
 fn plain(m: &Model, ws: &Workspace, s: &Stream, st: &mut State, ids: &[i32], chunk: usize, n: usize, stop: &[i32]) -> Result<(Vec<i32>, f64)> {
     let mut next = prefill(m, None, ws, s, st, ids, chunk)?;
     s.synchronize()?;
@@ -251,7 +253,7 @@ pub fn spec_check(
     let (m, s) = super::muse::load_with(model_dir, mlp, None, adapter)?;
     // With an overlay: the even fixtures adapted, the odd ones base (mixed in batched steps).
     let scale_all = super::muse::overlay_scale(&m);
-    let scale_of = |i: usize| if i % 2 == 0 { scale_all } else { 0.0 };
+    let scale_of = |i: usize| if i.is_multiple_of(2) { scale_all } else { 0.0 };
     let d = Drafter::load(drafter_dir, &m, &s)?;
     let seqs = if batch { fixtures.len().max(1) } else { 1 };
     let mut ws = Workspace::with_seqs(&m, chunk.max(seqs * MAX_STEP), seqs * MAX_STEP, seqs)?;
