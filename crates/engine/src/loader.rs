@@ -11,7 +11,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result, anyhow};
 use quench6k_cuda::{DeviceBuffer, Event, PinnedBuffer, Stream};
 
 use crate::checkpoint::{Checkpoint, DType};
@@ -152,8 +152,7 @@ pub fn upload_quantized(
         let scale_names: Vec<String> = file_units
             .iter()
             .flat_map(|&u| unit_list[u].1.iter().copied())
-            .filter(|m| native_mxfp8(ckpt, m))
-            .map(|m| format!("{m}_scale"))
+            .filter_map(|m| mxfp8_scale_name(ckpt, m))
             .collect();
         let mut names: Vec<&str> = file_units
             .iter()
@@ -199,7 +198,7 @@ pub fn upload_quantized(
                 let n = src.shape[0];
                 if native {
                     // Stored as MXFP8 in the checkpoint: codes and scales are copied as they are.
-                    let sc = staged.get(&format!("{name}_scale"))?;
+                    let sc = staged.get(&mxfp8_scale_name(ckpt, name).context("MXFP8 scale")?)?;
                     anyhow::ensure!(
                         sc.bytes as usize == n * kk / 32,
                         "{name}_scale: {} bytes, {} expected",
@@ -242,20 +241,25 @@ pub fn upload_quantized(
     Ok((out, stats))
 }
 
+/// The sibling scale tensor of an MXFP8 projection `name` (E4M3 codes `[n, k]`): UE8M0 bytes `[n, k / 32]`
+/// named `<name>_scale`, or `<name>_scale_inv` (ModelOpt's MXFP8 export, `weight_scale_inv`, which despite
+/// its name holds the scale itself: value = e4m3 x 2^(byte - 127)). None when `name` is not stored so.
+pub fn mxfp8_scale_name(ckpt: &Checkpoint, name: &str) -> Option<String> {
+    let w = ckpt.tensors.get(name)?;
+    if w.dtype != DType::F8E4M3 || w.shape.len() != 2 || w.shape[1] % 32 != 0 {
+        return None;
+    }
+    ["_scale", "_scale_inv"].iter().map(|suffix| format!("{name}{suffix}")).find(|sname| {
+        ckpt.tensors
+            .get(sname)
+            .is_some_and(|s| s.dtype == DType::U8 && s.shape == [w.shape[0], w.shape[1] / 32])
+    })
+}
+
 /// Whether projection `name` is stored as MXFP8 in the checkpoint: E4M3 codes `[n, k]` with a sibling
-/// `<name>_scale` of UE8M0 bytes `[n, k / 32]`.
+/// scale tensor of UE8M0 bytes `[n, k / 32]` ([`mxfp8_scale_name`]).
 pub fn native_mxfp8(ckpt: &Checkpoint, name: &str) -> bool {
-    let (Some(w), Some(s)) = (
-        ckpt.tensors.get(name),
-        ckpt.tensors.get(&format!("{name}_scale")),
-    ) else {
-        return false;
-    };
-    w.dtype == DType::F8E4M3
-        && s.dtype == DType::U8
-        && w.shape.len() == 2
-        && w.shape[1] % 32 == 0
-        && s.shape == [w.shape[0], w.shape[1] / 32]
+    mxfp8_scale_name(ckpt, name).is_some()
 }
 
 /// Decodes every NVFP4 block-scale matrix stored in CSF form (see [`crate::csf`]) among the selected
@@ -646,6 +650,43 @@ mod tests {
         bytes.extend(header);
         tensors.iter().for_each(|t| bytes.extend_from_slice(&t.1));
         std::fs::write(path, bytes).unwrap();
+    }
+
+    /// MXFP8 scales under both names (`weight_scale`, ModelOpt's `weight_scale_inv`); a wrong shape or dtype
+    /// is not MXFP8.
+    #[test]
+    fn mxfp8_scale_names() {
+        let dir = std::env::temp_dir().join(format!("quench6k-mx8-names-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let t = |dtype: &str, shape: &[usize]| (dtype.to_string(), shape.to_vec());
+        let tensors = [
+            ("a.weight", t("F8_E4M3", &[2, 64])),
+            ("a.weight_scale_inv", t("U8", &[2, 2])),
+            ("b.weight", t("F8_E4M3", &[2, 64])),
+            ("b.weight_scale", t("U8", &[2, 2])),
+            ("c.weight", t("F8_E4M3", &[2, 64])),
+            ("c.weight_scale_inv", t("U8", &[2, 4])),
+            ("d.weight", t("BF16", &[2, 64])),
+        ];
+        let mut header = serde_json::Map::new();
+        let mut at = 0;
+        for (name, (dtype, shape)) in &tensors {
+            let n = shape.iter().product::<usize>() * if dtype == "BF16" { 2 } else { 1 };
+            header.insert(name.to_string(), serde_json::json!({"dtype": dtype, "shape": shape, "data_offsets": [at, at + n]}));
+            at += n;
+        }
+        let header = serde_json::to_vec(&header).unwrap();
+        let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
+        bytes.extend(header);
+        bytes.resize(bytes.len() + at, 0);
+        std::fs::write(dir.join("model.safetensors"), bytes).unwrap();
+        let ck = Checkpoint::open(&dir).unwrap();
+        assert_eq!(mxfp8_scale_name(&ck, "a.weight").as_deref(), Some("a.weight_scale_inv"));
+        assert_eq!(mxfp8_scale_name(&ck, "b.weight").as_deref(), Some("b.weight_scale"));
+        assert_eq!(mxfp8_scale_name(&ck, "c.weight"), None);
+        assert!(!native_mxfp8(&ck, "d.weight") && native_mxfp8(&ck, "a.weight"));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// Selected tensors separated by unselected gaps of every size class (within a run, packed out of a

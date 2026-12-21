@@ -10,6 +10,7 @@ mod mistral5;
 // chat::M5Chat; the id-level output parser and streaming decoder serve the tests.
 #[allow(dead_code)]
 mod mistral5_chat;
+mod muse;
 mod nemotron;
 mod gpumon;
 mod kbench;
@@ -574,6 +575,9 @@ enum Command {
     /// Mistral 5 Nano (consolidated NemoChonk checkpoint) commands.
     #[command(subcommand)]
     Mistral5(mistral5::Mistral5Cmd),
+    /// Muse Glimmer 1.5 (ModelOpt NVFP4 package) commands.
+    #[command(subcommand)]
+    Muse(muse::MuseCmd),
     /// Nemotron-H (nemotron_h: Nemotron 3 Super, Munin 2.0) commands.
     #[command(subcommand)]
     Nemotron(nemotron::NemotronCmd),
@@ -1005,6 +1009,7 @@ fn main() -> Result<()> {
         Command::Hy4(cmd) => hy4::run(cmd)?,
         Command::Inkling(cmd) => inkling::run(cmd)?,
         Command::Mistral5(cmd) => mistral5::run(cmd)?,
+        Command::Muse(cmd) => muse::run(cmd)?,
         Command::Nemotron(cmd) => nemotron::run(cmd)?,
         Command::LongctxCheck { model, context, seqs, steps, positions } => longctx::run(&model, context, &seqs, steps, &positions)?,
         Command::Gate {

@@ -533,6 +533,45 @@ the whole file and checks the target logits against the fork's `sequence.json` w
 positions contribute to the metrics. `mistral5 score --repeat 2` fails on any changed score bit or ranked
 token ID, including the first draft's scores with `--mtp`.
 
+### Muse Glimmer 1.5 (text, in development)
+
+Meta's Muse Glimmer 1.5 30B (`MuseGlimmerForConditionalGeneration`) loads from the ModelOpt MIXED_PRECISION
+NVFP4 package (`Muse-Glimmer-1.5-30B-NVFP4`): the text model so far, no vision tower, drafter, server or chat
+template. The text model: 52 blocks with sandwich norms (gain 1 + w; the two post-norms with eps 1e-8), 32
+query and 2 key/value heads of 128 with weightless per-head q/k norms (queries times 3.87) and a sigmoid output
+gate, NeoX RoPE (base 5e5) and a 2048-position sliding window on 39 layers and full causal attention without
+positional encoding on the global layers 3, 7, ..., 51, a SwiGLU MLP of 19968, embedding rows normalized
+without a gain, and logits 20 tanh(0.196 z / 20).
+
+Every text weight stays as stored, NVFP4 (E2M1 codes, an E4M3 scale per 16 values, an FP32 scale per tensor):
+q, k, v and the output gate stacked into one matrix, as are the MLP's gate and up projections (they share
+their global scale, which the loader checks). 14.6 GiB on the GPU. The attention projections and the head
+take BF16 activations (W4A16). The MLP's activations are chosen by `--mlp` or `QUENCH6K_MUSE_MLP`:
+
+| `--mlp` | MLP activations |
+|---|---|
+| `static` (default for now) | NVFP4 with the package's calibrated `input_scale` (block scale = amax x (1/6) / input_scale in E4M3, round to nearest even; as vLLM serves it) |
+| `dynamic` | NVFP4 with a scale per token (global scale amax / 2688, the rule of the quantization-aware training) |
+| `bf16` | BF16 (W4A16) |
+
+Against an independent FP32 reference of the same weights without activation quantization, over 17 text
+fixtures (6,765 teacher-forced completion positions, top-32 KL): `bf16` 2.5e-5 (7 top-1 differences), `static`
+1.4e-2 (237), `dynamic` 1.4e-2 (235); vLLM serving the package 1.4e-2 (216). The default is not settled yet.
+Residual lanes, norms, the SwiGLU
+product and logits are FP32 (vLLM keeps the residual, the embedding and the logits in BF16). Keys and values are
+cached in BF16: the sliding layers in rings of window + step positions, the global layers for the whole
+sequence (13 KiB per position). Each GEMM output is one FP32 accumulator over the inputs in ascending order and
+attention folds its tiles in fixed groups of absolute positions, so a row's bits do not depend on the step size
+or on the other rows of a step (`crates/cuda/tests/muse.rs`).
+
+`quench6k muse plan --model DIR [--drafter DIR]` checks every tensor's stored format against the quantization
+config (per-layer algorithms, MXFP8 with `weight_scale_inv`) and prints the memory by part; `check-weights`
+compares the device weights with the checkpoint byte for byte and the kernels' dequantization with the CPU's
+bit for bit (`--bf16 DIR`: the first rows of each matrix against the BF16 release); `generate` decodes
+greedily from token ids or a fixture's prompt; `score` writes teacher-forced distributions
+(oracle.distributions/1; `--repeat N` checks that repeated runs are bit-identical; `--dump DIR` writes the
+residual after each block).
+
 ### Nemotron 3 Super / Munin 2.0
 
 NVIDIA's Nemotron 3 Super 120B-A12B (`nemotron_h`: 88 pre-norm residual blocks, 40 Mamba-2 mixers, 40 MoE

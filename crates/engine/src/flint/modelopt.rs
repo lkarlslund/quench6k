@@ -478,6 +478,365 @@ impl Modelopt {
     }
 }
 
+// ---- ModelOpt quantization_config, any model ---------------------------------------------------------
+
+/// A module's weight format as a ModelOpt `quantization_config` names it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Algo {
+    /// NVFP4 weights and NVFP4 activations (W4A4; the module has a calibrated `input_scale`).
+    Nvfp4,
+    /// NVFP4 weights, unquantized activations.
+    W4a16Nvfp4,
+    /// MXFP8: E4M3 weights with a UE8M0 scale per 32 (`weight_scale` or `weight_scale_inv`).
+    Mxfp8,
+    /// FP8 E4M3 weights with one F32 scale per tensor.
+    Fp8,
+    /// Not quantized (BF16 / F32 as stored).
+    Unquantized,
+}
+
+impl Algo {
+    pub fn parse(name: &str) -> Result<Self> {
+        Ok(match name {
+            "NVFP4" => Self::Nvfp4,
+            "W4A16_NVFP4" => Self::W4a16Nvfp4,
+            "MXFP8" => Self::Mxfp8,
+            "FP8" => Self::Fp8,
+            other => bail!("unsupported ModelOpt quant_algo {other}"),
+        })
+    }
+
+    /// The block size the format requires (0: none).
+    pub fn group(self) -> usize {
+        match self {
+            Self::Nvfp4 | Self::W4a16Nvfp4 => 16,
+            Self::Mxfp8 => 32,
+            Self::Fp8 | Self::Unquantized => 0,
+        }
+    }
+}
+
+/// A ModelOpt `quantization_config` (config.json) or `quantization` (hf_quant_config.json): one algorithm for
+/// every linear module (`quant_algo` + `exclude_modules`), or `MIXED_PRECISION` with an algorithm per module
+/// (`quantized_layers`; modules not listed are unquantized).
+#[derive(Clone, Debug)]
+pub struct QuantConfig {
+    pub mixed: bool,
+    /// The single algorithm (not MIXED_PRECISION).
+    pub default: Option<Algo>,
+    pub layers: std::collections::BTreeMap<String, Algo>,
+    /// `exclude_modules` patterns (`*` matches any run of characters).
+    pub exclude: Vec<String>,
+    pub kv_cache_algo: Option<String>,
+}
+
+/// Whether `name` matches the glob `pat` (`*` only).
+pub fn glob_match(pat: &str, name: &str) -> bool {
+    let parts: Vec<&str> = pat.split('*').collect();
+    if parts.len() == 1 {
+        return pat == name;
+    }
+    let (first, last) = (parts[0], parts[parts.len() - 1]);
+    if !name.starts_with(first) || name.len() < first.len() + last.len() || !name.ends_with(last) {
+        return false;
+    }
+    let mut rest = &name[first.len()..name.len() - last.len()];
+    for mid in &parts[1..parts.len() - 1] {
+        match rest.find(mid) {
+            Some(i) => rest = &rest[i + mid.len()..],
+            None => return false,
+        }
+    }
+    true
+}
+
+impl QuantConfig {
+    pub fn parse(q: &Value) -> Result<Self> {
+        ensure!(
+            q["quant_method"].as_str().is_none_or(|m| m == "modelopt"),
+            "quantization_config: quant_method {} is not modelopt",
+            q["quant_method"]
+        );
+        let algo = q["quant_algo"]
+            .as_str()
+            .context("quantization_config: no quant_algo")?;
+        let exclude = match &q["exclude_modules"] {
+            Value::Null => Vec::new(),
+            Value::Array(a) => a
+                .iter()
+                .map(|v| {
+                    v.as_str()
+                        .map(str::to_string)
+                        .context("exclude_modules: not a string")
+                })
+                .collect::<Result<_>>()?,
+            other => bail!("quantization_config: exclude_modules {other}"),
+        };
+        let kv_cache_algo = q["kv_cache_quant_algo"].as_str().map(str::to_string);
+        let check_group = |a: Algo, v: &Value, what: &str| -> Result<()> {
+            if let Some(g) = v["group_size"].as_u64() {
+                ensure!(
+                    g as usize == a.group(),
+                    "{what}: group_size {g} for {a:?} (the format has {})",
+                    a.group()
+                );
+            }
+            Ok(())
+        };
+        if algo == "MIXED_PRECISION" {
+            let ql = q["quantized_layers"]
+                .as_object()
+                .context("quantization_config: MIXED_PRECISION without quantized_layers")?;
+            let mut layers = std::collections::BTreeMap::new();
+            for (module, v) in ql {
+                let a = Algo::parse(
+                    v["quant_algo"]
+                        .as_str()
+                        .with_context(|| format!("quantized_layers.{module}: no quant_algo"))?,
+                )
+                .with_context(|| format!("quantized_layers.{module}"))?;
+                check_group(a, v, module)?;
+                layers.insert(module.clone(), a);
+            }
+            Ok(Self {
+                mixed: true,
+                default: None,
+                layers,
+                exclude,
+                kv_cache_algo,
+            })
+        } else {
+            let a = Algo::parse(algo)?;
+            check_group(a, q, "quantization_config")?;
+            Ok(Self {
+                mixed: false,
+                default: Some(a),
+                layers: Default::default(),
+                exclude,
+                kv_cache_algo,
+            })
+        }
+    }
+
+    /// From a model directory: config.json's `quantization_config`, else hf_quant_config.json's `quantization`.
+    pub fn read(dir: &Path) -> Result<Self> {
+        let c = config(dir)?;
+        if !c["quantization_config"].is_null() {
+            return Self::parse(&c["quantization_config"]);
+        }
+        let path = dir.join("hf_quant_config.json");
+        let h: Value = serde_json::from_slice(
+            &std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?,
+        )
+        .with_context(|| format!("parsing {}", path.display()))?;
+        Self::parse(&h["quantization"])
+    }
+
+    pub fn excluded(&self, module: &str) -> bool {
+        self.exclude.iter().any(|p| glob_match(p, module))
+    }
+
+    /// The algorithm of a linear module (Unquantized when excluded or, MIXED_PRECISION, not listed).
+    pub fn algo(&self, module: &str) -> Algo {
+        if self.excluded(module) {
+            return Algo::Unquantized;
+        }
+        match self.default {
+            Some(a) => a,
+            None => self
+                .layers
+                .get(module)
+                .copied()
+                .unwrap_or(Algo::Unquantized),
+        }
+    }
+}
+
+/// The tensors of one module in a checkpoint and the format they are stored in.
+#[derive(Clone, Debug)]
+pub struct StoredModule {
+    pub algo: Algo,
+    /// Output and input sizes of the (dequantized) weight, when the module has a 2-D weight.
+    pub shape: Option<(usize, usize)>,
+    pub tensors: Vec<String>,
+}
+
+const SUFFIXES: [&str; 6] = [
+    ".weight_scale_2",
+    ".weight_scale_inv",
+    ".weight_scale",
+    ".input_scale",
+    ".weight",
+    ".bias",
+];
+
+/// Module name and suffix of a tensor (a tensor with none of the known suffixes is its own module).
+pub fn split_module(name: &str) -> (&str, &str) {
+    for s in SUFFIXES {
+        if let Some(m) = name.strip_suffix(s) {
+            return (m, s);
+        }
+    }
+    (name, "")
+}
+
+/// Every module of a checkpoint with its stored format, each module's tensors checked for consistency: NVFP4
+/// codes U8 [n, k / 2] with F8_E4M3 block scales [n, k / 16] and one F32 `weight_scale_2` (W4A4 also one F32
+/// `input_scale`); MXFP8 F8_E4M3 [n, k] with UE8M0 bytes [n, k / 32]; FP8 with one F32 `weight_scale`; anything
+/// else unquantized BF16 / F32 without scales.
+pub fn stored_modules(ck: &Checkpoint) -> Result<std::collections::BTreeMap<String, StoredModule>> {
+    use std::collections::BTreeMap;
+    let mut by_module: BTreeMap<String, BTreeMap<&'static str, String>> = BTreeMap::new();
+    for name in ck.tensors.keys() {
+        let (m, suffix) = split_module(name);
+        let suffix = SUFFIXES
+            .iter()
+            .find(|s| **s == suffix)
+            .copied()
+            .unwrap_or("");
+        ensure!(
+            by_module
+                .entry(m.to_string())
+                .or_default()
+                .insert(suffix, name.clone())
+                .is_none(),
+            "{name}: duplicate"
+        );
+    }
+    let mut out = BTreeMap::new();
+    for (module, t) in by_module {
+        let info = |s: &str| t.get(s).map(|n| &ck.tensors[n]);
+        let scalar = |s: &str| {
+            info(s).is_some_and(|i| i.dtype == DType::F32 && i.shape.iter().product::<usize>() == 1)
+        };
+        let w = info(".weight");
+        let algo = if t.contains_key(".weight_scale_2") {
+            let (w, sc) = (
+                w.with_context(|| format!("{module}: NVFP4 scales without a weight"))?,
+                info(".weight_scale").with_context(|| format!("{module}: no weight_scale"))?,
+            );
+            ensure!(
+                w.dtype == DType::U8 && w.shape.len() == 2,
+                "{module}: NVFP4 weight {:?} {:?}",
+                w.dtype,
+                w.shape
+            );
+            let (n, k) = (w.shape[0], w.shape[1] * 2);
+            ensure!(
+                sc.dtype == DType::F8E4M3 && sc.shape == [n, k / 16],
+                "{module}: NVFP4 weight_scale {:?} {:?} for [{n}, {k}]",
+                sc.dtype,
+                sc.shape
+            );
+            ensure!(
+                scalar(".weight_scale_2"),
+                "{module}: weight_scale_2 is not one F32"
+            );
+            ensure!(
+                !t.contains_key(".weight_scale_inv"),
+                "{module}: NVFP4 with weight_scale_inv"
+            );
+            if t.contains_key(".input_scale") {
+                ensure!(
+                    scalar(".input_scale"),
+                    "{module}: input_scale is not one F32"
+                );
+                Algo::Nvfp4
+            } else {
+                Algo::W4a16Nvfp4
+            }
+        } else if let Some(w) = w.filter(|w| w.dtype == DType::F8E4M3) {
+            ensure!(
+                w.shape.len() == 2,
+                "{module}: FP8 weight of shape {:?}",
+                w.shape
+            );
+            let (n, k) = (w.shape[0], w.shape[1]);
+            match (info(".weight_scale_inv"), info(".weight_scale")) {
+                (Some(s), None) | (None, Some(s)) if s.dtype == DType::U8 => {
+                    ensure!(
+                        k % 32 == 0 && s.shape == [n, k / 32],
+                        "{module}: MXFP8 scales {:?} for [{n}, {k}]",
+                        s.shape
+                    );
+                    ensure!(
+                        !t.contains_key(".input_scale"),
+                        "{module}: MXFP8 with an input_scale"
+                    );
+                    Algo::Mxfp8
+                }
+                (None, Some(_)) if scalar(".weight_scale") => Algo::Fp8,
+                _ => bail!("{module}: FP8 weight without a recognised scale"),
+            }
+        } else {
+            for s in [".weight_scale", ".weight_scale_inv", ".input_scale"] {
+                ensure!(!t.contains_key(s), "{module}: {s} on an unquantized weight");
+            }
+            for n in t.values() {
+                let i = &ck.tensors[n];
+                ensure!(
+                    matches!(i.dtype, DType::BF16 | DType::F32 | DType::F16),
+                    "{n}: {:?} in an unquantized module",
+                    i.dtype
+                );
+            }
+            Algo::Unquantized
+        };
+        if let Some(b) = info(".bias") {
+            ensure!(b.shape.len() == 1, "{module}: bias of shape {:?}", b.shape);
+        }
+        let shape = w.filter(|w| w.shape.len() == 2).map(|w| match algo {
+            Algo::Nvfp4 | Algo::W4a16Nvfp4 => (w.shape[0], w.shape[1] * 2),
+            _ => (w.shape[0], w.shape[1]),
+        });
+        out.insert(
+            module,
+            StoredModule {
+                algo,
+                shape,
+                tensors: t.into_values().collect(),
+            },
+        );
+    }
+    Ok(out)
+}
+
+/// Checks the stored formats against the configuration: a quantized module must be stored in the format the
+/// configuration names; a module the configuration quantizes must exist; a module stored unquantized must be
+/// excluded or (MIXED_PRECISION) not listed. Returns the modules per stored format.
+pub fn check_formats(
+    ck: &Checkpoint,
+    qc: &QuantConfig,
+) -> Result<std::collections::BTreeMap<Algo, usize>> {
+    let mods = stored_modules(ck)?;
+    let mut counts = std::collections::BTreeMap::new();
+    for (module, m) in &mods {
+        let want = qc.algo(module);
+        if m.algo == Algo::Unquantized {
+            // Norms, embeddings of other formats, codebooks: not linear modules, so a single-algorithm config
+            // need not exclude them; MIXED_PRECISION must not list them.
+            ensure!(
+                qc.default.is_some() || want == Algo::Unquantized,
+                "{module}: stored unquantized, configured {want:?}"
+            );
+        } else {
+            ensure!(
+                m.algo == want,
+                "{module}: stored as {:?}, configured {want:?}",
+                m.algo
+            );
+        }
+        *counts.entry(m.algo).or_insert(0) += 1;
+    }
+    for module in qc.layers.keys() {
+        ensure!(
+            mods.contains_key(module),
+            "{module}: listed in quantized_layers, not in the checkpoint"
+        );
+    }
+    Ok(counts)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -513,5 +872,57 @@ mod tests {
                 assert_eq!(out[4 + s * 8 + j], (j | ((j + 8) << 4)) as u8);
             }
         }
+    }
+    #[test]
+    fn quant_config_mixed_and_single() {
+        let mixed = serde_json::json!({
+            "quant_method": "modelopt", "quant_algo": "MIXED_PRECISION", "kv_cache_quant_algo": null,
+            "exclude_modules": ["model.vision_adapter.fc1"],
+            "quantized_layers": {
+                "model.layers.0.mlp.gate_proj": {"quant_algo": "NVFP4", "group_size": 16},
+                "model.layers.0.self_attn.q_proj": {"quant_algo": "W4A16_NVFP4", "group_size": 16},
+                "model.vision_tower.layers.0.attn.proj": {"quant_algo": "MXFP8", "group_size": 32}
+            }
+        });
+        let q = QuantConfig::parse(&mixed).unwrap();
+        assert!(q.mixed);
+        assert_eq!(q.algo("model.layers.0.mlp.gate_proj"), Algo::Nvfp4);
+        assert_eq!(q.algo("model.layers.0.self_attn.q_proj"), Algo::W4a16Nvfp4);
+        assert_eq!(q.algo("model.vision_tower.layers.0.attn.proj"), Algo::Mxfp8);
+        assert_eq!(q.algo("model.layers.0.input_layernorm"), Algo::Unquantized);
+        assert_eq!(q.algo("model.vision_adapter.fc1"), Algo::Unquantized);
+        let mut bad = mixed.clone();
+        bad["quantized_layers"]["x"] = serde_json::json!({"quant_algo": "NVFP4", "group_size": 32});
+        assert!(
+            QuantConfig::parse(&bad).is_err(),
+            "a wrong group size is refused"
+        );
+        bad["quantized_layers"]["x"] = serde_json::json!({"quant_algo": "INT3"});
+        assert!(
+            QuantConfig::parse(&bad).is_err(),
+            "an unknown algorithm is refused"
+        );
+
+        let single = serde_json::json!({
+            "quant_method": "modelopt", "quant_algo": "W4A16_NVFP4", "group_size": 16,
+            "exclude_modules": ["candidate_selector*", "*attention_conv*", "*lm_head*"]
+        });
+        let q = QuantConfig::parse(&single).unwrap();
+        assert_eq!(q.algo("layers.0.self_attn.q_proj"), Algo::W4a16Nvfp4);
+        assert_eq!(
+            q.algo("layers.3.attention_conv.kernel_projection"),
+            Algo::Unquantized
+        );
+        assert_eq!(
+            q.algo("candidate_selector.hidden_projection"),
+            Algo::Unquantized
+        );
+        assert_eq!(q.algo("lm_head"), Algo::Unquantized);
+        assert!(
+            glob_match("a*b*c", "axxbyyc")
+                && !glob_match("a*b*c", "axxc")
+                && glob_match("*", "")
+                && !glob_match("ab", "abc")
+        );
     }
 }
