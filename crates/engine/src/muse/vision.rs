@@ -101,7 +101,7 @@ pub fn check_config(c: &Value) -> Result<Vec<bool>> {
         ("merge_size", MERGE as f64),
         ("pos_emb_height", POS as f64),
         ("pos_emb_width", POS as f64),
-        ("layer_norm_eps", EPS as f64),
+        ("layer_norm_eps", 1e-5),
     ] {
         let got = num(vc, k)?;
         ensure!(got == want, "vision_config.{k} = {got}, the tower supports {want}");
@@ -332,6 +332,7 @@ impl Vision {
     }
 
     fn encode_group(&self, s: &Stream, images: &[Pixels], out: u64, dump: Option<&Path>) -> Result<()> {
+        let mut prof = Prof::new();
         let lay = Layout::new(images);
         let n = lay.patches;
         let nm = n / 4;
@@ -401,28 +402,40 @@ impl Vision {
             }
         };
 
+        prof.tick(s, "setup")?;
         // Patch embedding (grid order), positions and the window order, ln_pre.
         k::gemm_f32(s, pix.addr(), PVP, WeightFormat::Bf16, self.patch, PVP, 0, y.addr(), VD, n, VD, PVP, 1.0, false)?;
         v::embed_pos(s, y.addr(), perm.addr(), pos_i.addr(), pos_w.addr(), self.pos_table, n, t.addr())?;
         v::layernorm(s, t.addr(), VD, n, VD, self.ln_pre.0, self.ln_pre.1, EPS, x.addr(), VD, 0, 0)?;
         save("vision-embed", x.addr(), VD, true)?;
+        prof.tick(s, "embed")?;
         for (li, l) in self.layers.iter().enumerate() {
             v::layernorm(s, x.addr(), VD, n, VD, l.ln1.0, l.ln1.1, EPS, 0, 0, a.addr(), VD)?;
+            prof.tick(s, "norms, bias, GELU")?;
             mx(a.addr(), &l.qkv, y.addr(), n)?;
+            prof.tick(s, "qkv")?;
             v::qkv_rope(s, y.addr(), l.qkv_b, cs.addr(), n, qkv.addr())?;
+            prof.tick(s, "norms, bias, GELU")?;
             let (work, segs, items) = if l.full {
                 (&full_work, &full_segs, lay.full_work.len() / 2)
             } else {
                 (&win_work, &win_segs, lay.win_work.len() / 2)
             };
             v::attention(s, qkv.addr(), work.addr(), items, segs.addr(), att.addr())?;
+            prof.tick(s, if l.full { "attention, full" } else { "attention, windows" })?;
             mx(att.addr(), &l.proj, y.addr(), n)?;
+            prof.tick(s, "proj")?;
             v::bias_residual(s, x.addr(), y.addr(), VD, l.proj_b, n)?;
             v::layernorm(s, x.addr(), VD, n, VD, l.ln2.0, l.ln2.1, EPS, 0, 0, a.addr(), VD)?;
+            prof.tick(s, "norms, bias, GELU")?;
             mk::w4a16(s, a.addr(), VD, &l.fc1, y.addr(), VFF, n, mk::CFG_AUTO)?;
+            prof.tick(s, "fc1")?;
             v::bias_gelu(s, y.addr(), VFF, l.fc1_b, n, VFF, a.addr(), VFF)?;
+            prof.tick(s, "norms, bias, GELU")?;
             mx(a.addr(), &l.fc2, y.addr(), n)?;
+            prof.tick(s, "fc2")?;
             v::bias_residual(s, x.addr(), y.addr(), VD, l.fc2_b, n)?;
+            prof.tick(s, "norms, bias, GELU")?;
             save(&format!("vision-layer-{li:02}"), x.addr(), VD, true)?;
         }
         v::layernorm(s, x.addr(), VD, n, VD, self.ln_post.0, self.ln_post.1, EPS, t.addr(), VD, 0, 0)?;
@@ -439,7 +452,45 @@ impl Vision {
             write_npy(&d.join("vision-rows.npy"), &h, &[nm, D])?;
         }
         s.synchronize()?;
+        prof.tick(s, "merge, adapter, projection")?;
+        prof.report(n);
         Ok(())
+    }
+}
+
+/// Per-stage times of one encode with QUENCH6K_MUSE_VISION_PROFILE set (the stream is synchronized after every
+/// stage, so the total is above the unprofiled time).
+struct Prof {
+    last: Option<std::time::Instant>,
+    acc: Vec<(&'static str, f64)>,
+}
+
+impl Prof {
+    fn new() -> Self {
+        let on = std::env::var_os("QUENCH6K_MUSE_VISION_PROFILE").is_some();
+        Prof { last: on.then(std::time::Instant::now), acc: Vec::new() }
+    }
+
+    fn tick(&mut self, s: &Stream, name: &'static str) -> Result<()> {
+        let Some(t0) = self.last else { return Ok(()) };
+        s.synchronize()?;
+        let now = std::time::Instant::now();
+        let ms = now.duration_since(t0).as_secs_f64() * 1e3;
+        match self.acc.iter_mut().find(|(k, _)| *k == name) {
+            Some(e) => e.1 += ms,
+            None => self.acc.push((name, ms)),
+        }
+        self.last = Some(now);
+        Ok(())
+    }
+
+    fn report(&self, patches: usize) {
+        if self.last.is_none() {
+            return;
+        }
+        let total: f64 = self.acc.iter().map(|e| e.1).sum();
+        let parts: Vec<String> = self.acc.iter().map(|(k, ms)| format!("{k} {ms:.1}")).collect();
+        eprintln!("vision profile, {patches} patches: {total:.1} ms = {}", parts.join(", "));
     }
 }
 

@@ -260,7 +260,9 @@ fn mxfp8_gemm_fp64() {
         // What MXFP8 activations cost against BF16 ones (information).
         let q = rel_err(&got8, &want);
         println!("MXFP8 GEMM {m} x {n} x {kk}: BF16 activations {e1:.2e}, MXFP8 activations {e2:.2e} (vs BF16-activation FP64: {q:.2e})");
-        assert!(e1 < 1e-5 && e2 < 1e-5);
+        // FP32 accumulation over K: about 1e-6 of max |y| per 1536 of K (the MMA's accumulator truncates).
+        let bound = 2e-6 * (kk as f64 / 1536.0) * 2.0;
+        assert!(e1 < bound && e2 < bound, "bound {bound:.1e}");
     }
 }
 

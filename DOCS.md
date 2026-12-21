@@ -536,8 +536,8 @@ token ID, including the first draft's scores with `--mtp`.
 ### Muse Glimmer 1.5 (text, in development)
 
 Meta's Muse Glimmer 1.5 30B (`MuseGlimmerForConditionalGeneration`) loads from the ModelOpt MIXED_PRECISION
-NVFP4 package (`Muse-Glimmer-1.5-30B-NVFP4`): the text model so far, no vision tower, drafter, server or chat
-template. The text model: 52 blocks with sandwich norms (gain 1 + w; the two post-norms with eps 1e-8), 32
+NVFP4 package (`Muse-Glimmer-1.5-30B-NVFP4`): the text model and image input so far ([below](#muse-glimmer-15-images)),
+no video, drafter, server or chat template. The text model: 52 blocks with sandwich norms (gain 1 + w; the two post-norms with eps 1e-8), 32
 query and 2 key/value heads of 128 with weightless per-head q/k norms (queries times 3.87) and a sigmoid output
 gate, NeoX RoPE (base 5e5) and a 2048-position sliding window on 39 layers and full causal attention without
 positional encoding on the global layers 3, 7, ..., 51, a SwiGLU MLP of 19968, embedding rows normalized
@@ -571,6 +571,55 @@ bit for bit (`--bf16 DIR`: the first rows of each matrix against the BF16 releas
 greedily from token ids or a fixture's prompt; `score` writes teacher-forced distributions
 (oracle.distributions/1; `--repeat N` checks that repeated runs are bit-identical; `--dump DIR` writes the
 residual after each block).
+
+### Muse Glimmer 1.5 images
+
+`muse generate` and `muse score` take images with `--image FILE ...` (or the files a fixture's `request.json`
+names): the prompt holds one `<|patch|>` per image, which expands to `<|image_start|>`, one `<|patch|>` (token
+200092) per image row and `<|image_end|>`; prompts already expanded are checked against the images' grids.
+The image rows replace the embedding rows of those tokens; the rest of the text model is unchanged. Video is not
+supported yet.
+
+Preprocessing reproduces the reference processor's arrays bit for bit: the image is decoded to 8-bit RGB, its
+size rounded to 28-pixel cells (at most 4096 cells, the aspect ratio kept as closely as the cells allow), resized
+with an antialiased Lanczos filter (a = 3) in 8-bit fixed point, horizontal pass first, normalized to
+(x - 127.5) / 127.5 and rounded to BF16, and cut into 14 x 14 patches with the frame repeated for the temporal
+size of 2 (1176 values per patch).
+
+The tower: a linear patch embedding (1176 to 1536), a 32 x 32 position table sampled bilinearly at each patch's
+centre, a pre-norm, and 50 pre-norm blocks of 16 heads of 96 with 2-D NeoX RoPE (base 10000; the first half of
+the rotary pairs turns with the column, the second with the row, both counted from 1) and an MLP of 8960 with
+exact GELU. Blocks 3, 7, ..., 47 and 49 attend over the whole image; the others within 32 x 32-patch tiles of
+the grid (the last row and column of tiles may be smaller). After a post-norm, each 2 x 2 group of patches is
+concatenated (6144), passed through two linears with GELU after each (to 4096), projected to the text width
+(6656) and normalized without a gain (eps 1e-5). Each image is encoded on its own: attention never crosses
+images, so a prompt's images do not change each other's rows.
+
+The weights stay as the package stores them: the attention projections and the MLP's second linear MXFP8 (E4M3
+codes, a power-of-two scale per 32 values), its first linear NVFP4 (run W4A16), the patch embedding, position
+table, adapter and projection BF16; 1.61 GiB on the GPU. The residual and the norms are FP32; attention runs on
+BF16 MMAs with FP32 accumulation. `--vision-act` (or `QUENCH6K_MUSE_VISION_ACT`) picks the activations of the
+MXFP8 layers:
+
+| `--vision-act` | MXFP8 layers' activations |
+|---|---|
+| `bf16` (default) | BF16 (W8A16) |
+| `mxfp8` | MXFP8 per 32 values, scale 2^ceil(log2(amax / 448)), as vLLM serves the package (W8A8) |
+
+Against an FP32 reference of the dequantized weights (four test images, 24 to 2150 rows each): `bf16` rows
+have cosine 0.9956 to 0.9983 and relative RMS 0.058 to 0.094; `mxfp8` rows 0.955 to 0.992 and 0.12 to 0.27;
+vLLM's rows 0.959 to 0.987 and 0.16 to 0.29 (most of the distance is built in the last two blocks, where
+the stream grows from a few hundred to 10^5). Teacher-forcing the text model on the four image fixtures with W4A16 MLPs, against an
+FP32 reference of the whole model fed the reference's image rows, top-32 KL is 6.7e-4 with `bf16` rows,
+1.1e-3 with `mxfp8` rows, 1.9e-3 with vLLM's rows, and 2.5e-3 for vLLM itself.
+
+`quench6k muse vision --model DIR --image FILE ...` encodes images and prints the time (`--repeat N`: the median,
+and a check that the rows are bit-identical); `--reference DIR ...` instead reads a fixture's `pixel_values.npy`
+and `grid_thw.npy`, checks the preprocessing of `--image` against them bit for bit and compares the rows with its
+`embeds.npy`; `--out DIR` writes the rows, `--dump DIR` the stream after each block, and
+`QUENCH6K_MUSE_VISION_PROFILE=1` prints the time per stage. `score --reference-rows` uses a fixture's stored
+image rows instead of the encoder. Encoding one image takes 22 ms for 24 rows, 48 ms for 391, 274 ms for 2150
+and 580 ms for 4096 (`mxfp8`: 16, 40, 233 and 519 ms).
 
 ### Nemotron 3 Super / Munin 2.0
 
