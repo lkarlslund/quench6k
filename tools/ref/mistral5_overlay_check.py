@@ -7,9 +7,10 @@ fixture): for each edited block it dumps the residual writers' inputs and their 
 (yp) the projection. Here, per dumped block, the writers' weights come from the checkpoint as the engine runs them
 (BF16 as stored; MXFP8 tensors E4M3 x their power-of-two scale), the edit W' = W - B diag(s) B^T W is made
 explicitly in FP64 and rounded to FP32, and W' x is compared with the engine's projected output. The engine's
-unedited output against W x gives the floor (the GEMM's own rounding; activations into the GEMM rounded to BF16,
-as the engine feeds them). The mixer group's writer is the mixer's `wo`; the FFN group's are the MoE's
-`routed_expert_up_proj` and `shared_experts.w2` (one write adds both outputs).
+unedited output against W x gives the floor (the GEMM's own rounding; the activations taken in FP32 or rounded to
+BF16, whichever reproduces the engine's unedited output). The mixer group's writer is the mixer's `wo`; the FFN
+group's are a MoE's `routed_expert_up_proj` and `shared_experts.w2` (one write adds both outputs) or a dense FFN's
+`w2`. The basis component the edited output keeps, against the unedited one's, should be |1 - s|.
 """
 
 import argparse
@@ -83,22 +84,29 @@ def main():
             yp = load(args.dump, tag, "yp", D)
             y2p = args.dump / f"{tag}-y2.f32"
             y2 = load(args.dump, tag, "y2", D) if y2p.exists() else torch.zeros_like(y)
-            ref, ref_edit = 0, 0
-            for name, xn in writers:
-                W = weight(ck, name)
-                x = bf16(load(args.dump, tag, xn, W.shape[1]))
-                We = (W - P @ W).float().double()  # the edited weights, FP32
-                ref = ref + x @ W.T
-                ref_edit = ref_edit + x @ We.T
             got, got_edit = y + y2, yp + y2
-            scale = ref.norm(dim=1).clamp_min(1e-30)
-            floor = ((got - ref).norm(dim=1) / scale).max().item()
-            err = ((got_edit - ref_edit).norm(dim=1) / scale).max().item()
+            best = None
+            # The activations as the GEMM takes them: FP32 (split into BF16 hi + lo) or rounded to BF16, whichever
+            # reproduces the engine's unedited output.
+            for act, cast in (("fp32", lambda x: x), ("bf16", bf16)):
+                ref, ref_edit = 0, 0
+                for name, xn in writers:
+                    W = weight(ck, name)
+                    x = cast(load(args.dump, tag, xn, W.shape[1]))
+                    We = (W - P @ W).float().double()  # the edited weights, FP32
+                    ref = ref + x @ W.T
+                    ref_edit = ref_edit + x @ We.T
+                scale = ref.norm(dim=1).clamp_min(1e-30)
+                floor = ((got - ref).norm(dim=1) / scale).max().item()
+                err = ((got_edit - ref_edit).norm(dim=1) / scale).max().item()
+                if best is None or floor < best[0]:
+                    best = (floor, err, act)
+            floor, err, act = best
             # The edited output's component in the basis, against the unedited one's: 1 - s.
             left = ((got_edit @ B).norm() / (got @ B).norm()).item()
             worst = max(worst, err)
             print(f"block {bi:2} {group:5} ({', '.join(n.split('.', 2)[2] for n, _ in writers)}): "
-                  f"engine edited vs W'x rel {err:.2e}, engine base vs Wx rel {floor:.2e} (floor), "
+                  f"engine edited vs W'x rel {err:.2e}, engine base vs Wx rel {floor:.2e} (floor, {act} x), "
                   f"basis component kept {left:.4f} (1 - s = {1 - s[0].item():.4f}), rows {y.shape[0]}")
     print(f"worst edited relative error {worst:.2e}")
 

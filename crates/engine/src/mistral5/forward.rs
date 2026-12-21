@@ -111,6 +111,13 @@ const RESERVE_STEP: usize = 4096;
 /// Snapshots a state keeps ([`State::snapshot`]): the latest prompt ends.
 const SNAPS: usize = 2;
 
+/// A fresh [`State`] graph identity.
+fn next_graph_id() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+    NEXT_ID.fetch_add(1, Ordering::Relaxed)
+}
+
 /// Per-sequence state: the GDP recurrent and conv states, the FP8 KV cache and the indexer keys; with the MTP
 /// layer ([`State::enable_mtp`]) its caches too. The per-position caches are address ranges for `cap` positions,
 /// mapped all at once ([`State::new`]) or as the sequence grows ([`State::growable`], [`State::reserve`]).
@@ -167,8 +174,6 @@ impl State {
     }
 
     fn build(model: &Model, cap: usize, eager: bool, mtp: bool, s: &Stream) -> Result<Self> {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
         let n_gdp = model.blocks.iter().filter(|b| b.spec.mixer == MixerKind::Gdp).count();
         let gdp_bytes = n_gdp * (GDP_STATE + GDP_CONV);
         let gdp_buf = DeviceBuffer::new(gdp_bytes.max(16))?;
@@ -177,7 +182,7 @@ impl State {
         let overlay_dev = DeviceBuffer::new(16)?;
         s.memset(overlay_dev.addr(), 0, 16)?;
         let mut st = Self {
-            graph_id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            graph_id: next_graph_id(),
             pos: 0,
             cap,
             history: Vec::new(),
@@ -447,11 +452,13 @@ impl State {
     }
 
     /// The scale of the model's overlay ([`super::overlay`]) for this sequence: 0 (the default) the base model,
-    /// 1 the edited one. A change empties the sequence (its caches hold the other model's states).
+    /// 1 the edited one. A change empties the sequence (its caches hold the other model's states). Steps of
+    /// sequences at scale 0 do not launch the overlay at all, so the sequence's graphs are captured anew.
     pub fn set_overlay_scale(&mut self, scale: f32, s: &Stream) -> Result<()> {
         if scale.to_bits() != self.overlay_scale.to_bits() {
             s.upload_to(self.overlay_dev.addr(), &[scale])?;
             self.overlay_scale = scale;
+            self.graph_id = next_graph_id();
             self.reset(s)?;
         }
         Ok(())
@@ -1726,6 +1733,10 @@ impl Model {
         let Some((u, v, r)) = self.overlay.as_ref().and_then(|o| o.block(bi)) else {
             return Ok(());
         };
+        // Only base rows: nothing to launch (the kernel would write nothing).
+        if segs.iter().all(|g| g.st.overlay_scale == 0.0) {
+            return Ok(());
+        }
         let rows: Vec<(usize, u64)> = segs.iter().map(|g| (g.t, g.st.overlay_dev.addr())).collect();
         ensure!(rows.iter().map(|x| x.0).sum::<usize>() == t, "overlay: segments do not cover the step's {t} rows");
         let dump = super::overlay::dump_dir().filter(|_| segs.len() == 1 && t > GRAPH_ROWS);
