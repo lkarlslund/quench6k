@@ -2388,6 +2388,40 @@ pub fn adapter_project(s: &Stream, y: u64, u: u64, v: u64, r: usize, segs: &[(us
     )
 }
 
+/// Projection overlay on a residual writer's output, any width `d`: y[t] += scale * U (V^T (y[t] + y2[t])),
+/// y and y2 [t, d] FP32 with row stride `ld` (`y2` 0: none; it is read, not written), U and V [r, d] FP32
+/// (r <= 4), in segments of rows (`(rows, scale)`: up to 16; each scale is device f32, 0 writes nothing; see
+/// kernels/projection.cu).
+#[allow(clippy::too_many_arguments)]
+pub fn project_rows(s: &Stream, y: u64, y2: u64, ld: usize, d: usize, u: u64, v: u64, r: usize, segs: &[(usize, u64)]) -> Result<()> {
+    let t: usize = segs.iter().map(|g| g.0).sum();
+    let scales: Vec<*const f32> = segs.iter().map(|g| g.1 as *const f32).collect();
+    let ends: Vec<i32> = segs
+        .iter()
+        .scan(0, |e, g| {
+            *e += g.0 as i32;
+            Some(*e)
+        })
+        .collect();
+    launch!(
+        "project_rows",
+        ffi::quench6k_project_rows(
+            fm(y),
+            f(y2),
+            n32(ld),
+            n32(d),
+            n32(t),
+            f(u),
+            f(v),
+            n32(r),
+            scales.as_ptr(),
+            ends.as_ptr(),
+            segs.len() as i32,
+            s.raw()
+        )
+    )
+}
+
 /// Vision activation epilogues (SPEC §14).
 #[derive(Clone, Copy, Debug)]
 pub enum VitAct {

@@ -287,7 +287,8 @@ layers (16 query heads of 256, one key/value head, no positional encoding) whose
 shared expert) and 4 dense FFNs. Three residual streams are read and written through learned sigmoid weights.
 
 `quench6k serve --model DIR` serves it in the slot scheduler ([Slots](#slots-for-inkling-2-hy4-flash-flint-nemotron-h-and-mistral-5))
-with MTP drafts, tool calls, reasoning and images. `quench6k mistral5 plan --model DIR` checks the tensor
+with MTP drafts, tool calls, reasoning and images; an abliteration edit file can be served beside it under a
+second name (`--adapter`, [Adapters](#adapters)). `quench6k mistral5 plan --model DIR` checks the tensor
 coverage and prints the device memory by part (about 54 GiB of weights, plus 5280 bytes per token of
 context); `score` writes teacher-forced distributions (oracle.distributions/1), `generate` decodes greedily
 from token ids (`--ids` or a fixture's prompt, `--mtp N` with drafts; decode the output with the tokenizer
@@ -725,7 +726,7 @@ compares their caches, Mamba states and last logits bitwise. Development notes: 
 | `--steering FILE` | | Steering pack to load |
 | `--strength X` | pack default | Strength of the steered model |
 | `--steered-name NAME` | `<name>-steered` | Model name that applies the pack |
-| `--adapter DIR` | | PEFT LoRA directory (`adapter_config.json`, `adapter_model.safetensors`) served as a second model on the same weights: a rank-1 adapter on the output projections (Flash-Next) or a projection adapter ([Adapters](#adapters)) |
+| `--adapter DIR` | | Served as a second model on the same weights ([Adapters](#adapters)): a PEFT LoRA directory (`adapter_config.json`, `adapter_model.safetensors`; a rank-1 adapter on the output projections for Flash-Next, a projection adapter for Qwen4), or for Mistral 5 an abliteration edit file (`abliteration_edit.safetensors`, or a directory holding it) |
 | `--adapted-name NAME` | `<name>-adapted` | Model name that applies the adapter |
 | `--capture-dir DIR` | | Enables activation capture requests |
 | `--no-vision` | | Skips the vision tower (image and video requests are rejected) |
@@ -755,7 +756,9 @@ the same policies:
   goes to the free slot whose conversation it continues (the slot holds the most of its prompt, and at
   least half of what the slot holds is that prompt's beginning), else to the least recently used one:
   a conversation's slot is not taken by another that only shares its beginning (a system prompt, a
-  template header). `--context` is each slot's capacity (prompt + completion).
+  template header). With an adapter (Mistral 5), a slot's cached conversation serves only requests of
+  its own model name (base or adapted); taken by the other, the slot starts empty. `--context` is each
+  slot's capacity (prompt + completion).
 - One prompt is prefilled at a time, in the engine's chunks; while other requests decode, in slices of
   about 4096 tokens that take turns with their steps by `--prefill-share`.
 - The decoding requests step together, each with its own drafts (the checkpoint's drafter as each
@@ -1106,6 +1109,34 @@ weights and decode together in the same batched steps. `chat`, `score`, `spec-ch
   expert `lora_A` were computed from Qwen's BF16 experts, which RadixArk's checkpoint stores in NVFP4, so
   the delta would be 9% off the edit on the experts the engine runs; the projection edits those exactly.
   It costs 4-6% of decode speed and 1.5% of prefill (two small kernels per edited layer).
+- **Abliteration edit files** (Mistral 5): `abliteration_edit.safetensors` as OpenUncensored publishes it
+  beside an edited checkpoint, e.g.
+  [NemoChonk-Nano-95B-A7B-Uncensored](https://huggingface.co/OpenUncensored/NemoChonk-Nano-95B-A7B-Uncensored):
+  per block an orthonormal basis `B.<block>` [3072, r] and strengths `s.<block>` [r], with
+  `W' = W − B diag(s) Bᵀ W` on every residual writer of the block (the file's metadata must state this
+  form). `--adapter` takes the file or its directory and serves the edited model without its 63 GB of
+  edited weights: each writer's output y becomes `y − B diag(s) (Bᵀ y)` before the residual write mixes
+  it into the three streams, which is the same as running the edited weights (the edit is exact, not
+  rounded into the FP8 grid as in the published weights). A block's residual writers are its mixer's
+  `attention.wo` (gated DeltaProduct or sparse attention), and its FFN's: the MoE's shared expert
+  `shared_experts.w2` and `routed_expert_up_proj` (the routed experts reach the streams only through it),
+  whose outputs one write adds, so one projection of the sum edits both, or a dense FFN's `w2`. Blocks
+  are counted by the mixers of `hybrid_layer_pattern`, as in the file (its block 8 is checkpoint layer
+  14). The MTP layer is not edited; under the adapted name it drafts from the edited trunk's hidden
+  states, and drafted decoding stays token-identical to plain decoding. The loader refuses a file with
+  other tensors, another width, blocks out of range, a basis that is not orthonormal (to 1e-5) or
+  strengths that are not finite. `mistral5 score`, `generate`, `mtp-check` and `batch-check --adapter
+  FILE` take one too (`batch-check`: odd sequences adapted); `QUENCH6K_M5_DUMP_OVERLAY=DIR` dumps the
+  writers' inputs and outputs around the projection for `tools/ref/mistral5_overlay_check.py`, which
+  compares them with explicitly edited weights.
+  Measured on [this edit](https://huggingface.co/OpenUncensored/NemoChonk-Nano-95B-A7B-Uncensored) (rank 3,
+  s = 1.15, blocks 8 to 35): the overlay's output matches the explicitly edited weights to the GEMMs' own
+  rounding (relative 4·10⁻⁶ to 7·10⁻⁶, the same as the unedited output against FP64); drift on harmless
+  prompts 0.034 nats per token (top-32 KL over the first 32 tokens of 20 prompts; OpenUncensored report
+  0.031 for their v1 edit). The adapted model costs about 3.5% of plain decode speed (50 small kernels per
+  step) and 1 to 2% of prefill; the base name runs at full speed beside it (steps of base sequences alone
+  launch nothing). With MTP drafts it decodes 4 to 19% slower than the base model on our prompts, mostly
+  because the MTP layer, trained for the unedited model, has fewer of its drafts accepted.
 
 A capture request writes `<name>.safetensors` to `--capture-dir`: per-layer activations and the top-20
 log-probabilities at the last prompt token and at the last generated token, with the request as JSON
@@ -1224,5 +1255,7 @@ the inspector's edits.
 | `QUENCH6K_M5_PREFETCH=0` | Disable L2 prefetch of the next GDP input projection in Mistral 5 single-row graphs |
 | `QUENCH6K_M5_GRAPHS=0` | Mistral 5: run single-sequence steps and MTP passes eagerly instead of as CUDA graphs |
 | `QUENCH6K_M5_FUSE=0`, `QUENCH6K_M5_OVERLAP=0\|1`, `QUENCH6K_M5_GDP_SEQ=0`, `QUENCH6K_M5_IS_ROWS=0`, `QUENCH6K_M5_SEL_CLUSTER=0` | Mistral 5 A/B timing: separate kernels instead of the fused ones, short steps on one stream (`0`) or with only the shared expert beside the routed experts (`1`), other kernel shapes (the same bits) |
+| `QUENCH6K_M5_DUMP_OVERLAY=DIR` | Mistral 5 with `--adapter`: dump each edited block's writer inputs and outputs around the projection (eager single-sequence steps) for `tools/ref/mistral5_overlay_check.py` |
+| `QUENCH6K_ADAPTER_SCALE=X` | Checks with `--adapter` (`chat`, `score`, `mistral5` commands): run the sequences at this adapter scale instead of 1 (0: the base model with the adapter loaded) |
 | `QUENCH6K_M5_PROFILE=1`, `QUENCH6K_M5_KNOCKOUT=OPS`, `QUENCH6K_M5_LOG_PREFILL=1` | Mistral 5 debugging: per-op host timing (synchronizes every op), op groups skipped (timing only: wrong output), the server logs each prefill call |
 | `QUENCH6K_PDL=0` | Launch kernels without programmatic dependent launch (checks whether a result depends on PDL ordering) |
