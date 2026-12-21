@@ -887,13 +887,16 @@ SQ_DEVICE void attn_tile(const AttnTile& sm, const uint32_t (&qa)[HD / 16][4], i
     float sc[AT_TILE / 8][4];
 #pragma unroll
     for (int nt = 0; nt < AT_TILE / 8; ++nt) sc[nt][0] = sc[nt][1] = sc[nt][2] = sc[nt][3] = 0.0f;
+    // Key fragments of two n-tiles per ldmatrix (each tile's chain over kk in order).
 #pragma unroll
-    for (int nt = 0; nt < AT_TILE / 8; ++nt)
+    for (int nt = 0; nt < AT_TILE / 8; nt += 2)
 #pragma unroll
         for (int kk = 0; kk < HD / 16; ++kk) {
-            const bf16* kp = &sm.k[(nt * 8 + g8) * AT_KLD + kk * 16 + t4 * 2];
-            const uint32_t b[2] = {*reinterpret_cast<const uint32_t*>(kp), *reinterpret_cast<const uint32_t*>(kp + 8)};
+            uint32_t b[4];
+            const int m = lane >> 3;
+            ldmatrix_x4(b, &sm.k[(nt * 8 + (m >> 1) * 8 + (lane & 7)) * AT_KLD + kk * 16 + (m & 1) * 8]);
             mma_bf16(sc[nt], qa[kk], b);
+            mma_bf16(sc[nt + 1], qa[kk], b + 2);
         }
     float mx[2] = {-INFINITY, -INFINITY};
 #pragma unroll
