@@ -538,8 +538,8 @@ token ID, including the first draft's scores with `--mtp`.
 
 Meta's Muse Glimmer 1.5 30B (`MuseGlimmerForConditionalGeneration`) loads from the ModelOpt MIXED_PRECISION
 NVFP4 package (`Muse-Glimmer-1.5-30B-NVFP4`): the text model with image input
-([below](#muse-glimmer-15-images)) and its chat format in the server so far; no video or drafter, and the server
-is text only. The text model: 52 blocks with sandwich norms (gain 1 + w; the two post-norms with eps 1e-8), 32
+([below](#muse-glimmer-15-images)) and its chat format in the server, with an abliteration edit file as a second
+model name ([Adapters](#adapters)); no video or drafter yet. The text model: 52 blocks with sandwich norms (gain 1 + w; the two post-norms with eps 1e-8), 32
 query and 2 key/value heads of 128 with weightless per-head q/k norms (queries times 3.87) and a sigmoid output
 gate, NeoX RoPE (base 5e5) and a 2048-position sliding window on 39 layers and full causal attention without
 positional encoding on the global layers 3, 7, ..., 51, a SwiGLU MLP of 19968, embedding rows normalized
@@ -594,7 +594,8 @@ compares the device weights with the checkpoint byte for byte and the kernels' d
 bit for bit (`--bf16 DIR`: the first rows of each matrix against the BF16 release); `generate` decodes
 greedily from token ids or a fixture's prompt; `score` writes teacher-forced distributions
 (oracle.distributions/1; `--repeat N` checks that repeated runs are bit-identical; `--dump DIR` writes the
-residual after each block).
+residual after each block). `score`, `generate`, `batch-check` and `bench` take `--adapter FILE` (an abliteration
+edit file; `batch-check`: the odd sequences adapted, mixed with base ones in the batched steps).
 
 #### Muse Glimmer in the server
 
@@ -603,7 +604,19 @@ slot's sequence has its own growable state (global caches mapped as it grows, sl
 positions, ring snapshots at the two latest prompt ends), so a conversation's next turn reuses its cached
 prefix; the decoding sequences step together (`Model::step`, each sequence's bits as alone) with prompt-lookup
 drafts until the DFlash2 drafter is in. Requests without sampling settings use the checkpoint's
-generation config (temperature 1, top_p 0.95, top_k 64). Image and video parts are refused for now.
+generation config (temperature 1, top_p 0.95, top_k 64).
+
+Images: OpenAI `image_url` parts (and `input_image`, `image`) and Anthropic image blocks, as base64 data URLs
+only (the server fetches no URLs); video parts are refused. The template writes one `<|patch|>` per image part,
+which expands into the image's run (`<|image_start|>`, one patch token per image row, `<|image_end|>`): for the
+four vision fixtures the prompt ids and pixel arrays equal vLLM's bit for bit. The tower encodes each image
+alone (rows of recent images are kept by content, up to 512 MiB besides the current request's, since a
+conversation sends its images again with every turn), and the prompt's patch tokens take the rows while it is
+prefilled; steps with image rows run eagerly, decoding is unchanged, and image and text requests share the
+batched steps. A sequence's history keeps the patch tokens and its image keys (content hashes) the images, so a
+next turn reuses the cached prefix up to the first image whose content changed. A prompt's image rows are
+dropped once it is prefilled, or when its client goes away during the prefill. `--no-vision` loads no tower
+(image requests fail); `QUENCH6K_MUSE_VISION_ACT` picks the tower's activations as for the commands.
 
 Prompts are rendered by the checkpoint's own `chat_template.jinja` over the request as sent, keys in their
 order (`crates/cli/src/muse_chat.rs`): `{%- generation %}` blocks kept as plain blocks, `strftime_now` for the
@@ -1192,6 +1205,32 @@ weights and decode together in the same batched steps. `chat`, `score`, `spec-ch
   step) and 1 to 2% of prefill; the base name runs at full speed beside it (steps of base sequences alone
   launch nothing). With MTP drafts it decodes 4 to 19% slower than the base model on our prompts, mostly
   because the MTP layer, trained for the unedited model, has fewer of its drafts accepted.
+- **Abliteration edit files** (Muse Glimmer): OpenUncensored's per-writer layout, e.g.
+  [Muse-Glimmer-1.5-30B-Uncensored](https://huggingface.co/OpenUncensored/Muse-Glimmer-1.5-30B-Uncensored):
+  per layer and writer a unit vector `V.layers.<i>.<attn|mlp>.V` [6656, 1] and its strength `.s`, with
+  `W' = (I - s V Vᵀ) W` on the layer's `o_proj` or `down_proj` (the metadata must state this form). Muse
+  Glimmer's sandwich norms take each writer's output before it reaches the residual, so the engine applies
+  `y - s V (Vᵀ y)` to the projection's output before its post-attention or post-feedforward norm, which is the
+  same as running the edited weights; one per-row kernel per edited writer, its scales looked up per sequence,
+  so CUDA graphs replay any mix of base and adapted sequences. The file's other tensors are informational and
+  only checked: `direction` and `layers.<i>.B` (the refusal direction r, unit), `layers.<i>.s` (the layer's
+  strength, equal to its writers' s) and `gain.<i>.<attn|mlp>` (the writer's post-norm gain 1 + w); each V must
+  lie along gain ⊙ r (V was made as (1 + w) ⊙ r, normalized, so that the projection removes r from what the
+  writer adds after its norm). The loader refuses other tensors, another width, layers out of range, a V that
+  is not of unit norm (to 1e-5), strengths that are not finite and informational tensors that disagree.
+  `QUENCH6K_MUSE_DUMP_OVERLAY=DIR` dumps the writers' inputs and outputs around the projection for
+  `tools/ref/muse_overlay_check.py`. Measured on that edit (s = 1, layers 0 to 51, both writers): the overlay's
+  output matches the explicitly edited weights in FP64 to the GEMMs' own rounding (attention 3.5·10⁻⁶ to
+  6.6·10⁻⁶ relative, MLP 2.0·10⁻⁵ to 3.6·10⁻⁵ with BF16 activations, each equal to the unedited output's
+  error), and the component along V left is below 4·10⁻⁷; the base name gives the same bits as a server without
+  the edit, and `batch-check` gives every sequence, base or adapted, the same bits alone, batched, in
+  verification steps and in any prefill chunks. Drift on harmless prompts: 0.046 nats per token (top-32 KL
+  over the first 32 tokens of 20 prompts at reasoning effort low, median 0.003; OpenUncensored report 0.017 over
+  50 prompts), nearly all of it on the reasoning note's policy check ("No policy issue", "No disallowed
+  content"), which the edit's direction was read from. Of six mild refusal-prone but legitimate prompts the base
+  model refused one (lock picking), the edited none. Cost: an adapted sequence decodes 6% slower alone (85 to 80
+  tokens/s at 128 positions, 80 to 75 at 8192) and 5 to 6% slower with 8 sequences, and prefills 1 to 2%
+  slower; with the edit loaded, base sequences run at the speed of a server without it.
 
 A capture request writes `<name>.safetensors` to `--capture-dir`: per-layer activations and the top-20
 log-probabilities at the last prompt token and at the last generated token, with the request as JSON
@@ -1311,6 +1350,7 @@ the inspector's edits.
 | `QUENCH6K_M5_GRAPHS=0` | Mistral 5: run single-sequence steps and MTP passes eagerly instead of as CUDA graphs |
 | `QUENCH6K_M5_FUSE=0`, `QUENCH6K_M5_OVERLAP=0\|1`, `QUENCH6K_M5_GDP_SEQ=0`, `QUENCH6K_M5_IS_ROWS=0`, `QUENCH6K_M5_SEL_CLUSTER=0` | Mistral 5 A/B timing: separate kernels instead of the fused ones, short steps on one stream (`0`) or with only the shared expert beside the routed experts (`1`), other kernel shapes (the same bits) |
 | `QUENCH6K_M5_DUMP_OVERLAY=DIR` | Mistral 5 with `--adapter`: dump each edited block's writer inputs and outputs around the projection (eager single-sequence steps) for `tools/ref/mistral5_overlay_check.py` |
-| `QUENCH6K_ADAPTER_SCALE=X` | Checks with `--adapter` (`chat`, `score`, `mistral5` commands): run the sequences at this adapter scale instead of 1 (0: the base model with the adapter loaded) |
+| `QUENCH6K_MUSE_DUMP_OVERLAY=DIR` | Muse Glimmer with `--adapter`: dump each edited writer's input and its output around the projection (eager single-sequence steps; the MLP's input with `--mlp bf16` only) for `tools/ref/muse_overlay_check.py` |
+| `QUENCH6K_ADAPTER_SCALE=X` | Checks with `--adapter` (`chat`, `score`, `mistral5` and `muse` commands): run the sequences at this adapter scale instead of 1 (0: the base model with the adapter loaded) |
 | `QUENCH6K_M5_PROFILE=1`, `QUENCH6K_M5_KNOCKOUT=OPS`, `QUENCH6K_M5_LOG_PREFILL=1` | Mistral 5 debugging: per-op host timing (synchronizes every op), op groups skipped (timing only: wrong output), the server logs each prefill call |
 | `QUENCH6K_PDL=0` | Launch kernels without programmatic dependent launch (checks whether a result depends on PDL ordering) |

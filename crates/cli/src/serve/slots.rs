@@ -469,6 +469,9 @@ pub(super) trait SlotEngine {
     fn images(&mut self, _st: &mut Self::State, _prompt: &[i32], _images: &[std::sync::Arc<quench6k_engine::session::ImageInput>]) -> Result<()> {
         Ok(())
     }
+    /// The request left the slot before its prompt was done (its client went away): drops what only its
+    /// prefill needed (image rows); the computed prefix stays cached.
+    fn release(&mut self, _st: &mut Self::State) {}
     /// The adapter scale the state's sequence runs at (its caches hold that model's states); 0 for engines
     /// without adapters.
     fn variant(&self, _st: &Self::State) -> f32 {
@@ -1283,6 +1286,9 @@ impl<E: SlotEngine> Sched<'_, E> {
         if self.reqs[slot].as_ref().unwrap().job.tx.is_closed() {
             // The client went away; the chunks computed so far stay cached.
             self.prefilling.pop_front();
+            if let Some(st) = self.states[slot].as_mut() {
+                self.e.release(st);
+            }
             self.reqs[slot] = None;
             self.used[slot] = Instant::now();
             self.metrics.live[slot].end(false);

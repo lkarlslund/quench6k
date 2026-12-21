@@ -32,6 +32,8 @@
 //!   the embedding of each [`Model::forward`] step; [`Model::step`] refuses them.
 //! - Drafter taps: [`Workspace::enable_taps`] keeps the residual after the blocks of [`TAP_LAYERS`] for every row
 //!   of each step.
+//! - Overlay ([`super::overlay`], an abliteration edit loaded as `Model::overlay`): each sequence runs at its own
+//!   scale ([`State::set_overlay_scale`]; 0, the default, is the base model and its rows keep their bits).
 
 use anyhow::{Result, bail, ensure};
 use quench6k_cuda::kernels as k;
@@ -120,6 +122,8 @@ pub struct State {
     /// The DFlash2 drafter's state of the sequence when it drafts ([`super::dflash::DState`]: positions follow
     /// the sequence's).
     pub draft: Option<super::dflash::DState>,
+    /// The scale of the model's overlay for this sequence ([`State::set_overlay_scale`]).
+    overlay_scale: f32,
 }
 
 impl State {
@@ -174,6 +178,7 @@ impl State {
             eager,
             snaps: Vec::new(),
             draft: None,
+            overlay_scale: 0.0,
         })
     }
 
@@ -405,6 +410,21 @@ impl State {
         Ok(())
     }
 
+    /// The scale of the model's overlay ([`super::overlay`]) for this sequence: 0 (the default) the base model,
+    /// 1 the edited one. A change empties the sequence (its caches hold the other model's states).
+    pub fn set_overlay_scale(&mut self, scale: f32, s: &Stream) -> Result<()> {
+        ensure!(scale.is_finite(), "overlay scale {scale}");
+        if scale.to_bits() != self.overlay_scale.to_bits() {
+            self.overlay_scale = scale;
+            self.reset(s)?;
+        }
+        Ok(())
+    }
+
+    pub fn overlay_scale(&self) -> f32 {
+        self.overlay_scale
+    }
+
     /// Back to an empty sequence (snapshots and image keys forgotten).
     pub fn reset(&mut self, _s: &Stream) -> Result<()> {
         self.pos = 0;
@@ -507,6 +527,8 @@ pub struct Workspace {
     rows: u64,
     /// U64 [layers, seqs]: each sequence's cache per layer.
     tables: u64,
+    /// F32 [seqs]: each sequence's overlay scale (uploaded for steps with an adapted sequence).
+    seq_scales: u64,
     /// BF16 [chunk, KV_ROW]: a big step's own keys and values of a sliding layer (0 when chunk <= DIRECT_ROWS).
     kv_step: u64,
     /// Logits FP32 [head_rows, vocab].
@@ -526,9 +548,10 @@ pub struct Workspace {
     layers: usize,
     /// The decode attention's partials (grown on demand).
     part: std::cell::RefCell<Option<DeviceBuffer>>,
-    /// Captured small steps by (rows, global key groups, partials buffer); steps seen once (run eagerly first).
-    graphs: std::cell::RefCell<std::collections::HashMap<(usize, usize, u64), Graph>>,
-    seen: std::cell::RefCell<std::collections::HashSet<(usize, usize, u64)>>,
+    /// Captured small steps by (rows, global key groups, partials buffer, overlay launched); steps seen once (run
+    /// eagerly first).
+    graphs: std::cell::RefCell<std::collections::HashMap<GraphKey, Graph>>,
+    seen: std::cell::RefCell<std::collections::HashSet<GraphKey>>,
     _bufs: Vec<DeviceBuffer>,
 }
 
@@ -589,6 +612,7 @@ impl Workspace {
             rope: alloc(c * mk::ROPE_HALF * 8)?,
             rows: alloc(3 * c * 4)?,
             tables: alloc(layers * seqs * 8)?,
+            seq_scales: alloc(seqs * 4)?,
             kv_step: if c > DIRECT_ROWS {
                 alloc(c * KV_BYTES)?
             } else {
@@ -683,7 +707,12 @@ struct Plan {
     split: bool,
     gmax_s: usize,
     gmax_g: usize,
+    /// The overlay runs (a sequence of the step is adapted).
+    overlay: bool,
 }
+
+/// A captured step's shape: (rows, global key groups, partials buffer, overlay launched).
+type GraphKey = (usize, usize, u64, bool);
 
 /// Per-op GPU times of eager steps (QUENCH6K_MUSE_PROF=1; steps then run without graphs): an event after each op,
 /// the time between consecutive events charged to the op.
@@ -947,7 +976,52 @@ impl Model {
                 tab[i * ws.seqs + j] = a;
             }
         }
-        s.upload_to(ws.tables, &tab)
+        s.upload_to(ws.tables, &tab)?;
+        self.upload_overlay_scales(ws, s, states)
+    }
+
+    /// Whether the overlay runs in a step of `states`: the model has one and a sequence is adapted.
+    fn overlay_on(&self, states: &[&State]) -> bool {
+        self.overlay.is_some() && states.iter().any(|st| st.overlay_scale != 0.0)
+    }
+
+    /// The sequences' overlay scales for a step that runs the overlay (row j of `ws.seq_scales`: sequence j).
+    fn upload_overlay_scales(&self, ws: &Workspace, s: &Stream, states: &[&State]) -> Result<()> {
+        if !self.overlay_on(states) {
+            return Ok(());
+        }
+        let v: Vec<f32> = states.iter().map(|st| st.overlay_scale).collect();
+        s.upload_to(ws.seq_scales, &v)
+    }
+
+    /// The overlay ([`super::overlay`]) on layer `i`'s attention (`mlp` false) or MLP output in `ws.y` (FP32
+    /// [t, D]), before its post-norm: each row at its sequence's scale. Nothing when no sequence of the step is
+    /// adapted or the writer is not edited. `x`: the writer's BF16 input (address, width, row stride), for
+    /// [`super::overlay::dump`] only.
+    #[allow(clippy::too_many_arguments)]
+    fn overlay_writer(&self, ws: &Workspace, s: &Stream, i: usize, mlp: bool, t: usize, plan: &Plan, one_seq: bool, x: Option<(u64, usize, usize)>) -> Result<()> {
+        if !plan.overlay {
+            return Ok(());
+        }
+        let Some((u, v, r)) = self.overlay.as_ref().and_then(|o| o.writer(i, mlp)) else {
+            return Ok(());
+        };
+        let rseq = ws.rows + (2 * ws.chunk * 4) as u64;
+        let dump = super::overlay::dump_dir().filter(|_| one_seq);
+        let tag = || format!("l{i:02}-{}", if mlp { "mlp" } else { "attn" });
+        if let Some(dir) = dump {
+            let tag = tag();
+            if let Some((xa, w, ld)) = x {
+                super::overlay::dump(dir, s, &tag, "x", xa, t, w, ld, true)?;
+            }
+            super::overlay::dump(dir, s, &tag, "y", ws.y, t, D, D, false)?;
+        }
+        k::project_rows_seq(s, ws.y, 0, D, D, t, u, v, r, rseq, ws.seq_scales)?;
+        prof::mark(s, "overlay")?;
+        if let Some(dir) = dump {
+            super::overlay::dump(dir, s, &tag(), "yp", ws.y, t, D, D, false)?;
+        }
+        Ok(())
     }
 
     /// The embedding (and image rows) and the blocks over a step's rows; small steps as CUDA graphs.
@@ -969,10 +1043,11 @@ impl Model {
         let graph = plan.split
             && images.is_none()
             && ws.dump.is_none()
+            && !(plan.overlay && super::overlay::dump_dir().is_some())
             && graphs_on()
             && !prof::on();
         if graph {
-            let key = (t, plan.gmax_g, ws.part(0)?);
+            let key = (t, plan.gmax_g, ws.part(0)?, plan.overlay);
             if let Some(g) = ws.graphs.borrow().get(&key) {
                 return g.launch(s);
             }
@@ -1036,6 +1111,7 @@ impl Model {
             split,
             gmax_s: mk::attn_groups(self.cfg.window, 0),
             gmax_g,
+            overlay: Self::overlay_on(self, states),
         }
     }
 
@@ -1057,6 +1133,7 @@ impl Model {
             split,
             gmax_s,
             gmax_g,
+            ..
         } = *plan;
         mk::rope_table_at(s, 0, rpos, t, cfg.theta, ws.rope)?;
         prof::mark(s, "rope")?;
@@ -1156,6 +1233,7 @@ impl Model {
             }
             Self::lin16(ws, s, ws.att16, mk::QW, &l.o, ws.y, D, t)?;
             prof::mark(s, "o")?;
+            self.overlay_writer(ws, s, i, false, t, plan, segs.len() == 1, Some((ws.att16, mk::QW, mk::QW)))?;
             // h += norm_post_attn(o); the MLP's input norm_pre_ff(h) per mode.
             let st_in = |x: f32| if self.mlp == MlpAct::Static { x } else { 0.0 };
             let glu = self.mlp == MlpAct::Static && glu_on();
@@ -1258,6 +1336,12 @@ impl Model {
                     prof::mark(s, "down")?;
                 }
             }
+            // The MLP's BF16 input (dumps only): in `a16`, or in `act` when the GLU ran in the GEMM's epilogue.
+            let mlp_x = (self.mlp == MlpAct::Bf16).then(|| {
+                let fused = t >= DEQUANT_ROWS && ws.wbf != 0 && dequant_on();
+                (if fused { ws.act } else { ws.a16 }, FF, FF)
+            });
+            self.overlay_writer(ws, s, i, true, t, plan, segs.len() == 1, mlp_x)?;
             // h += norm_post_ff(mlp); the next layer's norm_pre_attn(h).
             match self.layers.get(i + 1) {
                 Some(next) => mk::norm_fused(
