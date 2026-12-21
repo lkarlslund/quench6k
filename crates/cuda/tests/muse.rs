@@ -174,7 +174,7 @@ fn quantize_bitexact() {
 fn w4a16_vs_f64_and_invariant() {
     let s = Stream::new().unwrap();
     let mut rng = Rng::new(11);
-    for &(n, k) in &[(8704usize, 6656usize), (6656, 4096), (200, 6656)] {
+    for &(n, k) in &[(8704usize, 6656usize), (6656, 4096), (200, 6656), (1000, 19968)] {
         let w = rand_nv(&mut rng, n, k);
         let (wd, _keep) = nv_dev(&s, &w, n, k);
         let mmax = 150;
@@ -225,8 +225,22 @@ fn w4a16_vs_f64_and_invariant() {
                 }
             }
         }
+        // The GEMV kernels (up to 16 rows), every variant.
+        let f = full.as_ref().unwrap();
+        for m in [1usize, 2, 3, 8, 9, 16] {
+            for cfg in 1..=6 {
+                if m > 8 && [1, 2, 3, 6].contains(&cfg) {
+                    continue;
+                }
+                s.memset(y.addr(), 0xff, mmax * n * 4).unwrap();
+                w4a16_gemv(&s, ab.addr(), k, &wd, y.addr(), ldy, m, cfg).unwrap();
+                let got = f32s(&s, y.addr(), m * n);
+                let same = (0..m * n).all(|i| f[i].to_bits() == got[i].to_bits());
+                assert!(same, "w4a16 [{n}, {k}]: GEMV variant {cfg} of {m} rows differs from the tile GEMM");
+            }
+        }
         eprintln!(
-            "w4a16 [{n}, {k}]: error {worst:.2e} of max |y| (sequential FP32 sum: {seq:.2e}); identical over row counts 1 .. {mmax} and tile configurations"
+            "w4a16 [{n}, {k}]: error {worst:.2e} of max |y| (sequential FP32 sum: {seq:.2e}); identical over row counts 1 .. {mmax}, tile configurations and GEMV variants"
         );
     }
 }
@@ -241,6 +255,7 @@ fn w4a4_vs_f64_and_invariant() {
         (39936usize, 6656usize, 0.0f32),
         (6656, 19968, 0.0),
         (300, 6656, 0.04557292),
+        (1000, 4096, 0.0),
     ] {
         let w = rand_nv(&mut rng, n, k);
         let (wd, _keep) = nv_dev(&s, &w, n, k);
@@ -306,8 +321,18 @@ fn w4a4_vs_f64_and_invariant() {
                 }
             }
         }
+        let f = full.as_ref().unwrap();
+        for m in [1usize, 2, 7, 16] {
+            for cfg in 1..=4 {
+                s.memset(y.addr(), 0xff, mmax * n * 4).unwrap();
+                w4a4_gemv(&s, codes.addr(), scales.addr(), alpha.addr(), &wd, y.addr(), n, m, cfg).unwrap();
+                let got = f32s(&s, y.addr(), m * n);
+                let same = (0..m * n).all(|i| f[i].to_bits() == got[i].to_bits());
+                assert!(same, "w4a4 [{n}, {k}]: GEMV variant {cfg} of {m} rows differs from the tile GEMM");
+            }
+        }
         eprintln!(
-            "w4a4 [{n}, {k}] s_in {s_in}: error {worst:.2e} of max |y| (sequential FP32 sum: {seq:.2e}); identical over row counts and tile configurations"
+            "w4a4 [{n}, {k}] s_in {s_in}: error {worst:.2e} of max |y| (sequential FP32 sum: {seq:.2e}); identical over row counts, tile configurations and GEMV variants"
         );
     }
 }
@@ -595,5 +620,182 @@ fn attention_vs_f64_and_chunking() {
         eprintln!(
             "attention window {window} rope {rope}: prep within BF16 rounding, output within {worst:.2e} of FP64; chunkings and ring identical"
         );
+    }
+}
+
+/// The split decode attention against the key-tile-sharing kernel, bitwise: rows anywhere in a sequence, alone
+/// and together, linear caches and rings, global and sliding windows.
+#[test]
+#[ignore]
+fn attn_decode_bitwise() {
+    let s = Stream::new().unwrap();
+    let mut rng = Rng::new(29);
+    let t = 4200;
+    let qkvg = rng.vec(t * QKVG, -2.0, 2.0);
+    let qb = up(&s, &qkvg);
+    for &(window, ring) in &[(0usize, 0usize), (2048, 0), (2048, 2128)] {
+        let slots = if ring > 0 { ring } else { t };
+        let cache = zeros(slots * KV_ROW * 2);
+        let q = zeros(t * QW * 2);
+        let tab = zeros(t * ROPE_HALF * 8);
+        let refo = zeros(QW * 2);
+        let dec = zeros(64 * QW * 2);
+        let rows_all: Vec<usize> = vec![0, 1, 63, 64, 255, 256, 257, 1023, 1024, 2047, 2048, 2049, 3000, 4095, 4199];
+        let mut want: Vec<Vec<u16>> = Vec::new();
+        // Prefill in one step (positions < t), keeping the queries; with a ring, rows are checked right after
+        // their own step (later steps overwrite the ring).
+        let step = if ring > 0 { 16 } else { t };
+        let mut at = 0;
+        let mut got_all: Vec<(usize, Vec<u16>, Vec<u16>)> = Vec::new();
+        let map_dev = |pos: &[i32]| up(&s, pos);
+        let caches_tab = up(&s, &[cache.addr()]);
+        while at < t {
+            let c = step.min(t - at);
+            let row = |r: usize| qb.addr() + (r * QKVG * 4) as u64;
+            rope_table(&s, at, c, 5e5, tab.addr()).unwrap();
+            attn_prep(&s, row(at), QKVG, c, at, tab.addr(), 1e-5, 3.87, q.addr() + (at * QW * 2) as u64, cache.addr(), ring).unwrap();
+            let mine: Vec<usize> = rows_all.iter().copied().filter(|&r| r >= at && r < at + c).collect();
+            for &r in &mine {
+                // Reference: the tile-sharing kernel, one row.
+                attention(&s, q.addr() + (r * QW * 2) as u64, row(r) + (GCOL * 4) as u64, QKVG, 1, r, cache.addr(), ring, window, 0, refo.addr()).unwrap();
+                let w: Vec<u16> = s.download::<u16>(refo.addr(), QW).unwrap();
+                // Split kernel: this row alone, then this row among copies of the step's other rows.
+                let rp = map_dev(&[r as i32]);
+                let map = RowMap { rpos: rp.addr(), caches: caches_tab.addr(), ring, ..Default::default() };
+                let gmax = attn_groups(window, r);
+                let part = zeros(attn_part_bytes(1, gmax));
+                // The query and gate rows of row r at row 0 of contiguous buffers.
+                let qrow = zeros(QW * 2);
+                s.copy_d2d(qrow.addr(), q.addr() + (r * QW * 2) as u64, QW * 2).unwrap();
+                attn_decode(&s, qrow.addr(), row(r) + (GCOL * 4) as u64, QKVG, 1, &map, window, gmax, part.addr(), dec.addr()).unwrap();
+                let g1: Vec<u16> = s.download::<u16>(dec.addr(), QW).unwrap();
+                got_all.push((r, w.clone(), g1));
+                want.push(w);
+            }
+            at += c;
+        }
+        let mut n = 0;
+        for (r, w, g) in &got_all {
+            assert!(w == g, "window {window} ring {ring}: row {r}: split attention differs");
+            n += 1;
+        }
+        // Several rows in one launch (linear caches only: every position is still there).
+        if ring == 0 {
+            let rows: Vec<i32> = rows_all.iter().map(|&r| r as i32).collect();
+            let rp = up(&s, &rows);
+            let map = RowMap { rpos: rp.addr(), caches: caches_tab.addr(), ring, ..Default::default() };
+            let gmax = attn_groups(window, t);
+            let part = zeros(attn_part_bytes(rows.len(), gmax));
+            let qs = zeros(rows.len() * QW * 2);
+            let gs = zeros(rows.len() * QW * 4);
+            for (i, &r) in rows_all.iter().enumerate() {
+                s.copy_d2d(qs.addr() + (i * QW * 2) as u64, q.addr() + (r * QW * 2) as u64, QW * 2).unwrap();
+                s.copy_d2d(gs.addr() + (i * QW * 4) as u64, qb.addr() + ((r * QKVG + GCOL) * 4) as u64, QW * 4).unwrap();
+            }
+            attn_decode(&s, qs.addr(), gs.addr(), QW, rows.len(), &map, window, gmax, part.addr(), dec.addr()).unwrap();
+            let g: Vec<u16> = s.download::<u16>(dec.addr(), rows.len() * QW).unwrap();
+            for (i, w) in want.iter().enumerate() {
+                assert!(&g[i * QW..(i + 1) * QW] == &w[..], "window {window}: row {} in a launch of {} differs", rows_all[i], rows.len());
+            }
+        }
+        eprintln!("attn_decode window {window} ring {ring}: {n} rows identical to the tile-sharing kernel");
+    }
+}
+
+/// Timing of the linear kernels at the model's shapes with cold weights (copies rotated past the L2): GB/s for
+/// few rows, TFLOPS for many. Not a check.
+#[test]
+#[ignore]
+fn bench_linear() {
+    use quench6k_cuda::Event;
+    let s = Stream::new().unwrap();
+    let mut rng = Rng::new(5);
+    let shapes: &[(&str, usize, usize, bool)] = &[
+        ("qkvg", 8704, 6656, false),
+        ("o", 6656, 4096, false),
+        ("gate_up a16", 39936, 6656, false),
+        ("down a16", 6656, 19968, false),
+        ("gate_up a4", 39936, 6656, true),
+        ("down a4", 6656, 19968, true),
+        ("head", 202048, 6656, false),
+    ];
+    let only: Vec<String> = std::env::var("MUSE_BENCH").map(|v| v.split(',').map(String::from).collect()).unwrap_or_default();
+    for &(name, n, k, a4) in shapes {
+        if !only.is_empty() && !only.iter().any(|o| name.starts_with(o.as_str())) {
+            continue;
+        }
+        let bytes = n * k / 2 + n * k / 16;
+        let copies = ((600usize << 20) / bytes).clamp(1, 8);
+        let w: Vec<(Nvfp4, Vec<DeviceBuffer>)> = (0..copies)
+            .map(|_| {
+                let codes = DeviceBuffer::new(n * k / 2).unwrap();
+                let scales: Vec<u8> = (0..n * k / 16).map(|_| 0x18 + (rng.next_u64() % 0x48) as u8).collect();
+                let sc = up(&s, &scales);
+                s.memset(codes.addr(), 0x5a, n * k / 2).unwrap();
+                (Nvfp4 { codes: codes.addr(), scales: sc.addr(), ws2: 1e-4, n, k }, vec![codes, sc])
+            })
+            .collect();
+        let mmax = 2048;
+        let a16: Vec<u16> = rng.vec(mmax * k, -2.0, 2.0).into_iter().map(bf16::from_f32).collect();
+        let ab = up(&s, &a16);
+        let x = rng.vec(16 * k, -3.0, 3.0);
+        let xb = up(&s, &x);
+        let (codes, scales, alpha) = (zeros(mmax * k / 2), zeros(mmax * k / 16), zeros(mmax * 4));
+        for r0 in (0..mmax).step_by(16) {
+            quantize(&s, xb.addr(), k, 16, k, 0.0, codes.addr() + (r0 * k / 2) as u64, scales.addr() + (r0 * k / 16) as u64, alpha.addr() + (r0 * 4) as u64).unwrap();
+        }
+        let y = zeros(mmax * n * 4);
+        let time = |f: &dyn Fn(&Nvfp4)| -> f64 {
+            let (e0, e1) = (Event::timing().unwrap(), Event::timing().unwrap());
+            let mut v = Vec::new();
+            for it in 0..(4 * copies).max(12) {
+                let wi = &w[it % copies].0;
+                e0.record(&s).unwrap();
+                f(wi);
+                e1.record(&s).unwrap();
+                e1.synchronize().unwrap();
+                if it >= copies {
+                    v.push(Event::elapsed_ms(&e0, &e1).unwrap() as f64 * 1e-3);
+                }
+            }
+            v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            v[v.len() / 2]
+        };
+        for m in [1usize, 8, 16] {
+            let mut line = format!("{name:12} m {m:2}:");
+            let cfgs: Vec<i32> = if a4 { vec![-1, 1, 2, 3, 4] } else { vec![-1, 1, 2, 3, 4, 5, 6] };
+            for cfg in cfgs {
+                if !a4 && m > 8 && [1, 2, 3, 6].contains(&cfg) {
+                    continue;
+                }
+                let t = if a4 {
+                    time(&|wi| {
+                        if cfg < 0 {
+                            w4a4(&s, codes.addr(), scales.addr(), alpha.addr(), wi, y.addr(), n, m, CFG_SMALL).unwrap()
+                        } else {
+                            w4a4_gemv(&s, codes.addr(), scales.addr(), alpha.addr(), wi, y.addr(), n, m, cfg).unwrap()
+                        }
+                    })
+                } else {
+                    time(&|wi| {
+                        if cfg < 0 {
+                            w4a16(&s, ab.addr(), k, wi, y.addr(), n, m, CFG_SMALL).unwrap()
+                        } else {
+                            w4a16_gemv(&s, ab.addr(), k, wi, y.addr(), n, m, cfg).unwrap()
+                        }
+                    })
+                };
+                line += &format!("  {}{cfg}: {:6.1} us {:5.0} GB/s", if cfg < 0 { "tile" } else { "gv" }, t * 1e6, bytes as f64 / t * 1e-9);
+            }
+            eprintln!("{line}");
+        }
+        for m in [2048usize] {
+            let t = if a4 {
+                time(&|wi| w4a4(&s, codes.addr(), scales.addr(), alpha.addr(), wi, y.addr(), n, m, CFG_AUTO).unwrap())
+            } else {
+                time(&|wi| w4a16(&s, ab.addr(), k, wi, y.addr(), n, m, CFG_AUTO).unwrap())
+            };
+            eprintln!("{name:12} m {m}: {:7.1} us {:6.1} TFLOPS", t * 1e6, 2.0 * (m * n * k) as f64 / t * 1e-12);
+        }
     }
 }

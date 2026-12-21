@@ -147,6 +147,9 @@ pub enum MuseCmd {
         /// Print the first decoded tokens as text (a sanity check of the output).
         #[arg(long)]
         show: bool,
+        /// Per-op GPU times of prefill and decode (needs QUENCH6K_MUSE_PROF=1: eager steps).
+        #[arg(long)]
+        prof: bool,
     },
 }
 
@@ -245,10 +248,11 @@ pub fn run(cmd: MuseCmd) -> Result<()> {
             seqs,
             mlp,
             show,
+            prof,
         } => {
             let (m, s) = load(&model, mlp.as_deref(), None)?;
             let src = prompt_of(&source)?;
-            bench(&m, &s, &model, &src, &ctx, n, chunk, seqs, show)
+            bench(&m, &s, &model, &src, &ctx, n, chunk, seqs, show, prof)
         }
         MuseCmd::Generate {
             model,
@@ -972,7 +976,8 @@ fn gpu_line() -> String {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn bench(m: &Model, s: &quench6k_cuda::Stream, dir: &Path, src: &[i32], ctxs: &[usize], n: usize, chunk: usize, seqs: usize, show: bool) -> Result<()> {
+fn bench(m: &Model, s: &quench6k_cuda::Stream, dir: &Path, src: &[i32], ctxs: &[usize], n: usize, chunk: usize, seqs: usize, show: bool, prof: bool) -> Result<()> {
+    use quench6k_engine::muse::forward::prof as pf;
     ensure!(!src.is_empty() && seqs >= 1, "empty token source");
     let ws = Workspace::with_seqs(m, chunk.max(seqs), seqs.max(1) * MAX_STEP, seqs)?;
     for &ctx in ctxs {
@@ -991,6 +996,10 @@ fn bench(m: &Model, s: &quench6k_cuda::Stream, dir: &Path, src: &[i32], ctxs: &[
                 pre = t0.elapsed().as_secs_f64();
             }
             states.push(st);
+        }
+        if prof {
+            println!("prefill ops:\n{}", pf::report());
+            pf::reset();
         }
         let g0 = gpu_line();
         let mut outs: Vec<Vec<i32>> = vec![vec![first]; seqs];
@@ -1018,6 +1027,10 @@ fn bench(m: &Model, s: &quench6k_cuda::Stream, dir: &Path, src: &[i32], ctxs: &[
             n as f64 / dec,
             (seqs * n) as f64 / dec
         );
+        if prof {
+            println!("decode ops:\n{}", pf::report());
+            pf::reset();
+        }
         if show && let Some(t) = decode_text(dir, &outs[0][..outs[0].len().min(48)]) {
             println!("  text: {:?}", t);
         }

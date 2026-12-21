@@ -36,7 +36,7 @@
 use anyhow::{Result, bail, ensure};
 use quench6k_cuda::kernels as k;
 use quench6k_cuda::muse as mk;
-use quench6k_cuda::{DeviceBuffer, Stream, VmBuffer};
+use quench6k_cuda::{DeviceBuffer, Graph, Stream, VmBuffer};
 
 use super::{D, FF, MlpAct, Model, QKVG};
 
@@ -467,6 +467,11 @@ pub struct Workspace {
     /// embedding rows to `h-emb.f32` (checks against other engines' streams).
     pub dump: Option<std::path::PathBuf>,
     layers: usize,
+    /// The decode attention's partials (grown on demand).
+    part: std::cell::RefCell<Option<DeviceBuffer>>,
+    /// Captured small steps by (rows, global key groups, partials buffer); steps seen once (run eagerly first).
+    graphs: std::cell::RefCell<std::collections::HashMap<(usize, usize, u64), Graph>>,
+    seen: std::cell::RefCell<std::collections::HashSet<(usize, usize, u64)>>,
     _bufs: Vec<DeviceBuffer>,
 }
 
@@ -522,6 +527,9 @@ impl Workspace {
             taps: None,
             dump: None,
             layers,
+            part: Default::default(),
+            graphs: Default::default(),
+            seen: Default::default(),
             _bufs: bufs,
         })
     }
@@ -535,7 +543,128 @@ impl Workspace {
     }
 
     pub fn device_bytes(&self) -> usize {
-        self._bufs.iter().map(|b| b.bytes()).sum()
+        self._bufs.iter().map(|b| b.bytes()).sum::<usize>() + self.part.borrow().as_ref().map_or(0, |b| b.bytes())
+    }
+
+    /// The decode attention's partials buffer, at least `bytes` (allocated or grown when smaller).
+    fn part(&self, bytes: usize) -> Result<u64> {
+        let mut p = self.part.borrow_mut();
+        if p.as_ref().is_none_or(|b| b.bytes() < bytes) {
+            self.graphs.borrow_mut().clear();
+            *p = None;
+            *p = Some(DeviceBuffer::new(bytes.next_power_of_two().max(1 << 20))?);
+        }
+        Ok(p.as_ref().unwrap().addr())
+    }
+}
+
+/// Steps of one sequence of up to this many rows take the split decode attention (more rows: the kernel that
+/// shares key tiles between consecutive rows); batched steps always do.
+const DECODE_ATTN_ROWS: usize = 4;
+
+/// QUENCH6K_MUSE_DECODE_ATTN=0: every step on the key-tile-sharing attention kernel (the same bits).
+fn decode_attn_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("QUENCH6K_MUSE_DECODE_ATTN").map_or(true, |v| v != "0"))
+}
+
+/// Steps of up to 64 rows run as CUDA graphs (QUENCH6K_MUSE_GRAPHS=0: eagerly), one per row count and bucket of
+/// GROUP_BUCKET key groups of the global layers (16K positions).
+const GROUP_BUCKET: usize = 16;
+const MAX_GRAPHS: usize = 64;
+
+fn graphs_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("QUENCH6K_MUSE_GRAPHS").map_or(true, |v| v != "0"))
+}
+
+/// How a step runs.
+#[derive(Clone, Copy)]
+struct Plan {
+    big: bool,
+    split: bool,
+    gmax_s: usize,
+    gmax_g: usize,
+}
+
+/// Per-op GPU times of eager steps (QUENCH6K_MUSE_PROF=1; steps then run without graphs): an event after each op,
+/// the time between consecutive events charged to the op.
+pub mod prof {
+    use std::cell::RefCell;
+    use std::collections::BTreeMap;
+
+    use anyhow::Result;
+    use quench6k_cuda::{Event, Stream};
+
+    pub fn on() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("QUENCH6K_MUSE_PROF").is_ok_and(|v| v == "1"))
+    }
+
+    thread_local! {
+        static MARKS: RefCell<(Vec<Event>, Vec<&'static str>)> = const { RefCell::new((Vec::new(), Vec::new())) };
+        static TOTAL: RefCell<BTreeMap<&'static str, (f64, usize)>> = const { RefCell::new(BTreeMap::new()) };
+    }
+
+    /// Marks the end of op `label` (the first mark of a step: `start`).
+    pub fn mark(s: &Stream, label: &'static str) -> Result<()> {
+        if !on() {
+            return Ok(());
+        }
+        MARKS.with(|m| -> Result<()> {
+            let mut m = m.borrow_mut();
+            let n = m.1.len();
+            if m.0.len() <= n {
+                m.0.push(Event::timing()?);
+            }
+            m.0[n].record(s)?;
+            m.1.push(label);
+            Ok(())
+        })
+    }
+
+    /// Adds the step's marks to the totals.
+    pub fn flush() -> Result<()> {
+        if !on() {
+            return Ok(());
+        }
+        MARKS.with(|m| -> Result<()> {
+            let mut m = m.borrow_mut();
+            let n = m.1.len();
+            if n > 1 {
+                m.0[n - 1].synchronize()?;
+            }
+            for i in 1..n {
+                let ms = Event::elapsed_ms(&m.0[i - 1], &m.0[i])? as f64;
+                TOTAL.with(|t| {
+                    let mut t = t.borrow_mut();
+                    let e = t.entry(m.1[i]).or_insert((0.0, 0));
+                    e.0 += ms;
+                    e.1 += 1;
+                });
+            }
+            m.1.clear();
+            Ok(())
+        })
+    }
+
+    /// The totals (ms, count per op) since the last reset, largest first.
+    pub fn report() -> String {
+        TOTAL.with(|t| {
+            let t = t.borrow();
+            let all: f64 = t.values().map(|v| v.0).sum();
+            let mut v: Vec<_> = t.iter().collect();
+            v.sort_by(|a, b| b.1.0.partial_cmp(&a.1.0).unwrap());
+            let mut out = format!("total {all:.2} ms\n");
+            for (k, (ms, n)) in v {
+                out += &format!("  {k:16} {ms:9.3} ms {:5.1}% {n:6} calls {:8.1} us/call\n", 100.0 * ms / all, 1e3 * ms / *n as f64);
+            }
+            out
+        })
+    }
+
+    pub fn reset() {
+        TOTAL.with(|t| t.borrow_mut().clear());
     }
 }
 
@@ -564,13 +693,8 @@ impl Model {
         self.prepare(st, t)?;
         let segs = [Seg { row0: 0, t, pos0: st.pos }];
         self.upload_rows(ws, s, &[&*st], &segs, &[tokens])?;
-        mk::embed(s, ws.rows, t, &self.embed, self.cfg.eps, ws.h)?;
-        if let Some(img) = &st.images
-            && tokens.iter().any(|&x| x < 0)
-        {
-            img.fill(s, st.pos, tokens, ws.h)?;
-        }
-        self.body(&[&*st], &segs, ws, s, t)?;
+        let images = st.images.as_deref().filter(|_| tokens.iter().any(|&x| x < 0));
+        self.run(&[&*st], &segs, ws, s, t, images.map(|img| (img, st.pos, tokens)))?;
         Self::advance(st, tokens);
         Ok(())
     }
@@ -606,8 +730,7 @@ impl Model {
         }
         let refs: Vec<&State> = states.iter().map(|st| &**st).collect();
         self.upload_rows(ws, s, &refs, &segs, tokens)?;
-        mk::embed(s, ws.rows, t, &self.embed, self.cfg.eps, ws.h)?;
-        self.body(&refs, &segs, ws, s, t)?;
+        self.run(&refs, &segs, ws, s, t, None)?;
         for (st, toks) in states.iter_mut().zip(tokens) {
             Self::advance(st, toks);
         }
@@ -649,25 +772,74 @@ impl Model {
         }
         v.resize(2 * ws.chunk + t, 0);
         s.upload_to(ws.rows, &v)?;
-        let n = states.len();
-        let mut tab = vec![0u64; ws.layers * n];
+        let mut tab = vec![0u64; ws.layers * ws.seqs];
         for (j, st) in states.iter().enumerate() {
             for (i, &a) in st.addr.iter().enumerate() {
-                tab[i * n + j] = a;
+                tab[i * ws.seqs + j] = a;
             }
         }
         s.upload_to(ws.tables, &tab)
     }
 
-    /// The blocks over a step's rows (embedded in `ws.h`).
-    fn body(&self, states: &[&State], segs: &[Seg], ws: &Workspace, s: &Stream, t: usize) -> Result<()> {
-        let cfg = &self.cfg;
+    /// The embedding (and image rows) and the blocks over a step's rows; small steps as CUDA graphs.
+    fn run(&self, states: &[&State], segs: &[Seg], ws: &Workspace, s: &Stream, t: usize, images: Option<(&dyn ImageRows, usize, &[i32])>) -> Result<()> {
+        prof::mark(s, "start")?;
+        let plan = self.plan(states, segs, t);
+        if plan.split {
+            // The partials buffer before any capture (it may grow).
+            ws.part(mk::attn_part_bytes(t, plan.gmax_s.max(plan.gmax_g)))?;
+        }
+        let graph = plan.split && images.is_none() && ws.dump.is_none() && ws.taps.is_none() && graphs_on() && !prof::on();
+        if graph {
+            let key = (t, plan.gmax_g, ws.part(0)?);
+            if let Some(g) = ws.graphs.borrow().get(&key) {
+                return g.launch(s);
+            }
+            // The first time eagerly (kernels load and set their attributes), then captured.
+            if ws.seen.borrow_mut().insert(key) {
+                mk::embed(s, ws.rows, t, &self.embed, self.cfg.eps, ws.h)?;
+                return self.body(states, segs, ws, s, t, &plan);
+            }
+            let g = Graph::capture(s, |s| {
+                mk::embed(s, ws.rows, t, &self.embed, self.cfg.eps, ws.h)?;
+                self.body(states, segs, ws, s, t, &plan)
+            })?;
+            g.launch(s)?;
+            let mut graphs = ws.graphs.borrow_mut();
+            if graphs.len() >= MAX_GRAPHS {
+                graphs.clear();
+            }
+            graphs.insert(key, g);
+            return Ok(());
+        }
+        mk::embed(s, ws.rows, t, &self.embed, self.cfg.eps, ws.h)?;
+        prof::mark(s, "embed")?;
+        if let Some((img, pos0, tokens)) = images {
+            img.fill(s, pos0, tokens, ws.h)?;
+        }
+        self.body(states, segs, ws, s, t, &plan)
+    }
+
+    fn plan(&self, states: &[&State], segs: &[Seg], t: usize) -> Plan {
         let n = states.len();
-        let rpos = ws.rows + (ws.chunk * 4) as u64;
-        let rseq = ws.rows + (2 * ws.chunk * 4) as u64;
         // One sequence's big step: the sliding layers' keys go through the step buffer.
         let big = n == 1 && t > DIRECT_ROWS;
+        // Few rows: the attention split over key groups (the same bits).
+        let split = !big && (n > 1 || t <= DECODE_ATTN_ROWS) && decode_attn_on();
+        let max_pos = segs.iter().map(|g| g.pos0 + g.t - 1).max().unwrap_or(0);
+        // Global layers: groups in buckets (one graph per bucket).
+        let gmax_g = mk::attn_groups(0, max_pos).next_multiple_of(GROUP_BUCKET);
+        Plan { big, split, gmax_s: mk::attn_groups(self.cfg.window, 0), gmax_g }
+    }
+
+    /// The blocks over a step's rows (embedded in `ws.h`).
+    fn body(&self, states: &[&State], segs: &[Seg], ws: &Workspace, s: &Stream, t: usize, plan: &Plan) -> Result<()> {
+        let cfg = &self.cfg;
+        let rpos = ws.rows + (ws.chunk * 4) as u64;
+        let rseq = ws.rows + (2 * ws.chunk * 4) as u64;
+        let Plan { big, split, gmax_s, gmax_g } = *plan;
         mk::rope_table_at(s, 0, rpos, t, cfg.theta, ws.rope)?;
+        prof::mark(s, "rope")?;
         self.dump(ws, s, "emb", t)?;
         let cfg_auto = mk::CFG_AUTO;
         let ring = states[0].ring;
@@ -676,12 +848,14 @@ impl Model {
             let kv_step = if big && l.sliding { ws.kv_step } else { 0 };
             // Attention.
             mk::rmsnorm(s, ws.h, D, t, D, l.norms[0], cfg.eps, ws.a16, D, 0, 0)?;
+            prof::mark(s, "norm")?;
             mk::w4a16(s, ws.a16, D, &l.qkvg, ws.qkvg, QKVG, t, cfg_auto)?;
+            prof::mark(s, "qkvg")?;
             let map = mk::RowMap {
                 pos0: 0,
                 rpos,
                 rseq,
-                caches: ws.tables + (i * n * 8) as u64,
+                caches: ws.tables + (i * ws.seqs * 8) as u64,
                 cache: 0,
                 ring: ring_l,
                 kv_step,
@@ -697,8 +871,15 @@ impl Model {
                 cfg.q_scale,
                 ws.q16,
             )?;
+            prof::mark(s, "attn_prep")?;
             let window = if l.sliding { cfg.window } else { 0 };
-            for (j, g) in segs.iter().enumerate() {
+            if split {
+                let gmax = if l.sliding { gmax_s } else { gmax_g };
+                let part = ws.part(mk::attn_part_bytes(t, gmax))?;
+                mk::attn_decode(s, ws.q16, ws.qkvg + (mk::GCOL * 4) as u64, QKVG, t, &map, window, gmax, part, ws.att16)?;
+                prof::mark(s, "attn_split")?;
+            } else {
+                for (j, g) in segs.iter().enumerate() {
                 let q = ws.q16 + (g.row0 * mk::QW * 2) as u64;
                 mk::attention(
                     s,
@@ -712,32 +893,48 @@ impl Model {
                     window,
                     kv_step,
                     ws.att16 + (g.row0 * mk::QW * 2) as u64,
-                )?;
+                    )?;
+                }
+                prof::mark(s, "attn_tiles")?;
             }
             if kv_step != 0 {
                 mk::ring_store(s, kv_step, t, segs[0].pos0, ring, states[0].addr[i])?;
+                prof::mark(s, "ring_store")?;
             }
             mk::w4a16(s, ws.att16, mk::QW, &l.o, ws.y, D, t, cfg_auto)?;
+            prof::mark(s, "o")?;
             mk::norm_add(s, ws.h, ws.y, D, t, D, l.norms[1], cfg.post_eps)?;
+            prof::mark(s, "norm_add")?;
             // MLP.
             match self.mlp {
                 MlpAct::Bf16 => {
                     mk::rmsnorm(s, ws.h, D, t, D, l.norms[2], cfg.eps, ws.a16, D, 0, 0)?;
+                    prof::mark(s, "norm")?;
                     mk::w4a16(s, ws.a16, D, &l.gu, ws.gu, 2 * FF, t, cfg_auto)?;
+                    prof::mark(s, "gate_up")?;
                     mk::swiglu(s, ws.gu, t, FF, 0, ws.a16)?;
+                    prof::mark(s, "swiglu")?;
                     mk::w4a16(s, ws.a16, FF, &l.down, ws.y, D, t, cfg_auto)?;
+                    prof::mark(s, "down")?;
                 }
                 MlpAct::Static | MlpAct::Dynamic => {
                     let st_in = |x: f32| if self.mlp == MlpAct::Static { x } else { 0.0 };
                     mk::rmsnorm(s, ws.h, D, t, D, l.norms[2], cfg.eps, 0, 0, ws.af, D)?;
+                    prof::mark(s, "norm")?;
                     mk::quantize(s, ws.af, D, t, D, st_in(l.gu_in), ws.codes, ws.scales, ws.alpha)?;
+                    prof::mark(s, "quantize")?;
                     mk::w4a4(s, ws.codes, ws.scales, ws.alpha, &l.gu, ws.gu, 2 * FF, t, cfg_auto)?;
+                    prof::mark(s, "gate_up")?;
                     mk::swiglu(s, ws.gu, t, FF, ws.act, 0)?;
+                    prof::mark(s, "swiglu")?;
                     mk::quantize(s, ws.act, FF, t, FF, st_in(l.down_in), ws.codes, ws.scales, ws.alpha)?;
+                    prof::mark(s, "quantize")?;
                     mk::w4a4(s, ws.codes, ws.scales, ws.alpha, &l.down, ws.y, D, t, cfg_auto)?;
+                    prof::mark(s, "down")?;
                 }
             }
             mk::norm_add(s, ws.h, ws.y, D, t, D, l.norms[3], cfg.post_eps)?;
+            prof::mark(s, "norm_add")?;
             if let Some(taps) = ws.taps
                 && let Some(j) = TAP_LAYERS.iter().position(|&x| x == i)
             {
@@ -770,8 +967,12 @@ impl Model {
         let v = self.cfg.vocab;
         let h = ws.h + (row0 * D * 4) as u64;
         mk::rmsnorm(s, h, D, rows, D, self.final_norm, self.cfg.eps, ws.a16, D, 0, 0)?;
+        prof::mark(s, "final_norm")?;
         mk::w4a16(s, ws.a16, D, &self.head, ws.logits, v, rows, mk::CFG_AUTO)?;
-        mk::softcap(s, ws.logits, rows, v, v, self.cfg.output_multiplier, self.cfg.softcap)
+        prof::mark(s, "head")?;
+        mk::softcap(s, ws.logits, rows, v, v, self.cfg.output_multiplier, self.cfg.softcap)?;
+        prof::mark(s, "softcap")?;
+        prof::flush()
     }
 
     /// Argmax of the first `rows` logit rows.

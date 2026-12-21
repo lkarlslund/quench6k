@@ -162,6 +162,52 @@ pub mod ffi {
             cache: *mut c_void,
             st: Stream,
         ) -> Error;
+        pub fn quench6k_muse_attn_part_bytes(rows: c_int, gmax: c_int) -> usize;
+        pub fn quench6k_muse_attn_groups(window: c_int, max_pos: c_int) -> c_int;
+        pub fn quench6k_muse_attn_decode(
+            q: *const c_void,
+            gate: *const f32,
+            ldg: c_int,
+            rows: c_int,
+            rpos: *const i32,
+            rseq: *const i32,
+            caches: *const u64,
+            ring: c_int,
+            window: c_int,
+            gmax: c_int,
+            part: *mut c_void,
+            out: *mut c_void,
+            st: Stream,
+        ) -> Error;
+        pub fn quench6k_muse_w4a16_gemv(
+            a: *const c_void,
+            lda: c_int,
+            w: *const c_void,
+            ws: *const c_void,
+            ws2: f32,
+            y: *mut f32,
+            ldy: c_int,
+            m: c_int,
+            n: c_int,
+            k: c_int,
+            cfg: c_int,
+            st: Stream,
+        ) -> Error;
+        pub fn quench6k_muse_w4a4_gemv(
+            a: *const c_void,
+            a_s: *const c_void,
+            alpha: *const f32,
+            w: *const c_void,
+            ws: *const c_void,
+            ws2: f32,
+            y: *mut f32,
+            ldy: c_int,
+            m: c_int,
+            n: c_int,
+            k: c_int,
+            cfg: c_int,
+            st: Stream,
+        ) -> Error;
         pub fn quench6k_muse_attention(
             q: *const c_void,
             gate: *const f32,
@@ -750,4 +796,112 @@ pub mod reference {
             .map(|d| p.iter().zip(vals).map(|(w, v)| w * v[d]).sum::<f64>() / l)
             .collect()
     }
+}
+
+/// Bytes of [`attn_decode`]'s partials for `rows` rows of up to `gmax` key groups.
+pub fn attn_part_bytes(rows: usize, gmax: usize) -> usize {
+    unsafe { ffi::quench6k_muse_attn_part_bytes(n(rows), n(gmax)) }
+}
+
+/// Key groups of one row at most: the window's (window > 0), else those of positions up to `max_pos`.
+pub fn attn_groups(window: usize, max_pos: usize) -> usize {
+    unsafe { ffi::quench6k_muse_attn_groups(n(window), n(max_pos)) as usize }
+}
+
+/// [`attention`] for rows placed anywhere (`map`'s positions, sequences and caches; their keys already in the
+/// caches), split over (row, KV head, key group) and folded per row in order: the same bits as [`attention`].
+/// `gmax` >= [`attn_groups`] of the rows; `part` holds [`attn_part_bytes`].
+pub fn attn_decode(
+    s: &Stream,
+    q: u64,
+    gate: u64,
+    ldg: usize,
+    rows: usize,
+    map: &RowMap,
+    window: usize,
+    gmax: usize,
+    part: u64,
+    out: u64,
+) -> Result<()> {
+    assert!(map.rpos != 0 && map.caches != 0 && map.kv_step == 0, "attn_decode reads positions and caches from the device");
+    go!(
+        "muse_attn_decode",
+        ffi::quench6k_muse_attn_decode(
+            p(q),
+            f(gate),
+            n(ldg),
+            n(rows),
+            map.rpos as *const i32,
+            map.rseq as *const i32,
+            map.caches as *const u64,
+            n(map.ring),
+            n(window),
+            n(gmax),
+            pm(part),
+            pm(out),
+            s.raw()
+        )
+    )
+}
+
+/// [`w4a16`] for up to 16 rows on the GEMV kernels (the same bits); `cfg` 0: automatic, else a variant (benches).
+pub fn w4a16_gemv(
+    s: &Stream,
+    a: u64,
+    lda: usize,
+    w: &Nvfp4,
+    y: u64,
+    ldy: usize,
+    m: usize,
+    cfg: i32,
+) -> Result<()> {
+    go!(
+        "muse_w4a16_gemv",
+        ffi::quench6k_muse_w4a16_gemv(
+            p(a),
+            n(lda),
+            p(w.codes),
+            p(w.scales),
+            w.ws2,
+            fm(y),
+            n(ldy),
+            n(m),
+            n(w.n),
+            n(w.k),
+            cfg,
+            s.raw()
+        )
+    )
+}
+
+/// [`w4a4`] for up to 16 rows on the GEMV kernels (the same bits); `cfg` 0: automatic, else a variant (benches).
+pub fn w4a4_gemv(
+    s: &Stream,
+    codes: u64,
+    scales: u64,
+    alpha: u64,
+    w: &Nvfp4,
+    y: u64,
+    ldy: usize,
+    m: usize,
+    cfg: i32,
+) -> Result<()> {
+    go!(
+        "muse_w4a4_gemv",
+        ffi::quench6k_muse_w4a4_gemv(
+            p(codes),
+            p(scales),
+            f(alpha),
+            p(w.codes),
+            p(w.scales),
+            w.ws2,
+            fm(y),
+            n(ldy),
+            n(m),
+            n(w.n),
+            n(w.k),
+            cfg,
+            s.raw()
+        )
+    )
 }

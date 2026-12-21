@@ -541,7 +541,18 @@ __global__ void ring_store_kernel(const bf16* __restrict__ kv_step, int rows, in
 }
 
 constexpr float SCORE_C = 0.08838834764831845f * 1.4426950408889634f;  // 1/sqrt(128) * log2(e)
-constexpr int AT_TILE = 64, AT_GROUP = 1024, AT_KLD = HD + 8, AT_WARPS = 4;
+constexpr int AT_TILE = 64, AT_KLD = HD + 8, AT_WARPS = 4;
+// Keys fold in groups of absolute positions: online softmax over the group's 64-key tiles in order, then the
+// groups' partials in order. Sliding layers fold groups of 256 (a window spans at most 9: decode splits it over
+// 18 CTAs per row), global layers groups of 1024 (QUENCH6K_MUSE_SWA_GROUP=1024: 1024 on the sliding layers too).
+constexpr int AT_GROUP_GLOBAL = 1024, AT_GROUP_SLIDING = 256;
+inline int at_group(int window) {
+    static const int sliding = [] {
+        const char* e = getenv("QUENCH6K_MUSE_SWA_GROUP");
+        return e && atoi(e) == 1024 ? 1024 : AT_GROUP_SLIDING;
+    }();
+    return window > 0 ? sliding : AT_GROUP_GLOBAL;
+}
 
 struct AttnTile {
     __align__(16) bf16 k[AT_TILE * AT_KLD];
@@ -657,7 +668,7 @@ struct AttnSmem {
 // memory). out = bf16(o * sigmoid(gate)).
 __global__ void __launch_bounds__(AT_WARPS * 32) attention_kernel(const bf16* __restrict__ qin, const float* __restrict__ gate, int ldg, int rows,
                                                                   int pos0, const bf16* __restrict__ cache, int ring, int window,
-                                                                  const bf16* __restrict__ kv_step, bf16* __restrict__ out) {
+                                                                  const bf16* __restrict__ kv_step, int group, bf16* __restrict__ out) {
     pdl_launch_dependents();
     pdl_wait();
     extern __shared__ __align__(16) unsigned char at_smem[];
@@ -707,7 +718,7 @@ __global__ void __launch_bounds__(AT_WARPS * 32) attention_kernel(const bf16* __
         }
         __syncthreads();
         if (!active || t < my_first || t > my_last) continue;
-        const int grp = j0 / AT_GROUP;
+        const int grp = j0 / group;
         if (grp != cur_group) {
             if (cur_group >= 0) {
 #pragma unroll
@@ -750,6 +761,452 @@ __global__ void __launch_bounds__(AT_WARPS * 32) attention_kernel(const bf16* __
     }
 }
 
+// ---- decode attention: split over groups ---------------------------------------------------------------------
+
+// The partial of one (row, KV head, group): the 16 heads' running max and sum and unnormalized output.
+struct AttnPart {
+    float m[QPK], l[QPK];
+    float acc[QPK * HD];
+};
+
+constexpr int AD_SLD = AT_TILE + 4;  // FP32 scores per head row in shared memory
+
+struct AttnDecSmem {
+    AttnTile tile[2];
+    float sc[QPK * AD_SLD];
+};
+
+// Grid (gmax, KVH, rows), 4 warps: CTA (gi, g, r) = the gi-th group of row r's keys, KV head g. The same
+// arithmetic as attention_kernel's warp for that row and group: each warp computes the scores of 16 of a tile's
+// 64 keys (all 16 heads), every warp then runs the tile's online softmax on all 64 scores exactly as one warp
+// would, and accumulates P.V for its 32 of the 128 dims. Rows are placed by the RowMap (positions, sequences,
+// caches); keys come from the caches (a decode step writes its keys there first).
+__global__ void __launch_bounds__(AT_WARPS * 32) attn_decode_kernel(const bf16* __restrict__ qin, RowMap map, int window, int group, int gmax,
+                                                                     AttnPart* __restrict__ part) {
+    pdl_launch_dependents();
+    pdl_wait();
+    extern __shared__ __align__(16) unsigned char ad_smem[];
+    AttnDecSmem& sm = *reinterpret_cast<AttnDecSmem*>(ad_smem);
+    const int gi = blockIdx.x, g = blockIdx.y, r = blockIdx.z;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g8 = lane >> 2, t4 = lane & 3;
+    const int pos = row_pos(map, r);
+    const int lo = window > 0 ? max(0, pos - window + 1) : 0;
+    const int grp = lo / group + gi;
+    if (grp > pos / group) return;
+    const int t_first = max(grp * group, lo) / AT_TILE, t_last = min(grp * group + group - 1, pos) / AT_TILE;
+    const bf16* base = map.caches ? reinterpret_cast<const bf16*>(__ldcg(map.caches + (map.rseq ? __ldcg(map.rseq + r) : 0))) : map.cache;
+    auto load = [&](int stg, int t) {
+        const int j0 = t * AT_TILE;
+        for (int i = threadIdx.x; i < AT_TILE * (HD / 8) * 2; i += AT_WARPS * 32) {
+            const int prt = i / (AT_TILE * HD / 8), rem = i % (AT_TILE * HD / 8), kr = rem / (HD / 8), c = (rem % (HD / 8)) * 8;
+            const int j = j0 + kr;
+            const bool ok = j >= lo && j <= pos;
+            const bf16* slot = base + (size_t)(map.ring ? (ok ? j : 0) % map.ring : (ok ? j : 0)) * KV_ROW;
+            cp_async16((prt ? sm.tile[stg].v : sm.tile[stg].k) + kr * AT_KLD + c, slot + (prt ? KVH * HD : 0) + g * HD + c, ok);
+        }
+    };
+    uint32_t qa[HD / 16][4];
+    {
+        const uint32_t* qb = reinterpret_cast<const uint32_t*>(qin + (size_t)r * QW + (size_t)g * QPK * HD);
+#pragma unroll
+        for (int kk = 0; kk < HD / 16; ++kk) {
+            const int c = kk * 16 + t4 * 2;
+            qa[kk][0] = __ldcg(qb + (g8 * HD + c) / 2);
+            qa[kk][1] = __ldcg(qb + ((g8 + 8) * HD + c) / 2);
+            qa[kk][2] = __ldcg(qb + (g8 * HD + c + 8) / 2);
+            qa[kk][3] = __ldcg(qb + ((g8 + 8) * HD + c + 8) / 2);
+        }
+    }
+    float m[2] = {-INFINITY, -INFINITY}, l[2] = {0.0f, 0.0f};
+    float acc[4][4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) acc[i][0] = acc[i][1] = acc[i][2] = acc[i][3] = 0.0f;
+    load(0, t_first);
+    cp_async_commit();
+    for (int t = t_first; t <= t_last; ++t) {
+        const int stg = (t - t_first) & 1;
+        if (t < t_last) load(stg ^ 1, t + 1);
+        cp_async_commit();
+        cp_async_wait<1>();
+        __syncthreads();
+        const AttnTile& tl = sm.tile[stg];
+        const int j0 = t * AT_TILE;
+        // Scores of keys nt * 8 .. + 8 for nt = 2 warp, 2 warp + 1.
+#pragma unroll
+        for (int q = 0; q < 2; ++q) {
+            const int nt = 2 * warp + q;
+            float sc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+            for (int kk = 0; kk < HD / 16; ++kk) {
+                const bf16* kp = &tl.k[(nt * 8 + g8) * AT_KLD + kk * 16 + t4 * 2];
+                const uint32_t b[2] = {*reinterpret_cast<const uint32_t*>(kp), *reinterpret_cast<const uint32_t*>(kp + 8)};
+                mma_bf16(sc, qa[kk], b);
+            }
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                const int j = j0 + nt * 8 + t4 * 2 + (c & 1);
+                sm.sc[(g8 + 8 * (c >> 1)) * AD_SLD + nt * 8 + t4 * 2 + (c & 1)] = j >= lo && j <= pos ? __fmul_rn(sc[c], SCORE_C) : -INFINITY;
+            }
+        }
+        __syncthreads();
+        // The tile's online softmax as attn_tile computes it, in every warp.
+        float sc[AT_TILE / 8][4];
+#pragma unroll
+        for (int nt = 0; nt < AT_TILE / 8; ++nt)
+#pragma unroll
+            for (int c = 0; c < 4; ++c) sc[nt][c] = sm.sc[(g8 + 8 * (c >> 1)) * AD_SLD + nt * 8 + t4 * 2 + (c & 1)];
+        float mx[2] = {-INFINITY, -INFINITY};
+#pragma unroll
+        for (int nt = 0; nt < AT_TILE / 8; ++nt)
+#pragma unroll
+            for (int c = 0; c < 4; ++c) mx[c >> 1] = fmaxf(mx[c >> 1], sc[nt][c]);
+        float alpha[2], mn[2];
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            mx[h] = fmaxf(mx[h], __shfl_xor_sync(0xffffffff, mx[h], 1));
+            mx[h] = fmaxf(mx[h], __shfl_xor_sync(0xffffffff, mx[h], 2));
+            mn[h] = fmaxf(m[h], mx[h]);
+            alpha[h] = exp2f(__fsub_rn(m[h], mn[h]));
+            m[h] = mn[h];
+        }
+        float sum[2] = {0.0f, 0.0f};
+        uint32_t pa[AT_TILE / 16][4];
+#pragma unroll
+        for (int nt = 0; nt < AT_TILE / 8; ++nt) {
+            float pv[4];
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                const float p = exp2f(__fsub_rn(sc[nt][c], mn[c >> 1]));
+                sum[c >> 1] = __fadd_rn(sum[c >> 1], p);
+                pv[c] = p;
+            }
+            pa[nt >> 1][(nt & 1) * 2] = pack_bf16(pv[0], pv[1]);
+            pa[nt >> 1][(nt & 1) * 2 + 1] = pack_bf16(pv[2], pv[3]);
+        }
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            sum[h] = __fadd_rn(sum[h], __shfl_xor_sync(0xffffffff, sum[h], 1));
+            sum[h] = __fadd_rn(sum[h], __shfl_xor_sync(0xffffffff, sum[h], 2));
+            l[h] = __fadd_rn(__fmul_rn(l[h], alpha[h]), sum[h]);
+        }
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            acc[i][0] = __fmul_rn(acc[i][0], alpha[0]);
+            acc[i][1] = __fmul_rn(acc[i][1], alpha[0]);
+            acc[i][2] = __fmul_rn(acc[i][2], alpha[1]);
+            acc[i][3] = __fmul_rn(acc[i][3], alpha[1]);
+        }
+#pragma unroll
+        for (int i = 0; i < 4; i += 2) {
+            const int dn = 4 * warp + i;
+#pragma unroll
+            for (int kk = 0; kk < AT_TILE / 16; ++kk) {
+                uint32_t b[4];
+                const int mm = lane >> 3;
+                ldmatrix_x4_trans(b, &tl.v[(kk * 16 + (mm & 1) * 8 + (lane & 7)) * AT_KLD + (dn + (mm >> 1)) * 8]);
+                mma_bf16(acc[i], pa[kk], b);
+                mma_bf16(acc[i + 1], pa[kk], b + 2);
+            }
+        }
+        __syncthreads();  // the next iteration reloads this stage and rewrites the scores
+    }
+    AttnPart& out = part[((size_t)r * KVH + g) * gmax + gi];
+    if (warp == 0 && t4 == 0) {
+        out.m[g8] = m[0], out.m[g8 + 8] = m[1];
+        out.l[g8] = l[0], out.l[g8 + 8] = l[1];
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int dn = 4 * warp + i;
+#pragma unroll
+        for (int c = 0; c < 4; ++c) out.acc[(g8 + 8 * (c >> 1)) * HD + dn * 8 + t4 * 2 + (c & 1)] = acc[i][c];
+    }
+}
+
+// Grid (rows, KVH), 256 threads (8 values of the 16 x 128 each): folds row r's group partials in order as
+// attention_kernel does and writes out = bf16(o / l * sigmoid(gate)).
+__global__ void __launch_bounds__(256) attn_combine_kernel(const AttnPart* __restrict__ part, RowMap map, int window, int group, int gmax,
+                                                            const float* __restrict__ gate, int ldg, bf16* __restrict__ out) {
+    pdl_launch_dependents();
+    pdl_wait();
+    const int r = blockIdx.x, g = blockIdx.y;
+    const int pos = row_pos(map, r);
+    const int lo = window > 0 ? max(0, pos - window + 1) : 0;
+    const int n = pos / group - lo / group + 1;
+    const AttnPart* p = part + ((size_t)r * KVH + g) * gmax;
+    const float* grow = gate + (size_t)r * ldg;
+    for (int e = threadIdx.x; e < QPK * HD; e += blockDim.x) {
+        const int hh = e / HD;
+        float mt = __ldcg(&p[0].m[hh]), lt = __ldcg(&p[0].l[hh]), at = __ldcg(&p[0].acc[e]);
+        for (int i = 1; i < n; ++i) {
+            float a, b;
+            fold_ml(mt, lt, __ldcg(&p[i].m[hh]), __ldcg(&p[i].l[hh]), a, b);
+            at = fold_acc(at, __ldcg(&p[i].acc[e]), a, b);
+        }
+        const int head = g * QPK + hh, d = e % HD;
+        const float gv = grow[head * HD + d];
+        const float sg = __frcp_rn(__fadd_rn(1.0f, expf(-gv)));
+        out[(size_t)r * QW + head * HD + d] = f2bf(__fmul_rn(__fdiv_rn(at, lt), sg));
+    }
+}
+
+// ---- W4A16 GEMV (up to 16 rows) ----------------------------------------------------------------------------------
+
+// Y [M, N] = (A [M, K] BF16 . W^T) * ws2 for M <= MR rows, with the same MMA chain per output as w4a16_kernel (k16
+// steps in order from zero, then times ws2): bitwise the same results. CTA: WARPS warps, warp w the columns
+// n0 + 8 NJ w .. + 8 NJ; k-chunks of 256 staged by cp.async (A rows, the columns' codes and scales), STAGES deep.
+// The weights of the first stages are requested before the PDL wait (they are never written). Codes decode in
+// registers: byte -> two E2M1 values (BF16 pair, table), times the block scale (BF16, exact).
+constexpr int GV_KC = 256;
+constexpr int GV_WLD = GV_KC / 2 + 16;  // code bytes per column in shared memory (8 columns' 16-byte reads: distinct banks)
+constexpr int GV_ALD = GV_KC + 8;       // BF16 per A row
+
+template <int MR, int COLS, int STAGES>
+struct GvSmem {
+    struct Stage {
+        __align__(16) bf16 a[MR * GV_ALD];
+        __align__(16) uint8_t w[COLS * GV_WLD];
+        __align__(16) uint8_t s[COLS * 16];
+    } st[STAGES];
+    uint32_t lut[256];   // byte -> BF16 pair (low nibble, high nibble)
+    uint32_t slut[256];  // E4M3 -> BF16 pair (v, v)
+};
+
+SQ_DEVICE uint32_t bf2_bits(float lo, float hi) {
+    const __nv_bfloat162 v = __halves2bfloat162(f2bf(lo), f2bf(hi));
+    return *reinterpret_cast<const uint32_t*>(&v);
+}
+
+SQ_DEVICE uint32_t hmul2_bits(uint32_t a, uint32_t b) {
+    const __nv_bfloat162 r = __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&a), *reinterpret_cast<const __nv_bfloat162*>(&b));
+    return *reinterpret_cast<const uint32_t*>(&r);
+}
+
+template <int MR, int NJ, int WARPS, int STAGES>
+__global__ void __launch_bounds__(WARPS * 32) w4a16_gemv_kernel(const bf16* __restrict__ A, int lda, const uint8_t* __restrict__ W,
+                                                              const uint8_t* __restrict__ Ws, float ws2, float* __restrict__ Y, int ldy, int M, int N,
+                                                              int K) {
+    pdl_launch_dependents();
+    constexpr int COLS = WARPS * NJ * 8, THREADS = WARPS * 32;
+    using Sm = GvSmem<MR, COLS, STAGES>;
+    extern __shared__ __align__(16) uint8_t gv_smem[];
+    Sm& sm = *reinterpret_cast<Sm*>(gv_smem);
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g8 = lane >> 2, t4 = lane & 3;
+    const int n0 = blockIdx.x * COLS;
+    const int kc_n = K / GV_KC, KB = K / 2, KS = K / 16;
+    for (int i = tid; i < 256; i += THREADS) {
+        sm.lut[i] = bf2_bits(e2m1_value(i & 15), e2m1_value(i >> 4));
+        const float v = e4m3f((uint8_t)i);
+        sm.slut[i] = bf2_bits(v, v);
+    }
+    // A rows >= M stay zero in every stage.
+    for (int i = tid; i < STAGES * (MR - M) * (GV_ALD / 8); i += THREADS) {
+        const int stg = i / ((MR - M) * (GV_ALD / 8)), rem = i % ((MR - M) * (GV_ALD / 8));
+        *reinterpret_cast<uint4*>(&sm.st[stg].a[(M + rem / (GV_ALD / 8)) * GV_ALD + (rem % (GV_ALD / 8)) * 8]) = make_uint4(0, 0, 0, 0);
+    }
+    auto load_w = [&](int stg, int kc) {
+        auto& g = sm.st[stg];
+        for (int i = tid; i < COLS * 9; i += THREADS) {
+            const int c = i / 9, q = i % 9;
+            const bool ok = n0 + c < N;
+            const size_t row = (size_t)(ok ? n0 + c : 0);
+            if (q < 8)
+                cp_async16(&g.w[c * GV_WLD + q * 16], W + row * KB + kc * (GV_KC / 2) + q * 16, ok);
+            else
+                cp_async16(&g.s[c * 16], Ws + row * KS + kc * (GV_KC / 16), ok);
+        }
+    };
+    auto load_a = [&](int stg, int kc) {
+        auto& g = sm.st[stg];
+        for (int i = tid; i < M * (GV_KC / 8); i += THREADS) {
+            const int r = i / (GV_KC / 8), c = i % (GV_KC / 8);
+            cp_async16(&g.a[r * GV_ALD + c * 8], A + (size_t)r * lda + kc * GV_KC + c * 8, true);
+        }
+    };
+#pragma unroll
+    for (int stg = 0; stg < STAGES - 1; ++stg)
+        if (stg < kc_n) load_w(stg, stg);
+    pdl_wait();
+#pragma unroll
+    for (int stg = 0; stg < STAGES - 1; ++stg) {
+        if (stg < kc_n) load_a(stg, stg);
+        cp_async_commit();
+    }
+    float acc[NJ][4];
+#pragma unroll
+    for (int j = 0; j < NJ; ++j) acc[j][0] = acc[j][1] = acc[j][2] = acc[j][3] = 0.0f;
+    for (int kc = 0; kc < kc_n; ++kc) {
+        cp_async_wait<STAGES - 2>();
+        __syncthreads();
+        const int next = kc + STAGES - 1;
+        if (next < kc_n) {
+            load_w(next % STAGES, next);
+            load_a(next % STAGES, next);
+        }
+        cp_async_commit();
+        const auto& g = sm.st[kc % STAGES];
+        uint4 sv[NJ];
+#pragma unroll
+        for (int j = 0; j < NJ; ++j) sv[j] = *reinterpret_cast<const uint4*>(&g.s[(warp * NJ * 8 + j * 8 + g8) * 16]);
+#pragma unroll
+        for (int s2 = 0; s2 < GV_KC / 32; ++s2) {
+            uint4 wv[NJ];
+#pragma unroll
+            for (int j = 0; j < NJ; ++j) wv[j] = *reinterpret_cast<const uint4*>(&g.w[(warp * NJ * 8 + j * 8 + g8) * GV_WLD + s2 * 16]);
+#pragma unroll
+            for (int hf = 0; hf < 2; ++hf) {
+                const int ks = 2 * s2 + hf;
+                uint32_t a[4];
+                if constexpr (MR == 16) {
+                    ldmatrix_x4(a, &g.a[(lane & 15) * GV_ALD + ks * 16 + (lane >> 4) * 8]);
+                } else {
+                    uint32_t a2[2];
+                    ldmatrix_x2(a2, &g.a[(lane & 7) * GV_ALD + ks * 16 + ((lane >> 3) & 1) * 8]);
+                    a[0] = a2[0], a[1] = 0, a[2] = a2[1], a[3] = 0;
+                }
+#pragma unroll
+                for (int j = 0; j < NJ; ++j) {
+                    const uint32_t sw = (&sv[j].x)[ks >> 2];
+                    const uint32_t sc = sm.slut[(sw >> (8 * (ks & 3))) & 255];
+                    const uint32_t w0 = hf ? wv[j].z : wv[j].x, w1 = hf ? wv[j].w : wv[j].y;
+                    uint32_t b[2];
+                    b[0] = hmul2_bits(sm.lut[(w0 >> (8 * t4)) & 255], sc);
+                    b[1] = hmul2_bits(sm.lut[(w1 >> (8 * t4)) & 255], sc);
+                    mma_bf16(acc[j], a, b);
+                }
+            }
+        }
+    }
+    cp_async_wait<0>();
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+        const int r = g8 + h * 8;
+        if (r >= M) continue;
+#pragma unroll
+        for (int j = 0; j < NJ; ++j) {
+            const int n = n0 + warp * NJ * 8 + j * 8 + 2 * t4;
+            if (n < N) *reinterpret_cast<float2*>(Y + (size_t)r * ldy + n) = make_float2(__fmul_rn(acc[j][2 * h], ws2), __fmul_rn(acc[j][2 * h + 1], ws2));
+        }
+    }
+}
+
+// ---- W4A4 GEMV (up to 16 rows) ----------------------------------------------------------------------------------
+
+// Y [M, N] = (A codes, scales) . (W codes, scales)^T * (alpha[row] * ws2) for M <= 16, the same k64 MMA chain per
+// output as w4a4_kernel: bitwise the same results. CTA: WARPS warps of NJ n8-tiles (NJ even); k-chunks of 256 values
+// (128 code bytes per row, 16-byte chunk c of row r at c ^ (r & 7)) staged by cp.async, STAGES deep; the weights of
+// the first stages are requested before the PDL wait.
+constexpr int G4_KC = 256, G4_RB = G4_KC / 2;
+
+SQ_DEVICE int swz8(int r, int c) { return r * G4_RB + ((c ^ (r & 7)) << 4); }
+
+template <int COLS, int STAGES>
+struct G4Smem {
+    struct Stage {
+        __align__(16) uint8_t a[16 * G4_RB];
+        __align__(16) uint8_t as[16 * 16];
+        __align__(16) uint8_t b[COLS * G4_RB];
+        __align__(16) uint8_t bs[COLS * 16];
+    } st[STAGES];
+};
+
+template <int NJ, int WARPS, int STAGES>
+__global__ void __launch_bounds__(WARPS * 32) w4a4_gemv_kernel(const uint8_t* __restrict__ A, const uint8_t* __restrict__ As,
+                                                             const float* __restrict__ alpha, const uint8_t* __restrict__ W,
+                                                             const uint8_t* __restrict__ Ws, float ws2, float* __restrict__ Y, int ldy, int M, int N,
+                                                             int K) {
+    pdl_launch_dependents();
+    static_assert(NJ % 2 == 0, "n8 tiles in pairs");
+    constexpr int COLS = WARPS * NJ * 8, THREADS = WARPS * 32;
+    using Sm = G4Smem<COLS, STAGES>;
+    extern __shared__ __align__(16) uint8_t g4_smem[];
+    Sm& sm = *reinterpret_cast<Sm*>(g4_smem);
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int n0 = blockIdx.x * COLS;
+    const int kc_n = K / G4_KC, KB = K / 2, KS = K / 16;
+    for (int i = tid; i < STAGES * (16 - M) * 9; i += THREADS) {
+        const int stg = i / ((16 - M) * 9), rem = i % ((16 - M) * 9), r = M + rem / 9, c = rem % 9;
+        uint8_t* d = c < 8 ? &sm.st[stg].a[r * G4_RB + c * 16] : &sm.st[stg].as[r * 16];
+        *reinterpret_cast<uint4*>(d) = make_uint4(0, 0, 0, 0);
+    }
+    auto load_w = [&](int stg, int kc) {
+        auto& g = sm.st[stg];
+        for (int i = tid; i < COLS * 9; i += THREADS) {
+            const int c = i / 9, q = i % 9;
+            const bool ok = n0 + c < N;
+            const size_t row = (size_t)(ok ? n0 + c : 0);
+            if (q < 8)
+                cp_async16(&g.b[swz8(c, q)], W + row * KB + kc * G4_RB + q * 16, ok);
+            else
+                cp_async16(&g.bs[c * 16], Ws + row * KS + kc * (G4_KC / 16), ok);
+        }
+    };
+    auto load_a = [&](int stg, int kc) {
+        auto& g = sm.st[stg];
+        for (int i = tid; i < M * 9; i += THREADS) {
+            const int r = i / 9, q = i % 9;
+            if (q < 8)
+                cp_async16(&g.a[swz8(r, q)], A + (size_t)r * KB + kc * G4_RB + q * 16, true);
+            else
+                cp_async16(&g.as[r * 16], As + (size_t)r * KS + kc * (G4_KC / 16), true);
+        }
+    };
+#pragma unroll
+    for (int stg = 0; stg < STAGES - 1; ++stg)
+        if (stg < kc_n) load_w(stg, stg);
+    pdl_wait();
+#pragma unroll
+    for (int stg = 0; stg < STAGES - 1; ++stg) {
+        if (stg < kc_n) load_a(stg, stg);
+        cp_async_commit();
+    }
+    float acc[NJ][4];
+#pragma unroll
+    for (int j = 0; j < NJ; ++j) acc[j][0] = acc[j][1] = acc[j][2] = acc[j][3] = 0.0f;
+    const int ta = lane / 4 + (lane % 2) * 8, tb = lane / 4;
+    for (int kc = 0; kc < kc_n; ++kc) {
+        cp_async_wait<STAGES - 2>();
+        __syncthreads();
+        const int next = kc + STAGES - 1;
+        if (next < kc_n) {
+            load_w(next % STAGES, next);
+            load_a(next % STAGES, next);
+        }
+        cp_async_commit();
+        const auto& g = sm.st[kc % STAGES];
+#pragma unroll
+        for (int s = 0; s < G4_KC / 64; ++s) {
+            uint32_t a[4], b[NJ][2], sb[NJ];
+            ldmatrix_x4(a, &g.a[swz8(lane & 15, s * 2 + (lane >> 4))]);
+            const uint32_t sa = *reinterpret_cast<const uint32_t*>(&g.as[ta * 16 + s * 4]);
+#pragma unroll
+            for (int j = 0; j < NJ; j += 2) {
+                uint32_t r4[4];
+                const int r = warp * NJ * 8 + j * 8 + (lane & 7) + ((lane >> 4) << 3);
+                ldmatrix_x4(r4, &g.b[swz8(r, s * 2 + ((lane >> 3) & 1))]);
+                b[j][0] = r4[0], b[j][1] = r4[1], b[j + 1][0] = r4[2], b[j + 1][1] = r4[3];
+            }
+#pragma unroll
+            for (int j = 0; j < NJ; ++j) sb[j] = *reinterpret_cast<const uint32_t*>(&g.bs[(warp * NJ * 8 + j * 8 + tb) * 16 + s * 4]);
+#pragma unroll
+            for (int j = 0; j < NJ; ++j) mma_fp4(acc[j], a, b[j], sa, sb[j]);
+        }
+    }
+    cp_async_wait<0>();
+    const int g8 = lane >> 2, t4 = lane & 3;
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+        const int r = g8 + h * 8;
+        if (r >= M) continue;
+        const float sc = __fmul_rn(__ldcg(alpha + r), ws2);
+#pragma unroll
+        for (int j = 0; j < NJ; ++j) {
+            const int n = n0 + warp * NJ * 8 + j * 8 + 2 * t4;
+            if (n < N) *reinterpret_cast<float2*>(Y + (size_t)r * ldy + n) = make_float2(__fmul_rn(acc[j][2 * h], sc), __fmul_rn(acc[j][2 * h + 1], sc));
+        }
+    }
+}
+
 template <typename K>
 cudaError_t smem_opt_in(K kernel, size_t bytes) {
     return cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)bytes);
@@ -780,10 +1237,23 @@ cudaError_t quench6k_muse_norm_add(float* h, const float* y, int ldy, int rows, 
 
 // Tile configuration: 0 automatic (by M), 1 small (16 rows), 2 large (128 rows). Every configuration gives the same
 // bits; the choice is for speed (and for tests of that sameness).
+cudaError_t quench6k_muse_w4a16_gemv(const void* a, int lda, const void* w, const void* ws, float ws2, float* y, int ldy, int m, int n, int k, int cfg,
+                                     cudaStream_t st);
+
+// QUENCH6K_MUSE_GEMV=0: steps of up to 16 rows on the 16-row tile GEMMs instead of the GEMV kernels (the same bits).
+static bool muse_gemv_on() {
+    static const bool on = [] {
+        const char* e = getenv("QUENCH6K_MUSE_GEMV");
+        return !(e && e[0] == '0');
+    }();
+    return on;
+}
+
 cudaError_t quench6k_muse_w4a16(const void* a, int lda, const void* w, const void* ws, float ws2, float* y, int ldy, int m, int n, int k, int cfg,
                                 cudaStream_t st) {
     if (m == 0) return cudaSuccess;
     if (k % W16_BK || lda % 8 || ldy % 2) return cudaErrorInvalidValue;
+    if (cfg == 0 && m <= 16 && k % GV_KC == 0 && muse_gemv_on()) return quench6k_muse_w4a16_gemv(a, lda, w, ws, ws2, y, ldy, m, n, k, 0, st);
     if (cfg == 0) cfg = m <= 32 ? 1 : 2;
     if (cfg == 1) {
         constexpr int BM = 16, BN = 64, WM = 1, WN = 4, S = 4;
@@ -818,10 +1288,14 @@ cudaError_t quench6k_muse_quantize(const float* x, int ldx, int rows, int k, flo
     SQ_RETURN_LAUNCH();
 }
 
+cudaError_t quench6k_muse_w4a4_gemv(const void* a, const void* as, const float* alpha, const void* w, const void* ws, float ws2, float* y, int ldy, int m,
+                                    int n, int k, int cfg, cudaStream_t st);
+
 cudaError_t quench6k_muse_w4a4(const void* a, const void* as, const float* alpha, const void* w, const void* ws, float ws2, float* y, int ldy, int m,
                                int n, int k, int cfg, cudaStream_t st) {
     if (m == 0) return cudaSuccess;
     if (k % W4_BK || ldy % 2) return cudaErrorInvalidValue;
+    if (cfg == 0 && m <= 16 && k % G4_KC == 0 && muse_gemv_on()) return quench6k_muse_w4a4_gemv(a, as, alpha, w, ws, ws2, y, ldy, m, n, k, 0, st);
     if (cfg == 0) cfg = m <= 32 ? 1 : 2;
     if (cfg == 1) {
         constexpr int BM = 16, BN = 64, WM = 1, WN = 4, S = 4;
@@ -895,7 +1369,96 @@ cudaError_t quench6k_muse_attention(const void* q, const float* gate, int ldg, i
         once = true;
     }
     SQ_CHECK_LAUNCH(sq_launch(attention_kernel, dim3((rows + AT_WARPS - 1) / AT_WARPS, KVH), AT_WARPS * 32, sizeof(AttnSmem), st, (const bf16*)q,
-                              gate, ldg, rows, pos0, (const bf16*)cache, ring, window, (const bf16*)kv_step, (bf16*)out));
+                              gate, ldg, rows, pos0, (const bf16*)cache, ring, window, (const bf16*)kv_step, at_group(window), (bf16*)out));
+    SQ_RETURN_LAUNCH();
+}
+
+// Bytes of the decode attention's partials for `rows` rows of up to `gmax` groups.
+size_t quench6k_muse_attn_part_bytes(int rows, int gmax) { return (size_t)rows * KVH * gmax * sizeof(AttnPart); }
+
+// Groups of a row's keys at most (window > 0: the window's; else for positions up to max_pos).
+int quench6k_muse_attn_groups(int window, int max_pos) {
+    const int group = at_group(window);
+    if (window > 0) return (window - 1 + group - 1) / group + 1;
+    return max_pos / group + 1;
+}
+
+cudaError_t quench6k_muse_attn_decode(const void* q, const float* gate, int ldg, int rows, const int* rpos, const int* rseq, const unsigned long long* caches,
+                                      int ring, int window, int gmax, void* part, void* out, cudaStream_t st) {
+    if (rows == 0) return cudaSuccess;
+    static bool once = false;
+    if (!once) {
+        SQ_CHECK_LAUNCH(smem_opt_in(attn_decode_kernel, sizeof(AttnDecSmem)));
+        once = true;
+    }
+    const RowMap map{0, rpos, rseq, caches, nullptr, ring, nullptr};
+    const int group = at_group(window);
+    SQ_CHECK_LAUNCH(sq_launch(attn_decode_kernel, dim3(gmax, KVH, rows), AT_WARPS * 32, sizeof(AttnDecSmem), st, (const bf16*)q, map, window, group, gmax,
+                              (AttnPart*)part));
+    SQ_CHECK_LAUNCH(sq_launch(attn_combine_kernel, dim3(rows, KVH), 256, 0, st, (const AttnPart*)part, map, window, group, gmax, gate, ldg, (bf16*)out));
+    SQ_RETURN_LAUNCH();
+}
+
+// W4A16 for up to 16 rows (the GEMV kernels; the same bits as quench6k_muse_w4a16). cfg: 0 automatic, else a
+// variant number for benches.
+cudaError_t quench6k_muse_w4a16_gemv(const void* a, int lda, const void* w, const void* ws, float ws2, float* y, int ldy, int m, int n, int k, int cfg,
+                                     cudaStream_t st) {
+    if (m == 0) return cudaSuccess;
+    if (m > 16 || k % GV_KC || lda % 8 || ldy % 2) return cudaErrorInvalidValue;
+#define GV_LAUNCH(MR, NJ, WARPS, STAGES)                                                                                                  \
+    do {                                                                                                                                  \
+        auto kern = w4a16_gemv_kernel<MR, NJ, WARPS, STAGES>;                                                                             \
+        const size_t smem = sizeof(GvSmem<MR, WARPS * NJ * 8, STAGES>);                                                                   \
+        static bool once = false;                                                                                                         \
+        if (!once) {                                                                                                                      \
+            SQ_CHECK_LAUNCH(smem_opt_in(kern, smem));                                                                                     \
+            once = true;                                                                                                                  \
+        }                                                                                                                                 \
+        constexpr int COLS = WARPS * NJ * 8;                                                                                              \
+        SQ_CHECK_LAUNCH(sq_launch(kern, dim3((n + COLS - 1) / COLS), WARPS * 32, smem, st, (const bf16*)a, lda, (const uint8_t*)w,        \
+                                  (const uint8_t*)ws, ws2, y, ldy, m, n, k));                                                             \
+    } while (0)
+    if (cfg == 0) cfg = m <= 8 ? 1 : 4;
+    switch (cfg) {
+        case 1: GV_LAUNCH(8, 1, 4, 4); break;
+        case 2: GV_LAUNCH(8, 2, 4, 4); break;
+        case 3: GV_LAUNCH(8, 1, 4, 6); break;
+        case 4: GV_LAUNCH(16, 1, 4, 4); break;
+        case 5: GV_LAUNCH(16, 2, 4, 3); break;
+        case 6: GV_LAUNCH(8, 1, 8, 4); break;
+        default: return cudaErrorInvalidValue;
+    }
+#undef GV_LAUNCH
+    SQ_RETURN_LAUNCH();
+}
+
+// W4A4 for up to 16 rows on the GEMV kernels (the same bits as quench6k_muse_w4a4); cfg 0 automatic.
+cudaError_t quench6k_muse_w4a4_gemv(const void* a, const void* as, const float* alpha, const void* w, const void* ws, float ws2, float* y, int ldy, int m,
+                                    int n, int k, int cfg, cudaStream_t st) {
+    if (m == 0) return cudaSuccess;
+    if (m > 16 || k % G4_KC || ldy % 2) return cudaErrorInvalidValue;
+#define G4_LAUNCH(NJ, WARPS, STAGES)                                                                                                         \
+    do {                                                                                                                                     \
+        auto kern = w4a4_gemv_kernel<NJ, WARPS, STAGES>;                                                                                     \
+        const size_t smem = sizeof(G4Smem<WARPS * NJ * 8, STAGES>);                                                                          \
+        static bool once = false;                                                                                                            \
+        if (!once) {                                                                                                                         \
+            SQ_CHECK_LAUNCH(smem_opt_in(kern, smem));                                                                                        \
+            once = true;                                                                                                                     \
+        }                                                                                                                                    \
+        constexpr int COLS = WARPS * NJ * 8;                                                                                                 \
+        SQ_CHECK_LAUNCH(sq_launch(kern, dim3((n + COLS - 1) / COLS), WARPS * 32, smem, st, (const uint8_t*)a, (const uint8_t*)as, alpha,     \
+                                  (const uint8_t*)w, (const uint8_t*)ws, ws2, y, ldy, m, n, k));                                             \
+    } while (0)
+    if (cfg == 0) cfg = 1;
+    switch (cfg) {
+        case 1: G4_LAUNCH(2, 4, 4); break;
+        case 2: G4_LAUNCH(2, 4, 6); break;
+        case 3: G4_LAUNCH(2, 2, 6); break;
+        case 4: G4_LAUNCH(4, 4, 4); break;
+        default: return cudaErrorInvalidValue;
+    }
+#undef G4_LAUNCH
     SQ_RETURN_LAUNCH();
 }
 
