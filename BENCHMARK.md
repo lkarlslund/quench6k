@@ -61,16 +61,22 @@ loading are excluded.
 | 1 | 276.45 | – |
 | 2 | 274.25 | 288.60 |
 | 3 | 272.80 | – |
+| 3 (adaptive) | 288.70 | – |
 <!-- nano:end -->
 
-The quench6k numbers are medians of six runs per setting at `4b05fe4`, with 8,192-token
-prefill chunks and a 0.7 draft confidence threshold. NInfer `3490cb367` has two plain runs
-and one two-draft run, with its thinking-answer reserve set to zero. A dash means unmeasured.
-One draft was fastest here. Acceptance varies with the prompt. The earlier quench6k build
-(`f8ee78f`) measured 183.20 tok/s plain and 273.05 with two drafts on this prompt.
-See the [controlled comparisons](DOCS.md#mistral-5-nano-preview) for the effect of prefetch and draft transfers.
+Each quench6k result is the median of six runs with 8,192-token prefill chunks. The first
+four rows used `4b05fe4` with a 0.7 draft confidence threshold. The adaptive run used `2e1405d`
+with up to three drafts and a 0.98 threshold. The service's single-request policy chooses
+how many proposals to verify using confidence, recent acceptance and measured costs.
+The CLI checks every replay against plain decode. Timings exclude the HTTP server.
 
-The batch panel shows aggregate throughput from one `batch-check` run per size with two
+The adaptive run measured 288.5–288.8 tok/s. NInfer `3490cb367` has two plain runs and
+one two-draft run, with its thinking-answer reserve set to zero. The 0.1 tok/s difference
+between our adaptive median and that single observation is too small to establish a lead.
+A dash means unmeasured. The [controlled comparisons](DOCS.md#mistral-5-nano-preview)
+cover other prompts and the effects of prefetch and draft transfers.
+
+The batch panel shows aggregate throughput from one `batch-check` run per size at `4b05fe4` with two
 drafts. Each larger batch adds different prompts, including a receipt image at eight requests.
 The timer covers generation after the first token of each request. Outputs, state checksums
 and draft counts matched individual runs. The [measurements](bench/mistral5.jsonl)

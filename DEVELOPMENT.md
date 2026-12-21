@@ -140,7 +140,12 @@ chunk size. Include a small chunk such as 3 to exercise verification kernels and
 
 For warm decode timing, set `P` to a prompt file containing comma- or whitespace-separated IDs.
 The first decode captures graphs. The second is timed, excluding prefill and the first output token.
-The command fails if the timed draft runs disagree with plain greedy decoding.
+The command checks warmups and timed runs against plain decoding. It also compares committed
+state checksums across speculative runs after the timer stops. Plain decoding pauses the MTP cache.
+Add `--adaptive` to exercise the service's single-request verification policy, including its timing
+and confidence estimates. Each repetition starts with a fresh policy. The output shows how many
+drafts the head proposed and how many the target verified. The CLI uses its own token picker.
+With `--temperature`, timings include host sampling.
 
 ```sh
 target/release/quench6k mistral5 mtp-check --model "$M" --ids-file "$P" --n 256 \
@@ -148,7 +153,9 @@ target/release/quench6k mistral5 mtp-check --model "$M" --ids-file "$P" --n 256 
 ```
 
 For the published 4K run use `P=bench/mistral5-d4k.ids`, pass `--stop 999999` to run for the full
-256 tokens, and repeat the prompt six times after `--ids-file` in the same process. The batch chart
+256 tokens, and repeat the prompt six times after `--ids-file` in the same process. For the adaptive
+row use `--adaptive --widths 3 --stop-conf 0.98` in place of the width and threshold above.
+The batch chart
 uses `batch-check --mtp 2 --sizes 2,4,8 --n 80` on code, danish, think-max, tool-result,
 vision-receipt and multiturn, then the first 2,017 IDs of the archive prompt and the full prompt.
 

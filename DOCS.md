@@ -317,6 +317,25 @@ stated probabilities multiply to less than `QUENCH6K_M5_STOP_CONF` (default 0.7)
 does not load the layer. Verification steps keep each row's GDP states as records and commit the
 accepted rows, so drafted output is token-identical to plain greedy output.
 
+For single-request throughput, try `QUENCH6K_M5_DRAFTS=3` together with
+`QUENCH6K_M5_STOP_CONF=0.98`. The threshold controls whether the MTP layer proposes another
+token. The scheduler separately uses measured step costs and observed acceptance at each
+confidence level to decide how many proposals to verify. With three drafts and a separate draft
+head it starts at 5.4 ms for a single row and 1 ms per extra row. The [adaptive benchmark](BENCHMARK.md#mistral-5-nano)
+uses the same policy with the CLI token picker. The pending token already produces one prediction,
+so the slot scheduler now limits proposals to one fewer than the remaining output budget.
+
+In four alternating rounds per prompt, three drafts at 0.98 improved overall greedy throughput
+by 3.27% at 600 W compared with the two-draft service settings. This test used prose, think-low,
+tool-call, vision-chart and the 4K archive prompt. A separate 450 W test on nine prompts,
+including the output budget fix, gained 2.38% overall but lost 2.4% on Danish and 1.6% on
+multiturn. The budget fix alone gained 0.21% overall. The two-draft default remains in place.
+These are ratios of total decode times at equal output lengths. Both tests used two baseline runs
+per round, reversed run order on alternate rounds and checked output IDs and committed state.
+The 600 W test used up to 256 tokens for the archive and 104 elsewhere. The 450 W test used up to
+104 tokens throughout. During samples above 400 W the median clocks, temperatures and power
+were 2767 MHz, 83 °C and 552 W at 600 W and 2520 MHz, 75 °C and 450 W at 450 W.
+
 Drafts come from a draft head of their own: the head's rows for the 65536 most frequent token ids (every
 special id, then ids ranked by their frequency in public code, documentation, JSON, English and Danish text
 and generated chat text; `tools/mistral5_draft_vocab.py` writes the list), quantized to MXFP8 at load
@@ -327,6 +346,15 @@ decodes 12-19% faster with it than with drafts from the full head (16% on averag
 fixtures), at about the same acceptance.
 `QUENCH6K_M5_DRAFT_HEAD=full` drafts with the full head (no copy), `bf16` keeps the rows BF16;
 `QUENCH6K_M5_DRAFT_VOCAB` sets the rows (a multiple of 8192 up to 65536, or `all`).
+
+An experimental draft head added 64 recent distinct IDs outside a static tier, taking rows
+from a full MXFP8 copy of the head. At 600 W, with two drafts and a 0.7 threshold, 32,768 static
+rows plus those recent IDs improved aggregate decode throughput by 0.60% over the usual
+65,536. The 40,960 and 49,152 tiers with recent IDs gained 0.37% and 0.43%. These runs used
+code, Danish, think-max, tool-result, vision-receipt, multiturn and the archive prompt, up to 104
+output tokens each. The timing includes updates during decode and excludes the initial prompt
+scan and row setup. The smallest dynamic head slowed code, vision-receipt and multiturn.
+The released engine keeps the static draft head.
 
 Formats and precision: the routed experts stay MXFP4 as stored and run W4A8 (MXFP8 activations with the
 scale rounded up, the fc1 output rounded to BF16 before the clamp, as served); the FP8 projections are

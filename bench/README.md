@@ -32,7 +32,9 @@
   in tokens per second. The chart and table use the median. For batches, `ctx` and `generate`
   are arrays of per-request lengths, and the rate is the aggregate. `generate` includes the
   first token produced during prefill. The reported rate excludes that token. `drafts` is a
-  limit. The `revision` field identifies the measured engine build.
+  limit. With `adaptive` enabled, verification can use fewer drafts than the head proposed.
+  `stop_conf` sets the threshold for proposing another draft. The `revision` field identifies
+  the measured engine build.
 - `mistral5.svg` and the Nano table use only `mistral5.jsonl`. See the [Nano results](../BENCHMARK.md#mistral-5-nano).
 - `results.svg`: rendered from the two Flash-Next files by `crates/benchplot` (see [DEVELOPMENT.md](../DEVELOPMENT.md)).
 
