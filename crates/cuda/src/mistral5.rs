@@ -58,6 +58,7 @@ pub mod ffi {
     use crate::ffi::{Error, Stream};
 
     unsafe extern "C" {
+        pub fn quench6k_m5_prefetch(weights: *const u8, count: c_int, blocks: c_int, sink: *mut u32, st: Stream) -> Error;
         pub fn quench6k_m5_embed(tokens: *const i32, t: c_int, table: *const c_void, s: *mut f32, st: Stream) -> Error;
         pub fn quench6k_m5_read(s: *const f32, t: c_int, fac: *const f32, w: *const f32, eps: f32, out: *mut c_void, out_f: *mut f32, st: Stream) -> Error;
         pub fn quench6k_m5_write(s: *mut f32, t: c_int, ret: *const f32, wr: *const f32, u1: *const f32, u2: *const f32, ldu: c_int, st: Stream) -> Error;
@@ -509,6 +510,17 @@ pub fn skinny(s: &Stream, x: u64, ldx: usize, w: u64, n: usize, k: usize, y: u64
 #[allow(clippy::too_many_arguments)]
 pub fn skinny8(s: &Stream, x: u64, ldx: usize, w: u64, we: u64, cols: usize, k: usize, y: u64, ldy: usize, m: usize, split: bool) -> Result<()> {
     go!("m5_skinny8", ffi::quench6k_m5_skinny8(f(x), n(ldx), b(w), b(we), n(cols), n(k), fm(y), n(ldy), n(m), split as c_int, s.raw()))
+}
+
+const PREFETCH_BLOCKS: usize = 32;
+pub const PREFETCH_BYTES: usize = 16 * 1024 * 1024;
+pub const PREFETCH_SINK_WORDS: usize = PREFETCH_BLOCKS * 128;
+
+/// Warm the first PREFETCH_BYTES of a B12 GDP input projection in L2.
+/// `sink` is private scratch of PREFETCH_SINK_WORDS u32s.
+pub fn prefetch_gdp(s: &Stream, weights: u64, sink: u64) -> Result<()> {
+    debug_assert!(PREFETCH_BYTES <= b12_bytes(G_PROJ, D));
+    go!("m5_prefetch", ffi::quench6k_m5_prefetch(b(weights), n(PREFETCH_BYTES / 16), n(PREFETCH_BLOCKS), sink as *mut u32, s.raw()))
 }
 
 /// B12 storage of BF16 matrices (kernels/b12.cuh): records of 256 values of a row, this many bytes each.

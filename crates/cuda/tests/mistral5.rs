@@ -27,6 +27,23 @@ fn zeroed(bytes: usize) -> DeviceBuffer {
     DeviceBuffer::zeroed(bytes.max(16)).unwrap()
 }
 
+#[test]
+fn gdp_prefetch_prefix() {
+    quench6k_cuda::set_device(0).unwrap();
+    let s = Stream::new().unwrap();
+    let mut rng = Rng(1234);
+    let words: Vec<_> = (0..m5::PREFETCH_BYTES / 4).map(|_| rng.next().to_bits()).collect();
+    let weights = upload(&s, &words);
+    let sink = zeroed(m5::PREFETCH_SINK_WORDS * 4);
+    m5::prefetch_gdp(&s, weights.addr(), sink.addr()).unwrap();
+    let mut expected = vec![0u32; m5::PREFETCH_SINK_WORDS];
+    for (i, chunk) in words.chunks_exact(4).enumerate() {
+        expected[i % m5::PREFETCH_SINK_WORDS] ^= chunk.iter().fold(0, |a, b| a ^ b);
+    }
+    assert_eq!(s.download::<u32>(sink.addr(), expected.len()).unwrap(), expected);
+    assert!(s.download::<u32>(weights.addr(), words.len()).unwrap() == words);
+}
+
 /// One select call (t rows from pos0, row stride ld) checked against a CPU stable sort.
 fn check_select(s: &Stream, scores: &[f32], ld: usize, pos0: usize, t: usize, k: usize, what: &str) {
     let ds = upload(s, scores);

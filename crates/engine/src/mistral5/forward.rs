@@ -556,6 +556,7 @@ pub struct Workspace {
     pub top_idx: u64,
     pub top_val: u64,
     pub argmax_scratch: u64,
+    /// I32 token IDs followed by two FP32 columns for draft confidence.
     pub argmax_out: u64,
     pub dump: Option<std::path::PathBuf>,
     /// Captured small steps by (rows, key-count bucket, state, GDP records).
@@ -565,6 +566,11 @@ pub struct Workspace {
     side: Stream,
     fork: Event,
     join: Event,
+    /// Read-only lookahead into the next GDP block's weights during single-row decode.
+    prefetch: Stream,
+    prefetch_start: Event,
+    prefetch_done: Event,
+    prefetch_sink: u64,
     /// The main path of a step while the routed experts run on `side` ([`on_main`]): a stream of the device's
     /// greatest priority.
     hp: Stream,
@@ -690,12 +696,16 @@ impl Workspace {
             top_idx: alloc(head_rows * TOP_K * 4)?,
             top_val: alloc(head_rows * TOP_K * F32)?,
             argmax_scratch: alloc(k::argmax_scratch(head_rows, vocab))?,
-            argmax_out: alloc(head_rows * 4)?,
+            argmax_out: alloc(head_rows * 3 * 4)?,
             dump: None,
             graphs: Default::default(),
             side: Stream::new()?,
             fork: Event::new()?,
             join: Event::new()?,
+            prefetch: Stream::new()?,
+            prefetch_start: Event::new()?,
+            prefetch_done: Event::new()?,
+            prefetch_sink: alloc(m5::PREFETCH_SINK_WORDS * 4)?,
             hp: Stream::high_priority()?,
             hp_fork: Event::new()?,
             hp_join: Event::new()?,
@@ -1139,7 +1149,7 @@ impl Model {
                 segs.push(Seg { st, row0, t: tj, kmax: st.pos + tj, dpos: ws.bpos + (j * 4) as u64, rec });
                 row0 += tj;
             }
-            self.body(&segs, ws, s, t, false)?;
+            self.body(&segs, ws, s, t, false, false)?;
         }
         for (st, toks) in states.iter_mut().zip(tokens) {
             let p0 = st.pos;
@@ -1517,13 +1527,14 @@ impl Model {
                 }
                 let seg = Seg { st, row0: 0, t, kmax, dpos: ws.tok, rec };
                 // The kernels keep the priority of the stream they were captured on ([`on_main`]).
-                let g = Graph::capture_prio(s, |s| self.body(&[seg], ws, s, t, false))?;
+                let prefetch = t == 1 && overlap() == Overlap::Routed && std::env::var("QUENCH6K_M5_PREFETCH").as_deref() != Ok("0");
+                let g = Graph::capture_prio(s, |s| self.body(&[seg], ws, s, t, false, prefetch))?;
                 graphs.insert(key, g);
             }
             graphs[&key].launch(s)?;
         } else {
             let seg = Seg { st, row0: 0, t, kmax: pos + t, dpos: ws.tok, rec };
-            self.body(&[seg], ws, s, t, images)?;
+            self.body(&[seg], ws, s, t, images, false)?;
         }
         st.pos += t;
         Ok(())
@@ -1532,11 +1543,11 @@ impl Model {
     /// The trunk for `t` rows (tokens at `ws.tok + 4`) of the sequences `segs` (each with its rows, positions and
     /// caches); `images`: splice the image rows [`super::vision::ImageRows::prepare`] uploaded (one sequence).
     /// Enqueues only (capturable).
-    fn body(&self, segs: &[Seg], ws: &Workspace, s: &Stream, t: usize, images: bool) -> Result<()> {
-        on_main(ws, s, |s| self.body_on(segs, ws, s, t, images))
+    fn body(&self, segs: &[Seg], ws: &Workspace, s: &Stream, t: usize, images: bool, prefetch: bool) -> Result<()> {
+        on_main(ws, s, |s| self.body_on(segs, ws, s, t, images, prefetch))
     }
 
-    fn body_on(&self, segs: &[Seg], ws: &Workspace, s: &Stream, t: usize, images: bool) -> Result<()> {
+    fn body_on(&self, segs: &[Seg], ws: &Workspace, s: &Stream, t: usize, images: bool, prefetch: bool) -> Result<()> {
         let cfg = &self.cfg;
         let d = m5::D;
         let eps = cfg.eps;
@@ -1561,6 +1572,18 @@ impl Model {
                 }
                 Ok::<(), anyhow::Error>(())
             })?; }
+            // Start before the routed experts. Waiting until after the mixer leaves too little time.
+            let warming = if prefetch && let Some(Mixer::Gdp(g)) = self.blocks.get(bi + 1).map(|b| &b.mixer)
+                && self.f8.b12.contains_key(&g.proj)
+            {
+                ws.prefetch_start.record(s)?;
+                ws.prefetch.wait(&ws.prefetch_start)?;
+                m5::prefetch_gdp(&ws.prefetch, g.proj, ws.prefetch_sink)?;
+                ws.prefetch_done.record(&ws.prefetch)?;
+                true
+            } else {
+                false
+            };
             // The routed experts read only the shortcut read (made before the mixer): on the side stream from here.
             let early = moe.is_some_and(|m| self.routed_early(m, ws, t));
             if let (true, Some(m)) = (early, moe) {
@@ -1652,6 +1675,9 @@ impl Model {
                         }
                     }
                 }
+            }
+            if warming {
+                s.wait(&ws.prefetch_done)?;
             }
             if let Some(dir) = &ws.dump {
                 dump_streams(s, ws, t, dir, bi)?;
@@ -2010,18 +2036,23 @@ impl Model {
     /// its stated probability: the softmax over those columns.
     fn draft_picks(&self, ws: &Workspace, s: &Stream, rows: usize, width: usize) -> Result<(Vec<i32>, Vec<f32>)> {
         k::argmax(s, ws.logits, rows, width, width, ws.argmax_scratch, ws.argmax_out)?;
-        k::row_lse(s, ws.logits, rows, width, width, ws.argmax_out, ws.lse, ws.target)?;
-        let idx = s.download::<i32>(ws.argmax_out, rows)?;
-        let lse = s.download::<f32>(ws.lse, rows)?;
-        let tgt = s.download::<f32>(ws.target, rows)?;
+        // Pack [ids, logsumexp, target logits] into one download. Each column has
+        // exactly `rows` words, including when a batch uses fewer than head_rows.
+        let lse_out = ws.argmax_out + (rows * F32) as u64;
+        let target_out = lse_out + (rows * F32) as u64;
+        k::row_lse(s, ws.logits, rows, width, width, ws.argmax_out, lse_out, target_out)?;
+        let packed = s.download::<u32>(ws.argmax_out, 3 * rows)?;
+        let (idx, scores) = packed.split_at(rows);
+        let (lse, tgt) = scores.split_at(rows);
         let toks = match self.draft_head() {
             Some(dh) if !dh.ids.is_empty() => {
                 ensure!(width == dh.rows, "draft logits of {width} columns, the draft head has {}", dh.rows);
                 idx.iter().map(|&i| dh.ids[i as usize]).collect()
             }
-            _ => idx,
+            _ => idx.iter().map(|&i| i as i32).collect(),
         };
-        Ok((toks, tgt.iter().zip(&lse).map(|(t, l)| (t - l).exp()).collect()))
+        let conf = tgt.iter().zip(lse).map(|(&t, &l)| (f32::from_bits(t) - f32::from_bits(l)).exp()).collect();
+        Ok((toks, conf))
     }
 
     /// The logits of rows 0 .. rows of `ws.hf` (a batched step's) into `ws.logits` ([`Model::logits_to`]).
@@ -2063,6 +2094,32 @@ mod tests {
         }
     }
 
+    // Compare the packed download against separate results, including ties and
+    // partial batches. An offset based on workspace capacity would mix rows here.
+    fn check_draft_picks(model: &Model, ws: &Workspace, s: &Stream) -> Result<()> {
+        let width = model.draft_width();
+        for rows in [1, 3, ws.head_rows] {
+            let mut logits = vec![-15.0f32; rows * width];
+            for (i, row) in logits.chunks_exact_mut(width).enumerate() {
+                row[i] = i as f32;
+                row[width - 1] = i as f32;
+            }
+            s.upload_to(ws.logits, &logits)?;
+            let (ids, conf) = model.draft_picks(ws, s, rows, width)?;
+            let targets: Vec<_> = (0..rows as i32).collect();
+            s.upload_to(ws.targets, &targets)?;
+            k::row_lse(s, ws.logits, rows, width, width, ws.targets, ws.lse, ws.target)?;
+            let lse = s.download::<f32>(ws.lse, rows)?;
+            let tgt = s.download::<f32>(ws.target, rows)?;
+            for i in 0..rows {
+                let id = model.draft_head().and_then(|dh| dh.ids.get(i)).copied().unwrap_or(i as i32);
+                assert_eq!(ids[i], id);
+                assert_eq!(conf[i].to_bits(), (tgt[i] - lse[i]).exp().to_bits());
+            }
+        }
+        Ok(())
+    }
+
     /// Keep a workspace across slot evictions. Replay one-token graphs through the switch to sparse
     /// attention, comparing the hidden rows and caches with an eager pass on the same tokens.
     #[test]
@@ -2081,6 +2138,7 @@ mod tests {
         }
         let ws = Workspace::new(&model, k, MAX_VERIFY, k + 8)?;
         assert!(graphs_on(&ws) && model.mtp.is_some());
+        check_draft_picks(&model, &ws, &s)?;
         let prefix: Vec<_> = (0..k - 2).map(|i| (1000 + i % 313) as i32).collect();
         let run = |cap, eager| -> Result<_> {
             let mut st = State::growable(&model, cap, true, &s)?;

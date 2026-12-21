@@ -3655,6 +3655,28 @@ __global__ void mxfp4_decode_kernel(const uint8_t* __restrict__ wc, const uint8_
     out[i] = e2m1((k & 1) ? (b >> 4) : (b & 15)) * sc;
 }
 
+// Warm a prefix of the next GDP input projection in L2. Each thread writes a
+// private word so the compiler keeps the loads. Nothing consumes these words.
+__global__ void prefetch_kernel(const uint4* weights, int count, unsigned* sink) {
+    unsigned acc = 0;
+    const int stride = gridDim.x * blockDim.x;
+    const int tid = blockDim.x * blockIdx.x + threadIdx.x;
+    // Issue eight independent loads before checking the loop bound again.
+    int i = tid;
+    for (; i + 7 * stride < count; i += 8 * stride) {
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const uint4 v = __ldcg(weights + i + j * stride);
+            acc ^= v.x ^ v.y ^ v.z ^ v.w;
+        }
+    }
+    for (; i < count; i += stride) {
+        const uint4 v = __ldcg(weights + i);
+        acc ^= v.x ^ v.y ^ v.z ^ v.w;
+    }
+    sink[tid] = acc;
+}
+
 }  // namespace
 
 #define M5_LAUNCH(...) return (__VA_ARGS__)
@@ -3688,6 +3710,12 @@ static cudaError_t attention_launch(const float* proj, int ld, int qcol, const u
 }
 
 extern "C" {
+
+cudaError_t quench6k_m5_prefetch(const uint8_t* weights, int count, int blocks, unsigned* sink, cudaStream_t st) {
+    // Regular stream order on a dedicated stream. The weights are immutable.
+    prefetch_kernel<<<blocks, 128, 0, st>>>(reinterpret_cast<const uint4*>(weights), count, sink);
+    SQ_RETURN_LAUNCH();
+}
 
 cudaError_t quench6k_m5_embed(const int* tokens, int T, const void* table, float* S, cudaStream_t st) {
     if (T == 0) return cudaSuccess;

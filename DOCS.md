@@ -430,6 +430,33 @@ projections after the mixer's into L2 on a third stream was slower (7.23 ms at 4
 recurrence, 7.40 ms beside the mixer's projection): those projections are bound by their instruction stream
 rather than by memory, and the reads take bandwidth from the routed experts.
 
+For a captured single-row step with routed overlap, a third stream reads the first 16 MiB of
+the **next** GDP block's B12 input projection into L2. It starts before the routed experts and
+joins at the block boundary. The kernel issues eight independent reads at a time across 32 blocks.
+Reading the whole projection cost 14% of throughput at 4K. Starting the 16 MiB read after the
+mixer cost 12%. Eager execution, other weight formats and multi-row steps skip this work.
+
+| Power limit | Prompt tokens | Median plain step before → after | Median speedup (p10–p90) |
+|---|---:|---:|---:|
+| 450 W | 43 | 5.142 → 5.070 ms | 1.44% (1.41–1.45%) |
+| 450 W | 4077 | 5.501 → 5.423 ms | 1.45% (1.28–1.55%) |
+| 450 W | 63922 | 5.597 → 5.537 ms | 1.04% (0.95–1.15%) |
+| 600 W | 43 | 5.080 → 5.005 ms | 1.45% (0.99–1.64%) |
+| 600 W | 4077 | 5.440 → 5.350 ms | 1.65% (1.50–1.72%) |
+
+Each round replayed the same prefill with two baseline arms and several prefetch settings,
+reversing the order each round. The comparison uses the mean of the two baseline times per round.
+At 450 W we ran four rounds of 56 steps, at 600 W six rounds of 72. Median differences between
+baseline arms stayed within 0.13%. All token IDs, final logit bits and state checksums matched.
+During samples above 400 W, median clocks, temperatures and board power were 2632 MHz, 65 °C
+and 450 W at the lower limit and 2805 MHz, 58 °C and 471 W at the higher limit.
+
+Draft selection now downloads the token IDs, log-sum-exp values and target logits in one transfer.
+The host still computes confidence from the same FP32 values. At 600 W on the 4077-token prompt,
+median selection time fell from 45.1 to 34.5 µs. With up to two drafts, throughput improved by
+0.28% (p10–p90 of 0.20–0.35%) over ten alternating rounds of 128 output tokens. Draft IDs and
+confidence bits, output IDs, final logits and state checksums matched.
+
 `QUENCH6K_M5_GDP_CHUNKED=1` (experimental) runs the recurrence of long steps by chunks of 16 tokens at
 absolute positions that are multiples of 16: the gated delta rule's chunked form gives each chunk's starting
 state (cumulative log decays in FP64; per chunk, the triangular system solved by forward substitution on the
@@ -1054,6 +1081,7 @@ the inspector's edits.
 | `QUENCH6K_M5_B12=0` | Mistral 5: keep the mixers' projections and the head BF16 instead of B12 (lossless 12-bit; the same results, 1.13 GiB more) |
 | `QUENCH6K_M5_NV=0` | Mistral 5: steps of up to 64 rows run every projection on the skinny GEMM (tensor cores) instead of the narrow GEMV (A/B timing; other rounding) |
 | `QUENCH6K_M5_ACT=bf16`, `QUENCH6K_M5_HEAD=bf16` | Mistral 5: projection inputs (the head's) rounded to BF16 instead of split into hi + lo |
+| `QUENCH6K_M5_PREFETCH=0` | Disable L2 prefetch of the next GDP input projection in Mistral 5 single-row graphs |
 | `QUENCH6K_M5_GRAPHS=0` | Mistral 5: run single-sequence steps and MTP passes eagerly instead of as CUDA graphs |
 | `QUENCH6K_M5_FUSE=0`, `QUENCH6K_M5_OVERLAP=0\|1`, `QUENCH6K_M5_GDP_SEQ=0`, `QUENCH6K_M5_IS_ROWS=0`, `QUENCH6K_M5_SEL_CLUSTER=0` | Mistral 5 A/B timing: separate kernels instead of the fused ones, short steps on one stream (`0`) or with only the shared expert beside the routed experts (`1`), other kernel shapes (the same bits) |
 | `QUENCH6K_M5_PROFILE=1`, `QUENCH6K_M5_KNOCKOUT=OPS`, `QUENCH6K_M5_LOG_PREFILL=1` | Mistral 5 debugging: per-op host timing (synchronizes every op), op groups skipped (timing only: wrong output), the server logs each prefill call |
