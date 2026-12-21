@@ -15,6 +15,7 @@ pub mod inspect;
 pub mod loader;
 pub mod mistral5;
 pub mod model;
+pub mod muse;
 pub mod nemotron;
 pub mod oracle;
 pub mod profile;
