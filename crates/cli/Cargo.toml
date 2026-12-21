@@ -18,6 +18,7 @@ serde_json.workspace = true
 tokenizers = { version = "0.21", default-features = false, features = ["fancy-regex"] }
 minijinja = { version = "2", features = ["json", "loop_controls"] }
 libloading = "0.8"
+libc = "0.2"
 minijinja-contrib = { version = "2", features = ["pycompat"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "net", "signal", "process", "time"] }
 hyper = { version = "1", features = ["client", "http1"] }

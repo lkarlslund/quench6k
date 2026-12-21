@@ -30,6 +30,7 @@ mod hy4;
 mod inkling;
 mod memory;
 mod mistral5;
+mod muse;
 mod nemotron;
 mod slots;
 
@@ -462,6 +463,9 @@ pub fn run(opts: ServeOptions) -> Result<()> {
     // The token a tool-call block starts with (rewinding to it drops the whole block).
     let tool_call_token = if let Some(m) = &chat.m5 {
         Some(m.calls as i32)
+    } else if let Some(m) = &chat.muse {
+        // A tool message starts at its header ([`Chat::tool_call_start`] finds it).
+        Some(m.ids.start)
     } else if chat.inkling {
         // A call's message header precedes its JSON token: no rewinding to the block's start.
         None
@@ -498,10 +502,11 @@ pub fn run(opts: ServeOptions) -> Result<()> {
     let nemotron = quench6k_engine::nemotron::NemotronModel::is_nemotron(&opts.model);
     let mistral5 = chat.m5.is_some();
     let m5_eos = chat.stop_tokens.clone();
+    let muse = chat.muse.is_some();
     // Flint, Hy4-flash, Inkling 2, Nemotron-H and Mistral 5 run in the slot scheduler (serve/slots.rs) over
     // their own engines, without the session's features (steering, adapters, edits, stored contexts; vision
     // only for Mistral 5).
-    let flint = quench6k_engine::flint::FlintModel::is_flint(&opts.model) || hy4 || inkling || nemotron || mistral5;
+    let flint = quench6k_engine::flint::FlintModel::is_flint(&opts.model) || hy4 || inkling || nemotron || mistral5 || muse;
     anyhow::ensure!(
         !(flint && steering),
         "steering packs are not supported for this model"
@@ -510,6 +515,7 @@ pub fn run(opts: ServeOptions) -> Result<()> {
         !(flint && steer.adapter.is_some()),
         "adapters are not supported for this model"
     );
+    // Muse Glimmer: text only so far (image parts are refused: serve/muse.rs).
     let vision = opts.vision && (!flint || mistral5);
     let metrics = Arc::new(Metrics::new(slots));
     let settings_dir = memory::settings_dir(opts.stats_dir.as_ref());
@@ -575,6 +581,8 @@ pub fn run(opts: ServeOptions) -> Result<()> {
                     drop(stream);
                     exit
                 })
+            } else if muse {
+                Err(anyhow::anyhow!("Muse Glimmer: the serving engine is not wired yet"))
             } else if nemotron {
                 weights(|| crate::nemotron::load(&model_dir)).and_then(|(model, stream)| {
                     let engine = nemotron::Engine::new(&model, &stream);
@@ -1633,6 +1641,14 @@ fn render_chat(
             .map_err(|e| error(StatusCode::BAD_REQUEST, e))?;
         return Ok((ids, images, false));
     }
+    if app.chat.muse.is_some() {
+        // Muse Glimmer: the template over the request as sent; the output opens its own reasoning.
+        let (effort, off) = crate::muse_chat::effort(effort, choice).map_err(|e| error(StatusCode::BAD_REQUEST, e))?;
+        let body = raw.cloned().unwrap_or_else(|| mistral5::py(req));
+        let (ids, images) = tokio::task::block_in_place(|| muse::render(&app.chat, &body, effort, off, app.vision, &fetch_image))
+            .map_err(|e| error(StatusCode::BAD_REQUEST, e))?;
+        return Ok((ids, images, false));
+    }
     // Qwen4's template has its own effort levels (Chat maps the others to them).
     let (enable_thinking, effort) = if app.chat.qwen4 {
         (choice, effort)
@@ -2004,6 +2020,20 @@ fn fetch_image(url: &str) -> Result<Vec<u8>, String> {
     base64::engine::general_purpose::STANDARD.decode(data.trim()).map_err(|e| format!("image base64: {e}"))
 }
 
+/// [`parse_output`], or Muse Glimmer's ([`crate::muse_chat::parse_output`]: several reasoning blocks).
+fn parse_reply(app: &App, text: &str, thinking: bool, tools: Option<&Value>) -> (Option<String>, String, Vec<Value>) {
+    if app.chat.muse.is_none() {
+        return parse_output(text, thinking, tools);
+    }
+    let (reasoning, content, calls) = crate::muse_chat::parse_output(text, tools);
+    let calls = calls
+        .into_iter()
+        .enumerate()
+        .map(|(i, f)| json!({"id": format!("call_{}_{i}", unique_id()), "type": "function", "function": f}))
+        .collect();
+    (reasoning, content, calls)
+}
+
 fn parse_output(
     text: &str,
     thinking: bool,
@@ -2159,16 +2189,16 @@ fn finish_reason(finish: Finish, tool_calls: bool) -> &'static str {
     }
 }
 
-/// A request body: its JSON, and for chat formats that render JSON from it (Mistral 5) the same with its
-/// key order kept.
+/// A request body: its JSON, and for chat formats that render JSON from it (Mistral 5, Muse Glimmer) the
+/// same with its key order kept.
 fn parse_body(app: &App, body: &[u8]) -> Result<(Value, Option<crate::mistral5_chat::Json>), ApiError> {
     let req: Value = serde_json::from_slice(body).map_err(|e| error(StatusCode::BAD_REQUEST, format!("invalid JSON: {e}")))?;
-    let raw = match &app.chat.m5 {
-        Some(_) => {
+    let raw = match app.chat.m5.is_some() || app.chat.muse.is_some() {
+        true => {
             let text = std::str::from_utf8(body).map_err(|e| error(StatusCode::BAD_REQUEST, format!("invalid JSON: {e}")))?;
             Some(crate::mistral5_chat::pyjson::parse(text).map_err(|e| error(StatusCode::BAD_REQUEST, format!("invalid JSON: {e:#}")))?)
         }
-        None => None,
+        false => None,
     };
     Ok((req, raw))
 }
@@ -2208,7 +2238,7 @@ async fn full_response(app: Arc<App>, p: Prepared, id: String) -> Response {
         Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
     };
     let prompt_tokens = p.ids.len();
-    let (reasoning, content, calls) = parse_output(&seg.text, p.thinking, p.tools.as_ref());
+    let (reasoning, content, calls) = parse_reply(&app, &seg.text, p.thinking, p.tools.as_ref());
     let mut message = json!({"role": "assistant", "content": if content.is_empty() && !calls.is_empty() { Value::Null } else { Value::String(content) }});
     if let Some(r) = reasoning {
         message["reasoning_content"] = Value::String(r);
@@ -2265,6 +2295,11 @@ struct Segmenter {
     content_started: bool,
     stopped: bool,
     tool_bytes: usize,
+    /// Muse Glimmer's output: reasoning blocks and content alternate (see [`Segmenter::feed_muse`]).
+    muse: bool,
+    /// Muse: reasoning blocks opened, and the content streamed.
+    blocks: usize,
+    content_shown: String,
 }
 
 impl Segmenter {
@@ -2277,7 +2312,74 @@ impl Segmenter {
             content_started: false,
             stopped: false,
             tool_bytes: 0,
+            muse: false,
+            blocks: 0,
+            content_shown: String::new(),
         }
+    }
+
+    /// Muse Glimmer: `<think>..</think>` blocks (one per reasoning message; a second one streams after a
+    /// newline, as the final reasoning joins them) and content in any order, as written; text from the
+    /// first `<tool_call>` on is held back for the final tool calls (the content of later messages comes
+    /// with them, see [`Segmenter::tail`]). The tags come whole (the output's control tokens become them).
+    fn feed_muse(&mut self, out: &mut Vec<Seg>) {
+        let mut sent = self.sent;
+        loop {
+            let rest = &self.text[sent..];
+            if self.in_reasoning {
+                let (end, next) = match rest.find("</think>") {
+                    Some(i) => (i, Some(i + "</think>".len())),
+                    None => (rest.len(), None),
+                };
+                if end > 0 {
+                    out.push(Seg::Reasoning(rest[..end].to_string()));
+                }
+                match next {
+                    Some(j) => {
+                        sent += j;
+                        self.in_reasoning = false;
+                        continue;
+                    }
+                    None => {
+                        sent += end;
+                        break;
+                    }
+                }
+            }
+            let think = rest.find("<think>");
+            let call = rest.find("<tool_call>");
+            let stop = match (think, call) {
+                (Some(t), Some(c)) => t.min(c),
+                (Some(t), None) => t,
+                (None, Some(c)) => c,
+                (None, None) => rest.len(),
+            };
+            if stop > 0 {
+                out.push(Seg::Content(rest[..stop].to_string()));
+                self.content_shown.push_str(&rest[..stop]);
+                self.content_started = true;
+            }
+            sent += stop;
+            if call == Some(stop) {
+                let held = self.text.len() - sent;
+                if held != self.tool_bytes {
+                    self.tool_bytes = held;
+                    out.push(Seg::ToolBytes(held));
+                }
+                break;
+            }
+            if think == Some(stop) {
+                sent += "<think>".len();
+                if self.blocks > 0 {
+                    out.push(Seg::Reasoning("\n".into()));
+                }
+                self.blocks += 1;
+                self.in_reasoning = true;
+                continue;
+            }
+            break;
+        }
+        self.sent = sent;
     }
 
     fn feed(&mut self, piece: &str, stops: &[String]) -> Vec<Seg> {
@@ -2288,6 +2390,11 @@ impl Segmenter {
         self.text.push_str(piece);
         if apply_stops(&mut self.text, stops) {
             self.stopped = true;
+        }
+        if self.muse {
+            self.sent = self.sent.min(self.text.len());
+            self.feed_muse(&mut out);
+            return out;
         }
         // A turn the model may open with <think>: hold the start until it is known.
         if !self.thinking && !self.content_started && self.sent == 0 {
@@ -2356,6 +2463,9 @@ impl Segmenter {
 
     /// The content held back until the end (as a possible tag start), given the parsed content.
     fn tail(&self, content: &str) -> Option<String> {
+        if self.muse {
+            return content.strip_prefix(self.content_shown.as_str()).filter(|t| !t.is_empty()).map(str::to_string);
+        }
         if self.in_reasoning {
             return None;
         }
@@ -2427,6 +2537,7 @@ async fn generate(
     mut on_seg: impl FnMut(Seg),
 ) -> Result<(Segmenter, usize, Finish, usize), String> {
     let mut seg = Segmenter::new(p.thinking);
+    seg.muse = app.chat.muse.is_some();
     let mut stream = TextStream::default();
     let (mut total, mut cached_first) = (0usize, None);
     let mut params = p.params.clone();
@@ -2498,7 +2609,7 @@ async fn generate(
             return Ok((seg, total, finish, cached_first.unwrap_or(0)));
         };
         let generated = stream.ids().to_vec();
-        let Some(at) = generated.iter().position(|&t| t == tc) else {
+        let Some(at) = app.chat.tool_call_start(&generated, Some(tc)) else {
             return Ok((seg, total, finish, cached_first.unwrap_or(0)));
         };
         if attempt >= retries || params.max_tokens <= n {
@@ -2527,6 +2638,10 @@ async fn generate(
             .map_err(|e| format!("{e:#}"))?;
         seg.sent = seg.sent.min(seg.text.len());
         seg.stopped = false;
+        if seg.muse {
+            // The rewind point can be inside a reasoning message (a tool header written into it).
+            seg.in_reasoning = seg.text.matches("<think>").count() > seg.text.matches("</think>").count();
+        }
         stream = TextStream::after(&app.chat, prefix).map_err(|e| format!("{e:#}"))?;
         ids = p.ids.iter().chain(prefix).copied().collect();
         params.max_tokens -= at.min(params.max_tokens);
@@ -2576,21 +2691,29 @@ fn validate_calls(body: &str, tools: &Value) -> Result<(), String> {
             .find("</tool_call>")
             .ok_or("unterminated <tool_call>")?;
         let block = &body[b0..b0 + end];
-        let call = parse_tool_call(block, Some(tools)).ok_or("unparsable tool call")?;
+        let calls = if block.contains("<atem:") {
+            // Muse Glimmer: the complete <atem:invoke> blocks of a tool message.
+            let calls: Vec<Value> = crate::muse_chat::parse_atem(block, Some(tools))
+                .into_iter()
+                .map(|(name, args)| json!({"name": name, "arguments": args.dumps()}))
+                .collect();
+            if calls.is_empty() {
+                return Err("unparsable tool call (no complete <atem:invoke>)".into());
+            }
+            calls
+        } else {
+            vec![parse_tool_call(block, Some(tools)).ok_or("unparsable tool call")?]
+        };
         if block.contains("<function=") && !block.contains("</function>") {
             return Err("missing </function>".into());
         }
+        for call in calls {
         let name = call["name"].as_str().unwrap_or("");
-        let schema = tools
-            .as_array()
-            .and_then(|a| {
-                a.iter()
-                    .find(|t| t.pointer("/function/name").and_then(Value::as_str) == Some(name))
-            })
-            .ok_or_else(|| format!("unknown function {name:?}"))?;
+        // A function, or a namespace member (`namespace.name`).
+        let params = crate::muse_chat::tool_schema(Some(tools), name).ok_or_else(|| format!("unknown function {name:?}"))?;
         let args: Value = serde_json::from_str(call["arguments"].as_str().unwrap_or("{}"))
             .map_err(|e| format!("arguments: {e}"))?;
-        let params = schema.pointer("/function/parameters");
+        let params = Some(params);
         for req in params
             .and_then(|p| p.get("required"))
             .and_then(Value::as_array)
@@ -2627,6 +2750,7 @@ fn validate_calls(body: &str, tools: &Value) -> Result<(), String> {
                     return Err(format!("{name}: parameter {k:?} is not a {ty}"));
                 }
             }
+        }
         }
         cursor = b0 + end + "</tool_call>".len();
     }
@@ -2674,7 +2798,7 @@ async fn stream_response(app: Arc<App>, p: Prepared, id: String) -> Response {
             }
         };
         let (thinking, tools, prompt_tokens) = (p.thinking, p.tools.clone(), p.ids.len());
-        let (_, content, calls) = parse_output(&seg.text, thinking, tools.as_ref());
+        let (_, content, calls) = parse_reply(&app, &seg.text, thinking, tools.as_ref());
         if let Some(t) = seg.tail(&content) {
             let _ = out_tx.send(chunk(json!({"content": t}), None));
         }
@@ -2862,7 +2986,7 @@ async fn messages(State(app): State<Arc<App>>, body: axum::body::Bytes) -> Respo
             Ok(r) => r,
             Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, e).anthropic(),
         };
-        let (reasoning, content, calls) = parse_output(&seg.text, thinking, tools.as_ref());
+        let (reasoning, content, calls) = parse_reply(&app, &seg.text, thinking, tools.as_ref());
         let mut blocks = Vec::new();
         if let Some(r) = reasoning.filter(|r| !r.is_empty()) {
             blocks.push(json!({"type": "thinking", "thinking": r, "signature": ""}));
@@ -2929,7 +3053,7 @@ async fn messages(State(app): State<Arc<App>>, body: axum::body::Bytes) -> Respo
                 return;
             }
         };
-        let (_, content, calls) = parse_output(&seg.text, thinking, tools.as_ref());
+        let (_, content, calls) = parse_reply(&app, &seg.text, thinking, tools.as_ref());
         if let Some(t) = seg.tail(&content) {
             emit(false, t);
         }
