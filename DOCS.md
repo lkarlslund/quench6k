@@ -674,7 +674,9 @@ Measured single-sequence at 450 W (`spec-bench`, 256 tokens after 4K and 64K fil
 call): a cutoff on the product of the stated probabilities of 0.1 to 0.3 is the best choice or within 2% of it
 everywhere; all 15 drafts are as good on code at 4K but up to 20% slower on prose and Danish, where most drafts
 are rejected and a 16-row verification costs 14 ms (4K) to 18 ms (64K) against 12.5 to 13.5 ms for two rows.
-Greedy output does not depend on the width.
+Greedy output does not depend on the width. Decode speed with the policy (one sequence, 256 greedy tokens, 600 W;
+plain decoding in brackets): code 333 / 509 / 341 / 163 tok/s at a short prompt / 4K / 64K / 256K (87 / 82 / 77 /
+58), prose 170 / 152 / 136 / 102, Danish 148 / 135 / 97 / 90, a tool call 301 / 276 / 131 / 171.
 
 `quench6k muse spec-check --model DIR --drafter DIR --fixture F ... [--width 15,p0.3] [--batch] [--adapter FILE]`
 decodes each fixture greedily with and without drafts (and with `--batch` all fixtures together; with
