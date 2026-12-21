@@ -70,11 +70,13 @@ pub fn ring_slots(model: &Model) -> usize {
     model.cfg.window + MAX_STEP + RING_MARGIN
 }
 
-/// Rows for the image placeholders of a step (token ids < 0).
+/// Rows for the image placeholders of a step (token ids < 0; [`vision::ImageRows`](super::vision::ImageRows)
+/// takes id -1 - k as its row k).
 pub trait ImageRows {
     /// Writes the FP32 rows [D] of the step's tokens with negative ids into `h` (FP32 [tokens.len(), D]; row i
-    /// is position pos0 + i), after the embedding has written the others.
-    fn fill(&self, s: &Stream, pos0: usize, tokens: &[i32], h: u64) -> Result<()>;
+    /// is position pos0 + i), after the embedding has written the others. `ids` holds the step's tokens on the
+    /// device (i32 [tokens.len()]).
+    fn fill(&self, s: &Stream, pos0: usize, tokens: &[i32], ids: u64, h: u64) -> Result<()>;
 }
 
 /// A snapshot of the rings ([`State::snapshot`]).
@@ -96,7 +98,7 @@ pub struct State {
     /// Tokens of the last step.
     pub last_t: usize,
     /// Rows for the image placeholders (token ids < 0) of the steps to come.
-    pub images: Option<Box<dyn ImageRows>>,
+    pub images: Option<std::sync::Arc<dyn ImageRows>>,
     /// What the images at the sequence's image runs are: (first position, content key), ascending
     /// ([`State::rewind`] keeps no positions past the first image that changed).
     pub image_keys: Vec<(usize, u64)>,
@@ -960,7 +962,7 @@ impl Model {
         mk::embed(s, ws.rows, t, &self.embed, self.cfg.eps, ws.h)?;
         prof::mark(s, "embed")?;
         if let Some((img, pos0, tokens)) = images {
-            img.fill(s, pos0, tokens, ws.h)?;
+            img.fill(s, pos0, tokens, ws.rows, ws.h)?;
         }
         self.body(states, segs, ws, s, t, &plan)
     }

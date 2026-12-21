@@ -73,6 +73,10 @@ pub enum Mistral5Cmd {
         /// Write the trunk's final normed hidden states (FP32 [T, D], raw) to <out>/<fixture><suffix>-h.f32.
         #[arg(long)]
         dump_h: bool,
+        /// Abliteration edit file (or a directory with abliteration_edit.safetensors) applied as an overlay to
+        /// every sequence (QUENCH6K_ADAPTER_SCALE: another scale, e.g. 0 for the base model with it loaded).
+        #[arg(long)]
+        adapter: Option<PathBuf>,
     },
     /// Image embeddings of the vision encoder: from a fixture's preprocessed `image-N.npy`, or from image
     /// files preprocessed here (written as `image-N.npy` to `--out`). Writes `vision-embeds.npy` and, with
@@ -122,6 +126,10 @@ pub enum Mistral5Cmd {
         /// Speculative decoding with this many MTP drafts per step (0: plain decode); greedy output is the same.
         #[arg(long, default_value_t = 0)]
         mtp: usize,
+        /// Abliteration edit file (or a directory with abliteration_edit.safetensors) applied as an overlay to
+        /// every sequence (QUENCH6K_ADAPTER_SCALE: another scale, e.g. 0 for the base model with it loaded).
+        #[arg(long)]
+        adapter: Option<PathBuf>,
     },
     /// Batched decoding check: each prompt decoded alone, then all of them together in batched steps (from the
     /// same prefills, up to 8 prompts); every sequence's tokens and state checksums must be the same.
@@ -150,6 +158,10 @@ pub enum Mistral5Cmd {
         /// others).
         #[arg(long, value_delimiter = ',')]
         sizes: Vec<usize>,
+        /// Abliteration edit file (or a directory with abliteration_edit.safetensors) applied as an overlay to
+        /// the odd-numbered sequences (the even ones decode the base model in the same batches).
+        #[arg(long)]
+        adapter: Option<PathBuf>,
     },
     /// Speculative decoding check: per prompt, plain greedy decode and MTP decode at each width from one prefill;
     /// the tokens must be identical. Prints acceptance and decode speed.
@@ -193,6 +205,10 @@ pub enum Mistral5Cmd {
         /// Write each prompt's plain completion (token ids, JSON) to DIR/NAME.json.
         #[arg(long)]
         save: Option<PathBuf>,
+        /// Abliteration edit file (or a directory with abliteration_edit.safetensors) applied as an overlay to
+        /// every sequence (QUENCH6K_ADAPTER_SCALE: another scale, e.g. 0 for the base model with it loaded).
+        #[arg(long)]
+        adapter: Option<PathBuf>,
     },
 }
 
@@ -201,9 +217,9 @@ pub fn run(cmd: Mistral5Cmd) -> Result<()> {
     match cmd {
         Mistral5Cmd::Plan { model, device_gib, ctx } => plan(&model, device_gib, ctx),
         Mistral5Cmd::CheckWeights { model, out, mxfp8, mxfp4 } => check_weights(&model, &out, &mxfp8, mxfp4.as_deref()),
-        Mistral5Cmd::Score { model, fixture, out, suffix, chunk, limit, dump, repeat, image_embeds, mtp, dump_h } => {
+        Mistral5Cmd::Score { model, fixture, out, suffix, chunk, limit, dump, repeat, image_embeds, mtp, dump_h, adapter } => {
             ensure!(repeat > 0 && !fixture.is_empty(), "score needs at least one fixture and a positive repeat count");
-            let (m, s) = load(&model)?;
+            let (m, s) = load_with(&model, adapter.as_deref())?;
             let vision = if image_embeds.is_none() && fixture.iter().any(|f| f.join("image-0.npy").exists()) { Some(Vision::load(&model, &s)?) } else { None };
             for f in &fixture {
                 let name = f.file_name().context("fixture name")?.to_string_lossy().to_string();
@@ -220,11 +236,11 @@ pub fn run(cmd: Mistral5Cmd) -> Result<()> {
             }
             Ok(())
         }
-        Mistral5Cmd::BatchCheck { model, fixture, ids_file, n, chunk, stop, mtp, stop_conf, sizes } => {
+        Mistral5Cmd::BatchCheck { model, fixture, ids_file, n, chunk, stop, mtp, stop_conf, sizes, adapter } => {
             let prompts = prompt_list(&fixture, &ids_file)?;
             ensure!((1..=8).contains(&prompts.len()), "1 to 8 prompts");
             ensure!(mtp <= MAX_DRAFTS, "--mtp {mtp}: at most {MAX_DRAFTS} drafts");
-            let (m, s) = load(&model)?;
+            let (m, s) = load_with(&model, adapter.as_deref())?;
             let mut all = true;
             let mut sizes = sizes;
             if sizes.is_empty() {
@@ -238,11 +254,11 @@ pub fn run(cmd: Mistral5Cmd) -> Result<()> {
             ensure!(all, "batched steps changed the output");
             Ok(())
         }
-        Mistral5Cmd::MtpCheck { model, fixture, ids_file, n, chunk, stop, widths, reps, temperature, seed, stop_conf, adaptive, heads, save } => {
+        Mistral5Cmd::MtpCheck { model, fixture, ids_file, n, chunk, stop, widths, reps, temperature, seed, stop_conf, adaptive, heads, save, adapter } => {
             let stop_conf = stop_conf.unwrap_or(if adaptive { STOP_CONF } else { 0.0 });
             let prompts = prompt_list(&fixture, &ids_file)?;
             ensure!(widths.iter().all(|&w| (1..=MAX_DRAFTS).contains(&w)), "widths 1 to {MAX_DRAFTS}");
-            let (m, s) = load(&model)?;
+            let (m, s) = load_with(&model, adapter.as_deref())?;
             for h in &heads {
                 ensure!(h == "full" || head_index(h).is_some_and(|i| i < m.draft.len()), "--heads {h}: draft, draft0 .. draft{}, or full", m.draft.len().saturating_sub(1));
             }
@@ -259,7 +275,7 @@ pub fn run(cmd: Mistral5Cmd) -> Result<()> {
 
             vision(model.as_deref(), fixture.as_deref(), &image, &out, preprocess_only, layers, repeat)
         }
-        Mistral5Cmd::Generate { model, ids, ids_file, fixture, n, chunk, stop, out, mtp } => {
+        Mistral5Cmd::Generate { model, ids, ids_file, fixture, n, chunk, stop, out, mtp, adapter } => {
             let prompt = match (&fixture, ids_file) {
                 (Some(f), _) => {
                     let (tokens, pl) = sequence(f)?;
@@ -273,7 +289,7 @@ pub fn run(cmd: Mistral5Cmd) -> Result<()> {
                 (None, None) => ids,
             };
             ensure!(!prompt.is_empty(), "no prompt ids");
-            let (m, s) = load(&model)?;
+            let (m, s) = load_with(&model, adapter.as_deref())?;
             let images = match &fixture {
                 Some(f) => m5v::fixture_images(f)?,
                 None => Vec::new(),
@@ -282,6 +298,30 @@ pub fn run(cmd: Mistral5Cmd) -> Result<()> {
             generate(&m, &s, &prompt, emb, n, chunk, &stop, out.as_deref(), mtp)
         }
     }
+}
+
+/// [`load`], then the abliteration edit `adapter` as the model's overlay.
+pub(crate) fn load_with(dir: &Path, adapter: Option<&Path>) -> Result<(Model, quench6k_cuda::Stream)> {
+    let (mut m, s) = load(dir)?;
+    if let Some(a) = adapter {
+        attach_overlay(&mut m, a, &s)?;
+    }
+    Ok((m, s))
+}
+
+/// Loads the abliteration edit `path` as `m`'s overlay.
+pub(crate) fn attach_overlay(m: &mut Model, path: &Path, s: &quench6k_cuda::Stream) -> Result<()> {
+    let o = m5e::overlay::Overlay::load(path, m, s)?;
+    println!("adapter {}: projection overlay on blocks {:?}", path.display(), o.block_indices());
+    m.overlay = Some(o);
+    Ok(())
+}
+
+/// The overlay scale of the commands' sequences: 1 with an overlay loaded (QUENCH6K_ADAPTER_SCALE: another
+/// scale, e.g. 0 for the base model with it loaded), else 0.
+fn overlay_scale(m: &Model) -> f32 {
+    let set = std::env::var("QUENCH6K_ADAPTER_SCALE").ok().and_then(|v| v.parse().ok());
+    if m.overlay.is_some() { set.unwrap_or(1.0) } else { 0.0 }
 }
 
 pub(crate) fn load(dir: &Path) -> Result<(Model, quench6k_cuda::Stream)> {
@@ -495,6 +535,7 @@ fn score(
         ws.dump = Some(dir);
     }
     let mut st = State::new(model, cap, s)?;
+    st.set_overlay_scale(overlay_scale(model), s)?;
     if mtp {
         st.enable_mtp(model)?;
     }
@@ -634,6 +675,7 @@ fn generate(
     let cap = prompt.len() + n + 8;
     let ws = Workspace::new(model, chunk, MAX_VERIFY, cap)?;
     let mut st = State::new(model, cap, s)?;
+    st.set_overlay_scale(overlay_scale(model), s)?;
     ensure!(mtp <= MAX_DRAFTS, "--mtp {mtp}: at most {MAX_DRAFTS} drafts");
     if mtp > 0 {
         st.enable_mtp(model)?;
@@ -868,8 +910,13 @@ fn batch_check(model: &Model, s: &quench6k_cuda::Stream, dir: &Path, prompts: &[
     let mut states = Vec::with_capacity(k);
     let mut saved = Vec::with_capacity(k);
     let mut firsts = Vec::with_capacity(k);
-    for (name, prompt, fixture) in prompts {
+    for (i, (name, prompt, fixture)) in prompts.iter().enumerate() {
         let mut st = State::growable(model, cap, true, s)?;
+        // With an overlay: the odd-numbered sequences edited, the even ones the base model.
+        if i % 2 == 1 && model.overlay.is_some() {
+            st.set_overlay_scale(overlay_scale(model), s)?;
+            println!("{name}: adapted");
+        }
         st.reserve(cap)?;
         if let Some(f) = fixture {
             let images = m5v::fixture_images(f)?;
@@ -1045,6 +1092,7 @@ fn mtp_check(model: &Model, s: &quench6k_cuda::Stream, dir: &Path, prompts: &[Pr
         let cap = prompt.len() + n + 8;
         let ws = Workspace::new(model, chunk, MAX_VERIFY, cap)?;
         let mut st = State::new(model, cap, s)?;
+        st.set_overlay_scale(overlay_scale(model), s)?;
         st.enable_mtp(model)?;
         if let Some(f) = fixture {
             let images = m5v::fixture_images(f)?;

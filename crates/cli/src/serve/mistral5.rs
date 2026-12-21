@@ -196,6 +196,13 @@ impl<'m> SlotEngine for Engine<'m> {
         self.cache.drain(..over);
         Ok(())
     }
+    fn variant(&self, st: &State) -> f32 {
+        st.overlay_scale()
+    }
+    fn set_variant(&mut self, st: &mut State, scale: f32) -> Result<()> {
+        ensure!(scale == 0.0 || self.model.overlay.is_some(), "no adapter is loaded");
+        st.set_overlay_scale(scale, self.s)
+    }
     fn rewind(&mut self, st: &mut State, prompt: &[i32]) -> Result<usize> {
         let keys = std::mem::take(&mut self.keys);
         st.rewind(prompt, &keys, self.s)

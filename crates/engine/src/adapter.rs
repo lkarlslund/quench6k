@@ -337,6 +337,145 @@ fn weight_f64(w: &crate::model::Linear, stream: &Stream) -> Result<Vec<f64>> {
     Ok(bits.into_iter().map(|b| f32::from_bits((b as u32) << 16) as f64).collect())
 }
 
+/// The file name of a published abliteration edit ([`EditFile`]).
+pub const EDIT_FILE: &str = "abliteration_edit.safetensors";
+
+/// The edit file `path` names: the file itself, or a directory holding [`EDIT_FILE`] and no PEFT
+/// `adapter_config.json` (that is a LoRA directory). None: not an edit file.
+pub fn edit_file(path: &Path) -> Option<std::path::PathBuf> {
+    if path.is_file() {
+        return Some(path.to_path_buf());
+    }
+    let f = path.join(EDIT_FILE);
+    (path.is_dir() && f.is_file() && !path.join("adapter_config.json").exists()).then_some(f)
+}
+
+/// A projection `W' = W - B diag(s) B^T W` of a block's residual writers: B [d, r] (row-major, columns
+/// orthonormal), s [r]. Applied to a writer's output y as `y - B diag(s) (B^T y)`.
+#[derive(Clone, Debug)]
+pub struct BlockEdit {
+    pub block: usize,
+    pub r: usize,
+    pub b: Vec<f64>,
+    pub s: Vec<f64>,
+}
+
+impl BlockEdit {
+    /// The kernel factors ([`quench6k_cuda::kernels::project_rows`]): U [r, d] = -s_j B_j and V [r, d] = B_j
+    /// (rows), FP32.
+    pub fn factors(&self) -> (Vec<f32>, Vec<f32>) {
+        let (r, d) = (self.r, self.b.len() / self.r);
+        let col = |j: usize| (0..d).map(move |i| self.b[i * r + j]);
+        let u = (0..r).flat_map(|j| col(j).map(move |x| (-self.s[j] * x) as f32)).collect();
+        let v = (0..r).flat_map(|j| col(j).map(|x| x as f32)).collect();
+        (u, v)
+    }
+}
+
+/// A published abliteration edit (OpenUncensored's `abliteration_edit.safetensors`): the projections that
+/// edit a model's residual writers, applied at run time instead of loading edited weights. The reader is
+/// generic (F32 tensors, metadata); [`EditFile::per_block`] reads the per-block layout, `B.<block>` [d, r]
+/// and `s.<block>` [r] with `W' = W - s B B^T W` on every residual writer of the block (Mistral 5 Nano).
+pub struct EditFile {
+    pub path: std::path::PathBuf,
+    pub metadata: std::collections::BTreeMap<String, String>,
+    /// Tensors by name: (shape, values).
+    pub tensors: std::collections::BTreeMap<String, (Vec<usize>, Vec<f64>)>,
+}
+
+impl EditFile {
+    /// Reads every tensor (F32 only) and the metadata, checking the header against the file.
+    pub fn read(path: &Path) -> Result<Self> {
+        let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+        ensure!(bytes.len() >= 8, "{}: too short for safetensors", path.display());
+        let header_len = u64::from_le_bytes(bytes[..8].try_into().unwrap()) as usize;
+        ensure!(header_len <= bytes.len() - 8, "{}: header exceeds the file", path.display());
+        let header: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_slice(&bytes[8..8 + header_len]).with_context(|| format!("{}: header", path.display()))?;
+        let data = &bytes[8 + header_len..];
+        let mut metadata = std::collections::BTreeMap::new();
+        let mut tensors = std::collections::BTreeMap::new();
+        let mut ranges = Vec::new();
+        for (name, t) in &header {
+            if name == "__metadata__" {
+                for (k, v) in t.as_object().context("__metadata__ is not an object")? {
+                    metadata.insert(k.clone(), v.as_str().with_context(|| format!("metadata {k} is not a string"))?.to_string());
+                }
+                continue;
+            }
+            ensure!(t["dtype"].as_str() == Some("F32"), "{name}: dtype {} (edit files hold F32 tensors)", t["dtype"]);
+            let shape: Vec<usize> = serde_json::from_value(t["shape"].clone()).with_context(|| format!("{name}: shape"))?;
+            let [a, b]: [usize; 2] = serde_json::from_value(t["data_offsets"].clone()).with_context(|| format!("{name}: data_offsets"))?;
+            ensure!(a <= b && b <= data.len(), "{name}: data range outside the file");
+            ensure!(b - a == 4 * shape.iter().product::<usize>(), "{name}: size does not match its shape {shape:?}");
+            let v: Vec<f64> = floats("F32", &data[a..b])?.into_iter().map(f64::from).collect();
+            ensure!(v.iter().all(|x| x.is_finite()), "{name}: values that are not finite");
+            ranges.push((a, b));
+            tensors.insert(name.clone(), (shape, v));
+        }
+        ranges.sort_unstable();
+        ensure!(ranges.windows(2).all(|w| w[0].1 <= w[1].0), "{}: tensors overlap", path.display());
+        Ok(Self { path: path.to_path_buf(), metadata, tensors })
+    }
+
+    /// Checks that `b` [d, r] has orthonormal columns and `s` [r] (or one value for every column) finite
+    /// strengths; returns the projection.
+    pub fn projection(&self, block: usize, b_name: &str, s_name: &str, d: usize) -> Result<BlockEdit> {
+        let (bshape, b) = self.tensors.get(b_name).with_context(|| format!("{}: no {b_name}", self.path.display()))?;
+        let (sshape, s) = self.tensors.get(s_name).with_context(|| format!("{}: no {s_name}", self.path.display()))?;
+        ensure!(bshape.len() == 2 && bshape[0] == d && (1..=4).contains(&bshape[1]), "{b_name}: shape {bshape:?}, want [{d}, r] with r 1 to 4");
+        let r = bshape[1];
+        ensure!(sshape == &[r] || sshape == &[1], "{s_name}: shape {sshape:?}, want [{r}]");
+        let s: Vec<f64> = if s.len() == r { s.clone() } else { vec![s[0]; r] };
+        ensure!(s.iter().all(|x| x.is_finite() && x.abs() <= 4.0), "{s_name}: strengths {s:?} (finite, at most 4 in size)");
+        for i in 0..r {
+            for j in 0..r {
+                let dot: f64 = (0..d).map(|k| b[k * r + i] * b[k * r + j]).sum();
+                let want = if i == j { 1.0 } else { 0.0 };
+                ensure!((dot - want).abs() <= 1e-5, "{b_name}: columns not orthonormal (column {i} . column {j} = {dot:.3e})");
+            }
+        }
+        Ok(BlockEdit { block, r, b: b.clone(), s })
+    }
+
+    /// The per-block layout: `B.<block>` and `s.<block>` for blocks below `blocks`, width `d`, and nothing
+    /// else; the metadata's `method` must state `W' = W - s B B^T W` (the sign and form these are applied
+    /// with), and its `blocks` (`first-last`), when present, must match the tensors. Sorted by block.
+    pub fn per_block(&self, d: usize, blocks: usize) -> Result<Vec<BlockEdit>> {
+        let method = self.metadata.get("method").map(String::as_str).unwrap_or("");
+        ensure!(
+            method.contains("W' = W - s B B^T W"),
+            "{}: the metadata's method does not state W' = W - s B B^T W (got {method:?})",
+            self.path.display()
+        );
+        let mut found = std::collections::BTreeSet::new();
+        for name in self.tensors.keys() {
+            let (kind, n) = name.split_once('.').with_context(|| format!("{name}: not B.<block> or s.<block>"))?;
+            ensure!(kind == "B" || kind == "s", "{name}: not B.<block> or s.<block>");
+            let n: usize = n.parse().with_context(|| format!("{name}: block index"))?;
+            ensure!(n.to_string() == name[2..], "{name}: block index");
+            ensure!(n < blocks, "{name}: block {n} out of range (the model has {blocks})");
+            found.insert(n);
+        }
+        ensure!(!found.is_empty(), "{}: no edits", self.path.display());
+        let edits = found
+            .iter()
+            .map(|&n| self.projection(n, &format!("B.{n}"), &format!("s.{n}"), d))
+            .collect::<Result<Vec<_>>>()?;
+        if let Some(range) = self.metadata.get("blocks") {
+            let (a, b) = range.split_once('-').with_context(|| format!("metadata blocks {range:?}"))?;
+            let (a, b): (usize, usize) = (a.trim().parse()?, b.trim().parse()?);
+            ensure!(
+                found.iter().copied().eq(a..=b),
+                "{}: metadata blocks {range} but tensors for {:?}",
+                self.path.display(),
+                found
+            );
+        }
+        Ok(edits)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -347,5 +486,76 @@ mod tests {
         assert_eq!(f16(0x0001), 2f32.powi(-24));
         assert_eq!(f16(0x7bff), 65504.0);
         assert!(f16(0x7c00).is_infinite());
+    }
+
+    /// A safetensors file of F32 tensors (name, shape, values) with string metadata.
+    fn write_edit(path: &std::path::Path, meta: &[(&str, &str)], tensors: &[(&str, Vec<usize>, Vec<f32>)]) {
+        let mut header = serde_json::Map::new();
+        let m: serde_json::Map<String, serde_json::Value> = meta.iter().map(|(k, v)| (k.to_string(), (*v).into())).collect();
+        header.insert("__metadata__".into(), m.into());
+        let mut data = Vec::new();
+        for (name, shape, v) in tensors {
+            let a = data.len();
+            data.extend(v.iter().flat_map(|x| x.to_le_bytes()));
+            header.insert(name.to_string(), serde_json::json!({"dtype": "F32", "shape": shape, "data_offsets": [a, data.len()]}));
+        }
+        let h = serde_json::to_vec(&header).unwrap();
+        let mut out = (h.len() as u64).to_le_bytes().to_vec();
+        out.extend(h);
+        out.extend(data);
+        std::fs::write(path, out).unwrap();
+    }
+
+    #[test]
+    fn edit_file_per_block() {
+        use super::{EDIT_FILE, EditFile, edit_file};
+        let dir = std::env::temp_dir().join(format!("q6k-edit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(EDIT_FILE);
+        let method = [("method", "per-block basis. W' = W - s B B^T W on every dense residual writer"), ("blocks", "1-2")];
+        // d = 4, r = 2: B's columns e0 and (e1 + e2) / sqrt 2.
+        let h = std::f32::consts::FRAC_1_SQRT_2;
+        let b = vec![1.0, 0.0, 0.0, h, 0.0, h, 0.0, 0.0];
+        let good = vec![
+            ("B.1", vec![4, 2], b.clone()),
+            ("s.1", vec![2], vec![1.0, 0.5]),
+            ("B.2", vec![4, 2], b.clone()),
+            ("s.2", vec![1], vec![1.15]),
+        ];
+        write_edit(&path, &method, &good);
+        assert_eq!(edit_file(&dir).as_deref(), Some(path.as_path()));
+        assert_eq!(edit_file(&path).as_deref(), Some(path.as_path()));
+        let e = EditFile::read(&path).unwrap().per_block(4, 3).unwrap();
+        assert_eq!(e.iter().map(|x| (x.block, x.r)).collect::<Vec<_>>(), [(1, 2), (2, 2)]);
+        assert_eq!(e[1].s, [1.15f32 as f64; 2]);
+        // U = -s_j B_j, V = B_j as rows.
+        let (u, v) = e[0].factors();
+        assert_eq!(v, [1.0, 0.0, 0.0, 0.0, 0.0, h, h, 0.0]);
+        assert_eq!(u, [-1.0, 0.0, 0.0, 0.0, 0.0, -0.5 * h, -0.5 * h, 0.0]);
+        // Refused: a block out of range, another width, a basis that is not orthonormal, a non-finite
+        // strength, a tensor of another layout, another dtype's method, metadata blocks that disagree.
+        let file = EditFile::read(&path).unwrap();
+        assert!(file.per_block(4, 2).is_err());
+        assert!(file.per_block(8, 3).is_err());
+        let refuse = |meta: &[(&str, &str)], t: &[(&str, Vec<usize>, Vec<f32>)]| {
+            write_edit(&path, meta, t);
+            EditFile::read(&path).and_then(|f| f.per_block(4, 3)).is_err()
+        };
+        let with = |i: usize, x: (&'static str, Vec<usize>, Vec<f32>)| {
+            let mut t = good.clone();
+            t[i] = x;
+            t
+        };
+        assert!(refuse(&method, &with(0, ("B.1", vec![4, 2], vec![1.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0]))));
+        assert!(refuse(&method, &with(1, ("s.1", vec![2], vec![f32::NAN, 1.0]))));
+        assert!(refuse(&method, &with(1, ("s.1", vec![3], vec![1.0, 1.0, 1.0]))));
+        assert!(refuse(&method, &with(1, ("s.x", vec![2], vec![1.0, 1.0]))));
+        assert!(refuse(&method, &with(1, ("lora_A.1", vec![2], vec![1.0, 1.0]))));
+        assert!(refuse(&method, &good[..3]));
+        assert!(refuse(&[("method", "W' = W + s B B^T W")], &good));
+        assert!(refuse(&[method[0], ("blocks", "1-3")], &good));
+        std::fs::write(dir.join("adapter_config.json"), "{}").unwrap();
+        assert!(edit_file(&dir).is_none(), "a PEFT directory is not an edit file");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -66,6 +66,20 @@ pub mod ffi {
         pub fn quench6k_variant_get(key: *const c_char, fallback: c_int) -> c_int;
         pub fn quench6k_l2_prefetch(ranges: *const u64, n: c_int, stream: Stream) -> Error;
         pub fn quench6k_set_qwen_shape(shape: c_int) -> Error;
+        pub fn quench6k_project_rows(
+            y: *mut f32,
+            y2: *const f32,
+            ld: c_int,
+            d: c_int,
+            t: c_int,
+            u: *const f32,
+            v: *const f32,
+            r: c_int,
+            scales: *const *const f32,
+            ends: *const c_int,
+            n: c_int,
+            stream: Stream,
+        ) -> Error;
         pub fn quench6k_adapter_project(
             y: *mut f32,
             t: c_int,
@@ -1268,6 +1282,7 @@ pub mod kernels;
 pub mod mistral5;
 pub mod mistral5_vision;
 pub mod muse;
+pub mod muse_vision;
 pub mod nemotron;
 
 /// Runtime kernel variants (dev/KBENCH.md): tuning keys that kernel launchers read when they launch

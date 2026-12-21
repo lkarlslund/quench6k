@@ -82,7 +82,7 @@ pub fn preprocess_checked(bytes: &[u8], max_pixels: usize) -> Result<(usize, usi
 
 /// Interleaved RGB8 [h, w, 3] as PIL's `_convert_to_rgb` gives it: RGB as is, anything with alpha blended
 /// over white with PIL's rounding (c * a + 255 * (255 - a)) / 255.
-fn to_rgb(img: &image::DynamicImage) -> Vec<u8> {
+pub fn to_rgb(img: &image::DynamicImage) -> Vec<u8> {
     use image::DynamicImage as D;
     match img {
         D::ImageRgb8(b) => b.as_raw().clone(),

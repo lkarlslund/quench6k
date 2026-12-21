@@ -287,7 +287,8 @@ layers (16 query heads of 256, one key/value head, no positional encoding) whose
 shared expert) and 4 dense FFNs. Three residual streams are read and written through learned sigmoid weights.
 
 `quench6k serve --model DIR` serves it in the slot scheduler ([Slots](#slots-for-inkling-2-hy4-flash-flint-nemotron-h-and-mistral-5))
-with MTP drafts, tool calls, reasoning and images. `quench6k mistral5 plan --model DIR` checks the tensor
+with MTP drafts, tool calls, reasoning and images; an abliteration edit file can be served beside it under a
+second name (`--adapter`, [Adapters](#adapters)). `quench6k mistral5 plan --model DIR` checks the tensor
 coverage and prints the device memory by part (about 54 GiB of weights, plus 5280 bytes per token of
 context); `score` writes teacher-forced distributions (oracle.distributions/1), `generate` decodes greedily
 from token ids (`--ids` or a fixture's prompt, `--mtp N` with drafts; decode the output with the tokenizer
@@ -536,8 +537,8 @@ token ID, including the first draft's scores with `--mtp`.
 ### Muse Glimmer 1.5 (text, in development)
 
 Meta's Muse Glimmer 1.5 30B (`MuseGlimmerForConditionalGeneration`) loads from the ModelOpt MIXED_PRECISION
-NVFP4 package (`Muse-Glimmer-1.5-30B-NVFP4`): the text model so far, no vision tower, drafter, server or chat
-template yet. The text model: 52 blocks with sandwich norms (gain 1 + w; the two post-norms with eps 1e-8), 32
+NVFP4 package (`Muse-Glimmer-1.5-30B-NVFP4`): the text model and image input so far ([below](#muse-glimmer-15-images)),
+no video, drafter, server or chat template. The text model: 52 blocks with sandwich norms (gain 1 + w; the two post-norms with eps 1e-8), 32
 query and 2 key/value heads of 128 with weightless per-head q/k norms (queries times 3.87) and a sigmoid output
 gate, NeoX RoPE (base 5e5) and a 2048-position sliding window on 39 layers and full causal attention without
 positional encoding on the global layers 3, 7, ..., 51, a SwiGLU MLP of 19968, embedding rows normalized
@@ -593,6 +594,57 @@ bit for bit (`--bf16 DIR`: the first rows of each matrix against the BF16 releas
 greedily from token ids or a fixture's prompt; `score` writes teacher-forced distributions
 (oracle.distributions/1; `--repeat N` checks that repeated runs are bit-identical; `--dump DIR` writes the
 residual after each block).
+
+### Muse Glimmer 1.5 images
+
+`muse generate` and `muse score` take images with `--image FILE ...` (or the files a fixture's `request.json`
+names): the prompt holds one `<|patch|>` per image, which expands to `<|image_start|>`, one `<|patch|>` (token
+200092) per image row and `<|image_end|>`; prompts already expanded are checked against the images' grids.
+The image rows replace the embedding rows of those tokens; the rest of the text model is unchanged. The
+vision module's `ImageRows` is the text engine's image hook: a step's token id -1 - k takes image row k (a
+splice after the embedding), and steps with image rows run without CUDA graphs. Video is not
+supported yet.
+
+Preprocessing reproduces the reference processor's arrays bit for bit: the image is decoded to 8-bit RGB, its
+size rounded to 28-pixel cells (at most 4096 cells, the aspect ratio kept as closely as the cells allow), resized
+with an antialiased Lanczos filter (a = 3) in 8-bit fixed point, horizontal pass first, normalized to
+(x - 127.5) / 127.5 and rounded to BF16, and cut into 14 x 14 patches with the frame repeated for the temporal
+size of 2 (1176 values per patch).
+
+The tower: a linear patch embedding (1176 to 1536), a 32 x 32 position table sampled bilinearly at each patch's
+centre, a pre-norm, and 50 pre-norm blocks of 16 heads of 96 with 2-D NeoX RoPE (base 10000; the first half of
+the rotary pairs turns with the column, the second with the row, both counted from 1) and an MLP of 8960 with
+exact GELU. Blocks 3, 7, ..., 47 and 49 attend over the whole image; the others within 32 x 32-patch tiles of
+the grid (the last row and column of tiles may be smaller). After a post-norm, each 2 x 2 group of patches is
+concatenated (6144), passed through two linears with GELU after each (to 4096), projected to the text width
+(6656) and normalized without a gain (eps 1e-5). Each image is encoded on its own: attention never crosses
+images, so a prompt's images do not change each other's rows.
+
+The weights stay as the package stores them: the attention projections and the MLP's second linear MXFP8 (E4M3
+codes, a power-of-two scale per 32 values), its first linear NVFP4 (run W4A16), the patch embedding, position
+table, adapter and projection BF16; 1.61 GiB on the GPU. The residual and the norms are FP32; attention runs on
+BF16 MMAs with FP32 accumulation. `--vision-act` (or `QUENCH6K_MUSE_VISION_ACT`) picks the activations of the
+MXFP8 layers:
+
+| `--vision-act` | MXFP8 layers' activations |
+|---|---|
+| `bf16` (default) | BF16 (W8A16) |
+| `mxfp8` | MXFP8 per 32 values, scale 2^ceil(log2(amax / 448)), as vLLM serves the package (W8A8) |
+
+Against an FP32 reference of the dequantized weights (four test images, 24 to 2150 rows each): `bf16` rows
+have cosine 0.9956 to 0.9983 and relative RMS 0.058 to 0.094; `mxfp8` rows 0.955 to 0.992 and 0.12 to 0.27;
+vLLM's rows 0.959 to 0.987 and 0.16 to 0.29 (most of the distance is built in the last two blocks, where
+the stream grows from a few hundred to 10^5). Teacher-forcing the text model on the four image fixtures with W4A16 MLPs, against an
+FP32 reference of the whole model fed the reference's image rows, top-32 KL is 6.7e-4 with `bf16` rows,
+1.1e-3 with `mxfp8` rows, 1.9e-3 with vLLM's rows, and 2.5e-3 for vLLM itself.
+
+`quench6k muse vision --model DIR --image FILE ...` encodes images and prints the time (`--repeat N`: the median,
+and a check that the rows are bit-identical); `--reference DIR ...` instead reads a fixture's `pixel_values.npy`
+and `grid_thw.npy`, checks the preprocessing of `--image` against them bit for bit and compares the rows with its
+`embeds.npy`; `--out DIR` writes the rows, `--dump DIR` the stream after each block, and
+`QUENCH6K_MUSE_VISION_PROFILE=1` prints the time per stage. `score --reference-rows` uses a fixture's stored
+image rows instead of the encoder. Encoding one image takes 22 ms for 24 rows, 48 ms for 391, 274 ms for 2150
+and 580 ms for 4096 (`mxfp8`: 16, 40, 233 and 519 ms).
 
 ### Nemotron 3 Super / Munin 2.0
 
@@ -698,7 +750,7 @@ compares their caches, Mamba states and last logits bitwise. Development notes: 
 | `--steering FILE` | | Steering pack to load |
 | `--strength X` | pack default | Strength of the steered model |
 | `--steered-name NAME` | `<name>-steered` | Model name that applies the pack |
-| `--adapter DIR` | | PEFT LoRA directory (`adapter_config.json`, `adapter_model.safetensors`) served as a second model on the same weights: a rank-1 adapter on the output projections (Flash-Next) or a projection adapter ([Adapters](#adapters)) |
+| `--adapter DIR` | | Served as a second model on the same weights ([Adapters](#adapters)): a PEFT LoRA directory (`adapter_config.json`, `adapter_model.safetensors`; a rank-1 adapter on the output projections for Flash-Next, a projection adapter for Qwen4), or for Mistral 5 an abliteration edit file (`abliteration_edit.safetensors`, or a directory holding it) |
 | `--adapted-name NAME` | `<name>-adapted` | Model name that applies the adapter |
 | `--capture-dir DIR` | | Enables activation capture requests |
 | `--no-vision` | | Skips the vision tower (image and video requests are rejected) |
@@ -728,7 +780,9 @@ the same policies:
   goes to the free slot whose conversation it continues (the slot holds the most of its prompt, and at
   least half of what the slot holds is that prompt's beginning), else to the least recently used one:
   a conversation's slot is not taken by another that only shares its beginning (a system prompt, a
-  template header). `--context` is each slot's capacity (prompt + completion).
+  template header). With an adapter (Mistral 5), a slot's cached conversation serves only requests of
+  its own model name (base or adapted); taken by the other, the slot starts empty. `--context` is each
+  slot's capacity (prompt + completion).
 - One prompt is prefilled at a time, in the engine's chunks; while other requests decode, in slices of
   about 4096 tokens that take turns with their steps by `--prefill-share`.
 - The decoding requests step together, each with its own drafts (the checkpoint's drafter as each
@@ -1079,6 +1133,34 @@ weights and decode together in the same batched steps. `chat`, `score`, `spec-ch
   expert `lora_A` were computed from Qwen's BF16 experts, which RadixArk's checkpoint stores in NVFP4, so
   the delta would be 9% off the edit on the experts the engine runs; the projection edits those exactly.
   It costs 4-6% of decode speed and 1.5% of prefill (two small kernels per edited layer).
+- **Abliteration edit files** (Mistral 5): `abliteration_edit.safetensors` as OpenUncensored publishes it
+  beside an edited checkpoint, e.g.
+  [NemoChonk-Nano-95B-A7B-Uncensored](https://huggingface.co/OpenUncensored/NemoChonk-Nano-95B-A7B-Uncensored):
+  per block an orthonormal basis `B.<block>` [3072, r] and strengths `s.<block>` [r], with
+  `W' = W − B diag(s) Bᵀ W` on every residual writer of the block (the file's metadata must state this
+  form). `--adapter` takes the file or its directory and serves the edited model without its 63 GB of
+  edited weights: each writer's output y becomes `y − B diag(s) (Bᵀ y)` before the residual write mixes
+  it into the three streams, which is the same as running the edited weights (the edit is exact, not
+  rounded into the FP8 grid as in the published weights). A block's residual writers are its mixer's
+  `attention.wo` (gated DeltaProduct or sparse attention), and its FFN's: the MoE's shared expert
+  `shared_experts.w2` and `routed_expert_up_proj` (the routed experts reach the streams only through it),
+  whose outputs one write adds, so one projection of the sum edits both, or a dense FFN's `w2`. Blocks
+  are counted by the mixers of `hybrid_layer_pattern`, as in the file (its block 8 is checkpoint layer
+  14). The MTP layer is not edited; under the adapted name it drafts from the edited trunk's hidden
+  states, and drafted decoding stays token-identical to plain decoding. The loader refuses a file with
+  other tensors, another width, blocks out of range, a basis that is not orthonormal (to 1e-5) or
+  strengths that are not finite. `mistral5 score`, `generate`, `mtp-check` and `batch-check --adapter
+  FILE` take one too (`batch-check`: odd sequences adapted); `QUENCH6K_M5_DUMP_OVERLAY=DIR` dumps the
+  writers' inputs and outputs around the projection for `tools/ref/mistral5_overlay_check.py`, which
+  compares them with explicitly edited weights.
+  Measured on [this edit](https://huggingface.co/OpenUncensored/NemoChonk-Nano-95B-A7B-Uncensored) (rank 3,
+  s = 1.15, blocks 8 to 35): the overlay's output matches the explicitly edited weights to the GEMMs' own
+  rounding (relative 4·10⁻⁶ to 7·10⁻⁶, the same as the unedited output against FP64); drift on harmless
+  prompts 0.034 nats per token (top-32 KL over the first 32 tokens of 20 prompts; OpenUncensored report
+  0.031 for their v1 edit). The adapted model costs about 3.5% of plain decode speed (50 small kernels per
+  step) and 1 to 2% of prefill; the base name runs at full speed beside it (steps of base sequences alone
+  launch nothing). With MTP drafts it decodes 4 to 19% slower than the base model on our prompts, mostly
+  because the MTP layer, trained for the unedited model, has fewer of its drafts accepted.
 
 A capture request writes `<name>.safetensors` to `--capture-dir`: per-layer activations and the top-20
 log-probabilities at the last prompt token and at the last generated token, with the request as JSON
@@ -1197,5 +1279,7 @@ the inspector's edits.
 | `QUENCH6K_M5_PREFETCH=0` | Disable L2 prefetch of the next GDP input projection in Mistral 5 single-row graphs |
 | `QUENCH6K_M5_GRAPHS=0` | Mistral 5: run single-sequence steps and MTP passes eagerly instead of as CUDA graphs |
 | `QUENCH6K_M5_FUSE=0`, `QUENCH6K_M5_OVERLAP=0\|1`, `QUENCH6K_M5_GDP_SEQ=0`, `QUENCH6K_M5_IS_ROWS=0`, `QUENCH6K_M5_SEL_CLUSTER=0` | Mistral 5 A/B timing: separate kernels instead of the fused ones, short steps on one stream (`0`) or with only the shared expert beside the routed experts (`1`), other kernel shapes (the same bits) |
+| `QUENCH6K_M5_DUMP_OVERLAY=DIR` | Mistral 5 with `--adapter`: dump each edited block's writer inputs and outputs around the projection (eager single-sequence steps) for `tools/ref/mistral5_overlay_check.py` |
+| `QUENCH6K_ADAPTER_SCALE=X` | Checks with `--adapter` (`chat`, `score`, `mistral5` commands): run the sequences at this adapter scale instead of 1 (0: the base model with the adapter loaded) |
 | `QUENCH6K_M5_PROFILE=1`, `QUENCH6K_M5_KNOCKOUT=OPS`, `QUENCH6K_M5_LOG_PREFILL=1` | Mistral 5 debugging: per-op host timing (synchronizes every op), op groups skipped (timing only: wrong output), the server logs each prefill call |
 | `QUENCH6K_PDL=0` | Launch kernels without programmatic dependent launch (checks whether a result depends on PDL ordering) |
