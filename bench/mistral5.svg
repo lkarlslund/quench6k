@@ -8,14 +8,14 @@
 <text x="24" y="72">One request</text><text x="478" y="72">Mixed batches · quench6k</text></g>
 <g fill="#455e73"><text x="24" y="92">4,077 prompt tokens · 256 generated</text>
 <text x="478" y="92">Up to two drafts · up to 80 tokens per request</text></g>
-<rect x="100" y="110" width="164.9" height="18" rx="3" fill="#1669ad"/><text x="271.9" y="124" font-weight="bold">186.70</text>
-<rect x="100" y="132" width="171.0" height="18" rx="3" fill="#77899b"/><text x="278.0" y="146" font-weight="bold">193.55</text>
-<rect x="100" y="167" width="242.2" height="18" rx="3" fill="#1669ad"/><text x="349.2" y="181" font-weight="bold">274.25</text>
-<rect x="100" y="189" width="254.9" height="18" rx="3" fill="#77899b"/><text x="361.9" y="203" font-weight="bold">288.60</text>
-<rect x="100" y="224" width="255.0" height="18" rx="3" fill="#1669ad"/><text x="362.0" y="238" font-weight="bold">288.70</text>
-<rect x="564" y="121" width="191.0" height="18" rx="3" fill="#087e72"/><text x="762.0" y="135" font-weight="bold">388.20</text>
-<rect x="564" y="167" width="224.0" height="18" rx="3" fill="#087e72"/><text x="795.0" y="181" font-weight="bold">455.20</text>
-<rect x="564" y="213" width="201.1" height="18" rx="3" fill="#087e72"/><text x="772.1" y="227" font-weight="bold">408.60</text>
+<rect x="100" y="110" width="165.4" height="18" rx="3" fill="#1669ad"/><text x="272.4" y="124" font-weight="bold">187.55</text>
+<rect x="100" y="132" width="170.7" height="18" rx="3" fill="#77899b"/><text x="277.7" y="146" font-weight="bold">193.55</text>
+<rect x="100" y="167" width="242.2" height="18" rx="3" fill="#1669ad"/><text x="349.2" y="181" font-weight="bold">274.60</text>
+<rect x="100" y="189" width="254.6" height="18" rx="3" fill="#77899b"/><text x="361.6" y="203" font-weight="bold">288.60</text>
+<rect x="100" y="224" width="255.0" height="18" rx="3" fill="#1669ad"/><text x="362.0" y="238" font-weight="bold">289.10</text>
+<rect x="564" y="121" width="190.2" height="18" rx="3" fill="#087e72"/><text x="761.2" y="135" font-weight="bold">390.80</text>
+<rect x="564" y="167" width="224.0" height="18" rx="3" fill="#087e72"/><text x="795.0" y="181" font-weight="bold">460.20</text>
+<rect x="564" y="213" width="199.8" height="18" rx="3" fill="#087e72"/><text x="770.8" y="227" font-weight="bold">410.40</text>
 <text x="24" y="135">Plain</text><text x="24" y="192">2 drafts</text>
 <text x="24" y="238">Adaptive</text>
 <text x="478" y="135">2 requests</text><text x="478" y="181">4 requests</text><text x="478" y="227">8 requests</text>

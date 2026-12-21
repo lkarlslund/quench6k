@@ -57,26 +57,28 @@ loading are excluded.
 <!-- nano:begin -->
 | Draft limit | quench6k (tok/s) | NInfer (tok/s) |
 |---|---:|---:|
-| Plain | 186.70 | 193.55 |
-| 1 | 276.45 | – |
-| 2 | 274.25 | 288.60 |
-| 3 | 272.80 | – |
-| 3 (adaptive) | 288.70 | – |
+| Plain | 187.55 | 193.55 |
+| 1 | 276.30 | – |
+| 2 | 274.60 | 288.60 |
+| 3 | 272.95 | – |
+| 3 (adaptive) | 289.10 | – |
 <!-- nano:end -->
 
-Each quench6k result is the median of six runs with 8,192-token prefill chunks. The first
-four rows used `4b05fe4` with a 0.7 draft confidence threshold. The adaptive run used `2e1405d`
-with up to three drafts and a 0.98 threshold. The service's single-request policy chooses
-how many proposals to verify using confidence, recent acceptance and measured costs.
+Each single-request quench6k result is the median of six runs at `03e9a66` with 8,192-token
+prefill chunks. Plain decode measured 187.4–187.8 tok/s. The fixed draft limits used a
+0.7 confidence threshold. The adaptive run used up to three drafts and a 0.98 threshold.
+The service's single-request policy uses confidence, recent acceptance and measured
+costs to choose how many proposals to verify.
 The CLI checks every replay against plain decode. Timings exclude the HTTP server.
 
-The adaptive run measured 288.5–288.8 tok/s. NInfer `3490cb367` has two plain runs and
-one two-draft run, with its thinking-answer reserve set to zero. The 0.1 tok/s difference
-between our adaptive median and that single observation is too small to establish a lead.
+Adaptive decode measured 288.7–289.3 tok/s. NInfer `3490cb367` has two plain runs and
+one two-draft run, with its thinking-answer reserve set to zero. Its plain median was
+6.0 tok/s higher. The 0.5 tok/s difference between our adaptive median and its single
+two-draft observation is too small to establish a lead.
 A dash means unmeasured. The [controlled comparisons](DOCS.md#mistral-5-nano-preview)
 cover other prompts and the effects of prefetch and draft transfers.
 
-The batch panel shows aggregate throughput from one `batch-check` run per size at `4b05fe4` with two
+The batch panel shows aggregate throughput from one `batch-check` run per size at `03e9a66` with two
 drafts. Each larger batch adds different prompts, including a receipt image at eight requests.
 The timer covers generation after the first token of each request. Outputs, state checksums
 and draft counts matched individual runs. The [measurements](bench/mistral5.jsonl)
