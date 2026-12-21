@@ -483,6 +483,7 @@ fn attention_vs_f64_and_chunking() {
                 cache.addr(),
                 ring,
                 window,
+                0,
                 out.addr() + (at * QW * 2) as u64,
             )
             .unwrap();

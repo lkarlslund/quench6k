@@ -454,24 +454,50 @@ __global__ void softcap_kernel(float* x, int rows, int n, int ld, float mult, fl
 
 // ---- attention ------------------------------------------------------------------------------------------------
 
-// RoPE table: rope[r][j] = (cos, sin)((pos0 + r) * theta^(-2j / 128)), angle and functions in FP64.
-__global__ void rope_table_kernel(int pos0, int rows, double theta, float2* __restrict__ out) {
+// RoPE table: rope[r][j] = (cos, sin)(pos_r * theta^(-2j / 128)), angle and functions in FP64; pos_r = rpos[r]
+// (device positions) or pos0 + r.
+__global__ void rope_table_kernel(int pos0, const int* rpos, int rows, double theta, float2* __restrict__ out) {
     pdl_launch_dependents();
     pdl_wait();
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= rows * ROPE_HALF) return;
     const int r = i / ROPE_HALF, j = i % ROPE_HALF;
+    const int pos = rpos ? __ldcg(rpos + r) : pos0 + r;
     const double inv = pow(theta, -(2.0 * j) / HD);
     double s, c;
-    sincos((double)(pos0 + r) * inv, &s, &c);
+    sincos((double)pos * inv, &s, &c);
     out[i] = make_float2((float)c, (float)s);
+}
+
+// Where a step's rows are and where their keys and values go. Row r is at position rpos[r] (device; null:
+// pos0 + r) of sequence rseq[r] (null: 0) whose cache for the layer is caches[seq] (device table; null: `cache`).
+// Keys and values (BF16 slot rows [K h0, K h1, V h0, V h1]) go to the cache slot of the position (position mod
+// ring; ring 0: linear) or, with kv_step, to row r of that buffer (big steps of the sliding layers: their rings
+// are written after the attention, ring_store_kernel).
+struct RowMap {
+    int pos0;
+    const int* rpos;
+    const int* rseq;
+    const unsigned long long* caches;
+    bf16* cache;
+    int ring;
+    bf16* kv_step;
+};
+
+SQ_DEVICE int row_pos(const RowMap& m, int r) { return m.rpos ? __ldcg(m.rpos + r) : m.pos0 + r; }
+
+SQ_DEVICE bf16* row_slot(const RowMap& m, int r) {
+    if (m.kv_step) return m.kv_step + (size_t)r * KV_ROW;
+    bf16* base = m.caches ? reinterpret_cast<bf16*>(__ldcg(m.caches + (m.rseq ? __ldcg(m.rseq + r) : 0))) : m.cache;
+    const int pos = row_pos(m, r);
+    return base + (size_t)(m.ring ? pos % m.ring : pos) * KV_ROW;
 }
 
 // Grid (rows, QH + KVH), 128 threads (one per dim). Heads: y = x / sqrt(mean(x^2) + eps) (no weight), times
 // q_scale for queries; NeoX RoPE from the table (0: none); queries -> BF16 q [rows, QW]; keys and values (BF16)
-// into the cache slot of position pos0 + r.
-__global__ void __launch_bounds__(HD) attn_prep_kernel(const float* __restrict__ qkvg, int ld, int pos0, const float2* __restrict__ rope, float eps,
-                                                       float q_scale, bf16* __restrict__ q, bf16* __restrict__ cache, int ring) {
+// to the row's slot (RowMap).
+__global__ void __launch_bounds__(HD) attn_prep_kernel(const float* __restrict__ qkvg, int ld, RowMap map, const float2* __restrict__ rope, float eps,
+                                                       float q_scale, bf16* __restrict__ q) {
     pdl_launch_dependents();
     pdl_wait();
     __shared__ float scratch[32];
@@ -495,10 +521,22 @@ __global__ void __launch_bounds__(HD) attn_prep_kernel(const float* __restrict__
     if (is_q) {
         q[(size_t)r * QW + h * HD + d] = f2bf(v);
     } else {
-        const int pos = pos0 + r;
-        bf16* slot = cache + (size_t)(ring ? pos % ring : pos) * KV_ROW;
+        bf16* slot = row_slot(map, r);
         slot[g * HD + d] = f2bf(v);
         slot[KVH * HD + g * HD + d] = f2bf(row[VCOL + g * HD + d]);
+    }
+}
+
+// Rows [max(0, rows - ring), rows) of a big step's keys and values (kv_step, positions pos0 + r) into the ring.
+__global__ void ring_store_kernel(const bf16* __restrict__ kv_step, int rows, int pos0, int ring, bf16* __restrict__ cache) {
+    pdl_launch_dependents();
+    pdl_wait();
+    const int first = max(0, rows - ring);
+    const size_t n = (size_t)(rows - first) * (KV_ROW / 8);
+    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x) {
+        const int r = first + (int)(i / (KV_ROW / 8)), c = (int)(i % (KV_ROW / 8)) * 8;
+        const uint4 v = __ldcg(reinterpret_cast<const uint4*>(kv_step + (size_t)r * KV_ROW + c));
+        *reinterpret_cast<uint4*>(cache + (size_t)((pos0 + r) % ring) * KV_ROW + c) = v;
     }
 }
 
@@ -619,7 +657,7 @@ struct AttnSmem {
 // memory). out = bf16(o * sigmoid(gate)).
 __global__ void __launch_bounds__(AT_WARPS * 32) attention_kernel(const bf16* __restrict__ qin, const float* __restrict__ gate, int ldg, int rows,
                                                                   int pos0, const bf16* __restrict__ cache, int ring, int window,
-                                                                  bf16* __restrict__ out) {
+                                                                  const bf16* __restrict__ kv_step, bf16* __restrict__ out) {
     pdl_launch_dependents();
     pdl_wait();
     extern __shared__ __align__(16) unsigned char at_smem[];
@@ -662,7 +700,7 @@ __global__ void __launch_bounds__(AT_WARPS * 32) attention_kernel(const bf16* __
             const int j = j0 + kr;
             uint4 val = make_uint4(0, 0, 0, 0);
             if (j >= c_lo && j <= c_hi) {
-                const bf16* slot = cache + (size_t)(ring ? j % ring : j) * KV_ROW;
+                const bf16* slot = kv_step && j >= pos0 ? kv_step + (size_t)(j - pos0) * KV_ROW : cache + (size_t)(ring ? j % ring : j) * KV_ROW;
                 val = __ldcg(reinterpret_cast<const uint4*>(slot + (part ? KVH * HD : 0) + g * HD + c));
             }
             *reinterpret_cast<uint4*>((part ? sm.tile.v : sm.tile.k) + kr * AT_KLD + c) = val;
@@ -827,22 +865,29 @@ cudaError_t quench6k_muse_softcap(float* x, int rows, int n, int ld, float mult,
     SQ_RETURN_LAUNCH();
 }
 
-cudaError_t quench6k_muse_rope_table(int pos0, int rows, double theta, float* out, cudaStream_t st) {
+cudaError_t quench6k_muse_rope_table(int pos0, const int* rpos, int rows, double theta, float* out, cudaStream_t st) {
     if (rows == 0) return cudaSuccess;
-    SQ_CHECK_LAUNCH(sq_launch(rope_table_kernel, dim3((rows * ROPE_HALF + 255) / 256), 256, 0, st, pos0, rows, theta, (float2*)out));
+    SQ_CHECK_LAUNCH(sq_launch(rope_table_kernel, dim3((rows * ROPE_HALF + 255) / 256), 256, 0, st, pos0, rpos, rows, theta, (float2*)out));
     SQ_RETURN_LAUNCH();
 }
 
-cudaError_t quench6k_muse_attn_prep(const float* qkvg, int ld, int rows, int pos0, const float* rope, float eps, float q_scale, void* q, void* cache,
-                                    int ring, cudaStream_t st) {
+cudaError_t quench6k_muse_attn_prep(const float* qkvg, int ld, int rows, int pos0, const int* rpos, const int* rseq, const unsigned long long* caches,
+                                    void* cache, int ring, void* kv_step, const float* rope, float eps, float q_scale, void* q, cudaStream_t st) {
     if (rows == 0) return cudaSuccess;
-    SQ_CHECK_LAUNCH(sq_launch(attn_prep_kernel, dim3(rows, QH + KVH), HD, 0, st, qkvg, ld, pos0, (const float2*)rope, eps, q_scale, (bf16*)q,
-                              (bf16*)cache, ring));
+    const RowMap map{pos0, rpos, rseq, caches, (bf16*)cache, ring, (bf16*)kv_step};
+    SQ_CHECK_LAUNCH(sq_launch(attn_prep_kernel, dim3(rows, QH + KVH), HD, 0, st, qkvg, ld, map, (const float2*)rope, eps, q_scale, (bf16*)q));
     SQ_RETURN_LAUNCH();
 }
 
-cudaError_t quench6k_muse_attention(const void* q, const float* gate, int ldg, int rows, int pos0, const void* cache, int ring, int window, void* out,
-                                    cudaStream_t st) {
+cudaError_t quench6k_muse_ring_store(const void* kv_step, int rows, int pos0, int ring, void* cache, cudaStream_t st) {
+    if (rows == 0 || ring == 0) return cudaSuccess;
+    const int n = std::min(rows, ring) * (KV_ROW / 8);
+    SQ_CHECK_LAUNCH(sq_launch(ring_store_kernel, dim3(std::min((n + 255) / 256, 1024)), 256, 0, st, (const bf16*)kv_step, rows, pos0, ring, (bf16*)cache));
+    SQ_RETURN_LAUNCH();
+}
+
+cudaError_t quench6k_muse_attention(const void* q, const float* gate, int ldg, int rows, int pos0, const void* cache, int ring, int window,
+                                    const void* kv_step, void* out, cudaStream_t st) {
     if (rows == 0) return cudaSuccess;
     static bool once = false;
     if (!once) {
@@ -850,7 +895,7 @@ cudaError_t quench6k_muse_attention(const void* q, const float* gate, int ldg, i
         once = true;
     }
     SQ_CHECK_LAUNCH(sq_launch(attention_kernel, dim3((rows + AT_WARPS - 1) / AT_WARPS, KVH), AT_WARPS * 32, sizeof(AttnSmem), st, (const bf16*)q,
-                              gate, ldg, rows, pos0, (const bf16*)cache, ring, window, (bf16*)out));
+                              gate, ldg, rows, pos0, (const bf16*)cache, ring, window, (const bf16*)kv_step, (bf16*)out));
     SQ_RETURN_LAUNCH();
 }
 
