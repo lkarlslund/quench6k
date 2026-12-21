@@ -2,8 +2,8 @@
 //! time, from running estimates of each draft position's acceptance (given the ones before it) and of
 //! the cost of verification steps by width.
 
-/// Most drafts a step can verify.
-pub const MAX_DRAFTS: usize = 8;
+/// Most drafts a step can verify (Muse Glimmer's drafter: 15; the other models' steps take at most 8 rows).
+pub const MAX_DRAFTS: usize = 15;
 
 pub struct DraftPolicy {
     /// Drafts available per pass.

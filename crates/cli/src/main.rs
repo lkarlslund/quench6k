@@ -145,7 +145,8 @@ struct Cli {
     #[arg(long, global = true, default_value = "bf16", value_parser = ["bf16", "fp8"])]
     kv: String,
     /// Draft speculative rounds with this DFlash 2 block drafter (a directory with config.json and
-    /// safetensors, e.g. incoai/Qwen3.8-Flash-Next-DFlash2) instead of the MTP layer; at most 7 drafts.
+    /// safetensors): for Flash-Next e.g. incoai/Qwen3.8-Flash-Next-DFlash2 instead of the MTP layer (at most 7
+    /// drafts); for Muse Glimmer its assistant checkpoint (15 drafts, `serve`).
     #[arg(long, global = true)]
     dflash: Option<PathBuf>,
     #[command(subcommand)]
