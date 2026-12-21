@@ -986,6 +986,32 @@ fn expert_gemm_matches_gemv_bitwise() {
     assert!(a.iter().any(|&v| v != 0));
 }
 
+/// One token takes the single-warp fc2 path. Also exercise multiple input rows in one
+/// expert's plan, so a change to the staging loop cannot silently drop a pair.
+#[test]
+fn expert_fc2_single_token_matches_gemm() {
+    quench6k_cuda::set_device(0).unwrap();
+    let s = Stream::new().unwrap();
+    let (n, k, pairs) = (m5::LAT, m5::EH, m5::KE);
+    let mut rng = Rng(0xd247_1afa_37cb_9f18);
+    let x = upload(&s, &rng.vec(pairs * k));
+    // Both plans address only the first KE experts.
+    let codes = upload(&s, &(0..pairs * n * k / 2).map(|_| (rng.next() * 128.0) as i8 as u8).collect::<Vec<_>>());
+    let scales = upload(&s, &(0..pairs * n * k / 32).map(|_| 120 + (rng.next() * 5.0).abs() as u8).collect::<Vec<_>>());
+    for distinct in [pairs, 3] {
+        let ids = upload(&s, &(0..pairs).rev().map(|j| (j % distinct) as i32).collect::<Vec<_>>());
+        let plan = zeroed(m5::plan_len(1) * 4);
+        let (pt, po) = (zeroed(pairs * 4), zeroed(pairs * 4));
+        m5::moe_plan(&s, ids.addr(), 1, plan.addr(), pt.addr(), po.addr()).unwrap();
+        let (a, b) = (zeroed(pairs * n * 4), zeroed(pairs * n * 4));
+        m5::expert_gemv(&s, false, x.addr(), k, 0, plan.addr(), pairs, codes.addr(), scales.addr(), n, k, 16.0, a.addr(), n).unwrap();
+        m5::expert_gemm(&s, false, x.addr(), k, 0, plan.addr(), pairs, codes.addr(), scales.addr(), n, k, 16.0, b.addr(), n).unwrap();
+        let got = s.download::<u32>(a.addr(), pairs * n).unwrap();
+        assert_eq!(got, s.download::<u32>(b.addr(), pairs * n).unwrap(), "{distinct} active experts");
+        assert!(got.chunks_exact(n).all(|row| row.iter().any(|&v| v != 0)));
+    }
+}
+
 /// Prefill expert GEMM timing: 2048 tokens (one canonical chunk), uniform random experts.
 #[test]
 #[ignore]

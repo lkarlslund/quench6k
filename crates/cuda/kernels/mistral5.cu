@@ -2650,13 +2650,13 @@ __global__ void __launch_bounds__(128) expert_tiled_kernel(const float* __restri
     }
 }
 
-// Decode form of expert_tiled_kernel for few pairs: block (64 rows of N, active expert blockIdx.y), one row per
-// thread and two pairs at a time; per output the same FP32 chain acc = fmaf(e2m1 * scale, x[k], acc) over k
+// Decode form of expert_tiled_kernel for few pairs: block (EG_ROWS rows of N, active expert blockIdx.y), one row per
+// thread and up to two pairs at a time; per output the same FP32 chain acc = fmaf(e2m1 * scale, x[k], acc) over k
 // ascending from 0, so the same bits. The pairs' x rows are staged in shared memory; the block streams its
-// 64 weight rows EG_U scale groups (128 B of codes per row) at a time through an EG_S-deep cp.async ring.
+// EG_ROWS weight rows EG_U scale groups (128 B of codes per row) at a time through an EG_S-deep cp.async ring.
 // Ring rows: EG_U x 16 B of codes, then the chunk's EG_U scale bytes (in the padding that keeps LDS.128 free of
 // bank conflicts).
-constexpr int EG_U = 8, EG_S = 4, EG_ROWS = 64, EG_ROW = EG_U * 16 + 16;
+constexpr int EG_U = 8, EG_DEFAULT_ROWS = 64, EG_ROW = EG_U * 16 + 16;
 
 SQ_DEVICE void cp_async8(void* smem, const void* gmem, bool valid) {
     const unsigned a = static_cast<unsigned>(__cvta_generic_to_shared(smem));
@@ -2697,14 +2697,15 @@ SQ_DEVICE void eg_math(const uint4 (&c)[EG_U], const uint32_t (&sc)[EG_U], const
     }
 }
 
-template <int MODE, bool MX = false>
+template <int MODE, bool MX, int EG_ROWS, int EG_S, int GROUP>
 __global__ void __launch_bounds__(EG_ROWS) expert_gemv_kernel(const float* __restrict__ x, int ldx, const int* __restrict__ pair_tok,
                                                               const int* __restrict__ plan, const uint8_t* __restrict__ wc,
                                                               const uint8_t* __restrict__ ws, int N, int K, float clamp_c, float* y,
                                                               int ldy) {
+    static_assert(GROUP == 1 || GROUP == 2);
     extern __shared__ __align__(16) uint8_t eg_smem[];
-    float* xs = reinterpret_cast<float*>(eg_smem);  // [2][K]
-    uint8_t* ring = eg_smem + 2 * K * sizeof(float);  // [EG_S][EG_ROWS][EG_ROW]
+    float* xs = reinterpret_cast<float*>(eg_smem);  // [GROUP][K]
+    uint8_t* ring = eg_smem + GROUP * K * sizeof(float);  // [EG_S][EG_ROWS][EG_ROW]
     const int j = blockIdx.y;
     // PDL: the plan is at least two kernels back (complete before the predecessor passed its own wait), so it
     // and the weights are read before the wait (through L2); x after it.
@@ -2719,7 +2720,7 @@ __global__ void __launch_bounds__(EG_ROWS) expert_gemv_kernel(const float* __res
     const uint8_t* wbase = wc + ((size_t)e * N + n0) * (K / 2);
     const uint8_t* scales = ws + ((size_t)e * N + n) * (K / 32);
     const int chunks = K / (32 * EG_U);
-    // Chunk c: rows n0 .. + 64, bytes [c * 128, + 128) of each; 8 x 16 B per thread.
+    // Chunk c: rows n0 .. + EG_ROWS, bytes [c * 128, + 128) of each; 8 x 16 B per thread.
     // Chunks past the end commit empty groups (the ring has min(EG_S, chunks) slots).
     auto issue = [&](int c) {
         if (c < chunks) {
@@ -2736,8 +2737,8 @@ __global__ void __launch_bounds__(EG_ROWS) expert_gemv_kernel(const float* __res
     for (int c = 0; c < EG_S - 1; ++c) issue(c);
     pdl_wait();
     pdl_launch_dependents();
-    for (int pt = 0; pt < np; pt += 2) {
-        const bool two = pt + 1 < np;
+    for (int pt = 0; pt < np; pt += GROUP) {
+        const bool two = GROUP == 2 && pt + 1 < np;
         const int pa = p0 + pt, pb = two ? pa + 1 : pa;
         if (pt) {
             __syncthreads();
@@ -2797,21 +2798,21 @@ __global__ void __launch_bounds__(EG_ROWS) expert_gemv_kernel(const float* __res
     }
 }
 
-template <int MODE, bool MX = false>
+template <int MODE, bool MX = false, int EG_ROWS = EG_DEFAULT_ROWS, int EG_S = 4, int GROUP = 2>
 cudaError_t expert_gemv_launch(const float* x, int ldx, const int* pair_tok, const int* plan, int pairs, const uint8_t* wc,
                                const uint8_t* ws, int N, int K, float clamp_c, float* y, int ldy, cudaStream_t st) {
     constexpr int KMAX = 4096;
-    const size_t smem = 2 * (size_t)K * sizeof(float) + min(EG_S, K / (32 * EG_U)) * EG_ROWS * EG_ROW;
+    const size_t smem = GROUP * (size_t)K * sizeof(float) + min(EG_S, K / (32 * EG_U)) * EG_ROWS * EG_ROW;
     static bool attr = false;
     if (!attr) {
-        const cudaError_t e = cudaFuncSetAttribute(expert_gemv_kernel<MODE, MX>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                                   2 * KMAX * sizeof(float) + EG_S * EG_ROWS * EG_ROW);
+        const cudaError_t e = cudaFuncSetAttribute(expert_gemv_kernel<MODE, MX, EG_ROWS, EG_S, GROUP>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                                   GROUP * KMAX * sizeof(float) + EG_S * EG_ROWS * EG_ROW);
         if (e != cudaSuccess) return e;
         attr = true;
     }
     if (K > KMAX) return cudaErrorInvalidValue;
     dim3 grid(N / EG_ROWS, min(pairs, NE));
-    return sq_launch(expert_gemv_kernel<MODE, MX>, grid, EG_ROWS, smem, st, x, ldx, pair_tok, plan, wc, ws, N, K, clamp_c, y, ldy);
+    return sq_launch(expert_gemv_kernel<MODE, MX, EG_ROWS, EG_S, GROUP>, grid, EG_ROWS, smem, st, x, ldx, pair_tok, plan, wc, ws, N, K, clamp_c, y, ldy);
 }
 
 // acc[t, :] = sum over slots (in slot order) of w[t, slot] * y[pair_of[t, slot], :]. One block per token.
@@ -4035,7 +4036,11 @@ cudaError_t quench6k_m5_expert_gemv(int mode, const float* x, int ldx, const int
                                     const uint8_t* wc, const uint8_t* ws, int N, int K, float clamp_c, float* y, int ldy,
                                     cudaStream_t st) {
     if (pairs == 0) return cudaSuccess;
-    if (N % EG_ROWS || K % (32 * EG_U) || ldx % 4 || (uintptr_t)x % 16) return cudaErrorInvalidValue;
+    if (N % EG_DEFAULT_ROWS || K % (32 * EG_U) || ldx % 4 || (uintptr_t)x % 16) return cudaErrorInvalidValue;
+    // Single-token fc2 has only KE * LAT / 64 = 120 blocks. A warp per block doubles the grid
+    // and stages one input at a time, keeping the per-output FP32 chain intact.
+    if (mode == 1 && pairs == KE && N == LAT && K == EH)
+        return expert_gemv_launch<1, false, 32, 3, 1>(x, ldx, pair_tok, plan, pairs, wc, ws, N, K, clamp_c, y, ldy, st);
     // mode 2: fc1 with MXFP8 of its input and output rows (K a multiple of 32, EG_ROWS of whole warps).
     if (mode == 2) return expert_gemv_launch<0, true>(x, ldx, pair_tok, plan, pairs, wc, ws, N, K, clamp_c, y, ldy, st);
     return mode == 0 ? expert_gemv_launch<0>(x, ldx, pair_tok, plan, pairs, wc, ws, N, K, clamp_c, y, ldy, st)

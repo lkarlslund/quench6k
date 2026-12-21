@@ -479,6 +479,30 @@ baseline arms stayed within 0.13%. All token IDs, final logit bits and state che
 During samples above 400 W, median clocks, temperatures and board power were 2632 MHz, 65 °C
 and 450 W at the lower limit and 2805 MHz, 58 °C and 471 W at the higher limit.
 
+For one token, the routed experts' second projection (fc2) now uses one warp per block. Ten
+experts with 768 outputs each give 240 blocks of 32 threads, up from 120 blocks of 64 on
+a GPU with 188 SMs. Each block stages one input row and three weight chunks, reducing dynamic
+shared memory from 68 to 29.5 KiB. Each thread still computes one output in the same FP32
+order. The first projection and multi-token calls keep the two-row, four-stage kernel.
+
+| Power limit | Prompt tokens | Median plain step before → after | Median speedup (p10–p90) |
+|---|---:|---:|---:|
+| 450 W | 43 | 5.068 → 5.060 ms | 0.14% (−0.09–0.19%) |
+| 450 W | 4077 | 5.419 → 5.384 ms | 0.62% (0.57–0.71%) |
+| 600 W | 43 | 4.995 → 4.991 ms | 0.09% (0.05–0.14%) |
+| 600 W | 4077 | 5.355 → 5.328 ms | 0.52% (0.44–0.64%) |
+
+These are six alternating rounds of 64 steps including the full head and argmax. Each round
+compares against the mean of two baseline times with the same prefill. The duplicate baselines'
+median differences stayed below 0.04%. All generated IDs, final logit bits and state checksums
+matched. Above 400 W, median clocks, temperature and power were 2610 MHz, 66 °C and 450 W
+at the lower limit and 2805 MHz, 63 °C and 504 W at the higher limit.
+
+The 4K gain held at both power limits. The short-prompt effect was small. Increasing the
+prefetch to 20 MiB slowed the short prompt when tested alone. Changing router selection
+added no consistent gain over the fc2 change. A specialized B12 input projection that
+skipped exception handling on matrices without exceptions lost about 1% at 4K and 600 W.
+
 Draft selection now downloads the token IDs, log-sum-exp values and target logits in one transfer.
 The host still computes confidence from the same FP32 values. At 600 W on the 4077-token prompt,
 median selection time fell from 45.1 to 34.5 µs. With up to two drafts, throughput improved by
