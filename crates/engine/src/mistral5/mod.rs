@@ -24,6 +24,7 @@
 pub mod draft;
 pub mod forward;
 pub mod image;
+pub mod overlay;
 pub mod vision;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -639,6 +640,8 @@ pub struct Model {
     pub draft: Vec<DraftHead>,
     /// The draft head drafts use: an index into `draft`, or past its end for `head` (A/B timing).
     pub draft_sel: std::sync::atomic::AtomicUsize,
+    /// A published abliteration edit applied at run time ([`overlay`]), at each sequence's scale.
+    pub overlay: Option<overlay::Overlay>,
     pub device_bytes: usize,
     /// Device bytes by part, in load order.
     pub parts: Vec<(String, usize)>,
@@ -1197,7 +1200,7 @@ impl Model {
             );
         }
         let pc = parts.clone();
-        Ok((cov, pc, Some(Model { cfg, f8, blocks, embed, head, readout, mtp, draft, draft_sel: 0.into(), device_bytes, parts, _buffers: buffers })))
+        Ok((cov, pc, Some(Model { cfg, f8, blocks, embed, head, readout, mtp, draft, draft_sel: 0.into(), overlay: None, device_bytes, parts, _buffers: buffers })))
     }
 }
 

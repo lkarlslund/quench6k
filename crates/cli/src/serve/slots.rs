@@ -469,6 +469,17 @@ pub(super) trait SlotEngine {
     fn images(&mut self, _st: &mut Self::State, _prompt: &[i32], _images: &[std::sync::Arc<quench6k_engine::session::ImageInput>]) -> Result<()> {
         Ok(())
     }
+    /// The adapter scale the state's sequence runs at (its caches hold that model's states); 0 for engines
+    /// without adapters.
+    fn variant(&self, _st: &Self::State) -> f32 {
+        0.0
+    }
+    /// Sets the adapter scale of the state's sequence for a request (before [`SlotEngine::images`] and
+    /// [`SlotEngine::rewind`]); a change empties the state. Engines without adapters take only 0.
+    fn set_variant(&mut self, _st: &mut Self::State, scale: f32) -> Result<()> {
+        anyhow::ensure!(scale == 0.0, "adapters are not supported for this model");
+        Ok(())
+    }
     /// Keeps the longest reusable cached prefix of `prompt` (at most all but its last token).
     fn rewind(&mut self, st: &mut Self::State, prompt: &[i32]) -> Result<usize>;
     /// Remembers the state at the end of a prompt (for [`SlotEngine::rewind`]).
@@ -1120,7 +1131,9 @@ impl<E: SlotEngine> Sched<'_, E> {
                 .max_by_key(|&i| {
                     let (common, held) = self.states[i].as_ref().map_or((0, 0), |st| {
                         let h = self.e.history(st);
-                        (h.iter().zip(&job.ids).take_while(|(a, b)| a == b).count(), h.len())
+                        // A conversation of the other variant (base or adapted) is not continued.
+                        let same = self.e.variant(st) == job.params.adapter_scale;
+                        (if same { h.iter().zip(&job.ids).take_while(|(a, b)| a == b).count() } else { 0 }, h.len())
                     });
                     let continues = if 2 * common >= held { common.min(job.ids.len() - 1) } else { 0 };
                     (continues, Reverse(self.used[i]), Reverse(i))
@@ -1167,6 +1180,13 @@ impl<E: SlotEngine> Sched<'_, E> {
                 continue;
             }
             self.waiting_for_memory = false;
+            if let Err(e) = self.e.set_variant(self.states[slot].as_mut().unwrap(), job.params.adapter_scale) {
+                let job = queue.pop_front().unwrap();
+                self.metrics.queued.fetch_sub(1, Ordering::Relaxed);
+                eprintln!("{} worker: slot {slot}, adapter: {e:#}", self.e.name());
+                let _ = job.tx.send(Msg::Error(format!("{e:#}")));
+                continue;
+            }
             if let Err(e) = self.e.images(self.states[slot].as_mut().unwrap(), &job.ids, &job.params.images) {
                 if is_oom(&e) && self.busy() {
                     // The vision tower's buffers: after the running requests.

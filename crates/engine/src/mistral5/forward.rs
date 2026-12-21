@@ -148,6 +148,9 @@ pub struct State {
     vm: Vec<(VmBuffer, usize, bool)>,
     /// Map every position at once (zeroed) instead of as the sequence grows.
     eager: bool,
+    /// The scale of the model's overlay for this sequence ([`State::set_overlay_scale`]), and on the device.
+    overlay_scale: f32,
+    overlay_dev: DeviceBuffer,
     _buffers: Vec<DeviceBuffer>,
 }
 
@@ -171,6 +174,8 @@ impl State {
         let gdp_buf = DeviceBuffer::new(gdp_bytes.max(16))?;
         s.memset(gdp_buf.addr(), 0, gdp_bytes)?;
         let gdp_base = gdp_buf.addr();
+        let overlay_dev = DeviceBuffer::new(16)?;
+        s.memset(overlay_dev.addr(), 0, 16)?;
         let mut st = Self {
             graph_id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             pos: 0,
@@ -190,6 +195,8 @@ impl State {
             snaps: Vec::new(),
             vm: Vec::new(),
             eager,
+            overlay_scale: 0.0,
+            overlay_dev,
             _buffers: vec![gdp_buf],
         };
         let mut at = gdp_base;
@@ -437,6 +444,21 @@ impl State {
         } else if self.mtp.is_none() {
             self.mtp = self.mtp_paused.take();
         }
+    }
+
+    /// The scale of the model's overlay ([`super::overlay`]) for this sequence: 0 (the default) the base model,
+    /// 1 the edited one. A change empties the sequence (its caches hold the other model's states).
+    pub fn set_overlay_scale(&mut self, scale: f32, s: &Stream) -> Result<()> {
+        if scale.to_bits() != self.overlay_scale.to_bits() {
+            s.upload_to(self.overlay_dev.addr(), &[scale])?;
+            self.overlay_scale = scale;
+            self.reset(s)?;
+        }
+        Ok(())
+    }
+
+    pub fn overlay_scale(&self) -> f32 {
+        self.overlay_scale
     }
 
     /// Back to an empty sequence (the snapshots and image keys forgotten).
@@ -1640,6 +1662,11 @@ impl Model {
                     self.dsa(a, &parts, false, ws, s, t, cfg.ieps)?
                 }
             }
+            let x = match &b.mixer {
+                Mixer::Gdp(_) => (ws.x_f, m5::GZ),
+                Mixer::Dsa(_) => (ws.att, m5::AH * m5::AD),
+            };
+            self.overlay(bi, "mixer", segs, s, t, ws.y, 0, &[("x", x.0, x.1)])?;
             if fuse {
                 let reads = match &b.ffn {
                     Some((rd, _, _)) => vec![m5::ReadTo { fac: &rd.fac, norm: rd.norm, out_f: ws.f_f }],
@@ -1660,6 +1687,7 @@ impl Model {
                             lin_act(&self.f8, s, ws, ws.f_f, d, dn.w1, ws.h, h, t, h, d, cfg.clamp)?;
                             lin(&self.f8, s, ws, ws.h, h, dn.w2, ws.y, d, t, d, h)
                         })?;
+                        self.overlay(bi, "ffn", segs, s, t, ws.y, 0, &[("x", ws.h, h)])?;
                         if fuse {
                             op!(s, "write", m5::write_read(s, ws.streams, t, &wr.ret, &wr.w, ws.y, 0, d, &next_reads(bi), eps))?;
                         } else {
@@ -1668,6 +1696,8 @@ impl Model {
                     }
                     Ffn::Moe(m) => {
                         let yr = self.moe(m, ws, s, t, early)?;
+                        // The routed and shared outputs go into the streams in one write: one projection of their sum.
+                        self.overlay(bi, "ffn", segs, s, t, yr, ws.y2, &[("xu", ws.acc_f, m5::LAT), ("xs", ws.h, m5::EH)])?;
                         if fuse {
                             op!(s, "write", m5::write_read(s, ws.streams, t, &wr.ret, &wr.w, yr, ws.y2, d, &next_reads(bi), eps))?;
                         } else {
@@ -1685,6 +1715,28 @@ impl Model {
         }
         if !fuse {
             op!(s, "read", m5::read(s, ws.streams, t, &self.readout.fac, self.readout.norm, eps, 0, ws.hf))?;
+        }
+        Ok(())
+    }
+
+    /// The overlay ([`super::overlay`]) of block `bi` on a residual writer's output `y` (FP32 [t, D]; with `y2`,
+    /// a second output the same write adds), each sequence's rows at its scale. Nothing without an overlay.
+    /// `inputs`: the writers' inputs (address, width), for [`super::overlay::dump`] only.
+    fn overlay(&self, bi: usize, group: &str, segs: &[Seg], s: &Stream, t: usize, y: u64, y2: u64, inputs: &[(&str, u64, usize)]) -> Result<()> {
+        let Some((u, v, r)) = self.overlay.as_ref().and_then(|o| o.block(bi)) else {
+            return Ok(());
+        };
+        let rows: Vec<(usize, u64)> = segs.iter().map(|g| (g.t, g.st.overlay_dev.addr())).collect();
+        ensure!(rows.iter().map(|x| x.0).sum::<usize>() == t, "overlay: segments do not cover the step's {t} rows");
+        let dump = super::overlay::dump_dir().filter(|_| segs.len() == 1 && t > GRAPH_ROWS);
+        if let Some(dir) = dump {
+            let mut bufs = inputs.to_vec();
+            bufs.extend([("y", y, m5::D), ("y2", y2, m5::D)]);
+            super::overlay::dump(dir, s, &format!("b{bi:02}-{group}"), t, &bufs)?;
+        }
+        op!(s, "overlay", k::project_rows(s, y, y2, m5::D, m5::D, u, v, r, &rows))?;
+        if let Some(dir) = dump {
+            super::overlay::dump(dir, s, &format!("b{bi:02}-{group}"), t, &[("yp", y, m5::D)])?;
         }
         Ok(())
     }

@@ -104,8 +104,12 @@ fn model_id(model_dir: &std::path::Path, steer: &crate::SteerArgs) -> Result<Str
         Ok(())
     };
     if let Some(dir) = &steer.adapter {
-        include(b"/adapter-config", &dir.join("adapter_config.json"))?;
-        include(b"/adapter", &dir.join("adapter_model.safetensors"))?;
+        if let Some(edit) = quench6k_engine::adapter::edit_file(dir) {
+            include(b"/edit", &edit)?;
+        } else {
+            include(b"/adapter-config", &dir.join("adapter_config.json"))?;
+            include(b"/adapter", &dir.join("adapter_model.safetensors"))?;
+        }
     }
     if let Some(path) = &steer.steering {
         include(b"/steering", path)?;
@@ -500,16 +504,24 @@ pub fn run(opts: ServeOptions) -> Result<()> {
     let m5_eos = chat.stop_tokens.clone();
     // Flint, Hy4-flash, Inkling 2, Nemotron-H and Mistral 5 run in the slot scheduler (serve/slots.rs) over
     // their own engines, without the session's features (steering, adapters, edits, stored contexts; vision
-    // only for Mistral 5).
+    // and abliteration edits as adapters only for Mistral 5).
     let flint = quench6k_engine::flint::FlintModel::is_flint(&opts.model) || hy4 || inkling || nemotron || mistral5;
     anyhow::ensure!(
         !(flint && steering),
         "steering packs are not supported for this model"
     );
     anyhow::ensure!(
-        !(flint && steer.adapter.is_some()),
+        !(flint && !mistral5 && steer.adapter.is_some()),
         "adapters are not supported for this model"
     );
+    if let (true, Some(a)) = (mistral5, &steer.adapter) {
+        anyhow::ensure!(
+            quench6k_engine::adapter::edit_file(a).is_some(),
+            "{}: Mistral 5 takes an abliteration edit file (or a directory with {}) as its adapter",
+            a.display(),
+            quench6k_engine::adapter::EDIT_FILE
+        );
+    }
     let vision = opts.vision && (!flint || mistral5);
     let metrics = Arc::new(Metrics::new(slots));
     let settings_dir = memory::settings_dir(opts.stats_dir.as_ref());
@@ -563,7 +575,7 @@ pub fn run(opts: ServeOptions) -> Result<()> {
             let first = ready.is_some();
             let run = if mistral5 {
                 weights(|| -> Result<_> {
-                    let (model, stream) = crate::mistral5::load(&model_dir)?;
+                    let (model, stream) = crate::mistral5::load_with(&model_dir, steer.adapter.as_deref())?;
                     let tower = if vision { Some(quench6k_engine::mistral5::vision::Vision::load(&model_dir, &stream)?) } else { None };
                     Ok((model, stream, tower))
                 })
