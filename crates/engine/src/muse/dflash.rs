@@ -25,7 +25,7 @@ use quench6k_cuda::muse_dflash as dk;
 use quench6k_cuda::{DeviceBuffer, Graph, Stream};
 use serde_json::Value;
 
-use super::forward::TAP_LAYERS;
+use super::forward::{TAP_LAYERS, prof};
 use super::{D, FF, Loader, Model, Nvfp4};
 use crate::checkpoint::Checkpoint;
 use crate::model::Linear;
@@ -70,6 +70,21 @@ pub struct Drafter {
     pub mask: i32,
     pub device_bytes: usize,
     _buffers: Vec<DeviceBuffer>,
+}
+
+/// QUENCH6K_MUSE_DF_CFG=<n>: the W4A16 GEMV variant of the drafter's projections (benches; the same bits).
+fn gemv_cfg() -> i32 {
+    static C: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+    *C.get_or_init(|| std::env::var("QUENCH6K_MUSE_DF_CFG").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
+}
+
+/// A W4A16 projection of the drafter's rows: up to 16 on the GEMV kernels.
+fn w4(s: &Stream, a: u64, lda: usize, w: &Nvfp4, y: u64, ldy: usize, rows: usize) -> Result<()> {
+    if rows <= 16 {
+        mk::w4a16_gemv(s, a, lda, w, y, ldy, rows, gemv_cfg())
+    } else {
+        mk::w4a16(s, a, lda, w, y, ldy, rows, mk::CFG_AUTO)
+    }
 }
 
 fn bf16_linear(addr: u64, n: usize, kk: usize) -> Linear {
@@ -317,7 +332,6 @@ pub struct Scratch {
     hp: u64,
     drafts: u64,
     conf: u64,
-    partial: u64,
     /// Captured rounds by sequence count (and the tap buffer they read).
     graphs: std::collections::HashMap<(usize, u64, usize), Graph>,
     seen: std::collections::HashSet<(usize, u64, usize)>,
@@ -366,7 +380,6 @@ impl Scratch {
             hp: alloc(r * dk::RANK * 4)?,
             drafts: alloc(seqs * DRAFTS * 4)?,
             conf: alloc(seqs * DRAFTS * 4)?,
-            partial: alloc(crate::forward::PARTIAL_FLOATS * 4)?,
             graphs: Default::default(),
             seen: Default::default(),
             _bufs: Vec::new(),
@@ -462,17 +475,22 @@ impl Drafter {
         let rows = seqs * cap;
         let hdr = sc.hdr.addr();
         dk::gather(s, taps, tap_ld, hdr, seqs, cap, sc.feat)?;
-        mk::w4a16(s, sc.feat, dk::TAPS * D, &self.fc, sc.ctx_f, D, rows, mk::CFG_AUTO)?;
+        prof::mark(s, "df_gather")?;
+        w4(s, sc.feat, dk::TAPS * D, &self.fc, sc.ctx_f, D, rows)?;
+        prof::mark(s, "df_fc")?;
         dk::rmsnorm(s, sc.ctx_f, D, self.hidden_norm, sc.ctx_bf, D, rows)?;
+        prof::mark(s, "df_norm")?;
         for (i, l) in self.layers.iter().enumerate() {
-            mk::w4a16(s, sc.ctx_bf, D, &l.kv, sc.ctx_kv, KV, rows, mk::CFG_AUTO)?;
+            w4(s, sc.ctx_bf, D, &l.kv, sc.ctx_kv, KV, rows)?;
+            prof::mark(s, "df_ctx_kvproj")?;
             dk::ctx_kv(s, sc.ctx_kv, KV, l.k_norm, hdr, seqs, cap, sc.tab.addr() + (i * sc.seqs * 8) as u64, 1)?;
+            prof::mark(s, "df_ctx_kv")?;
         }
         Ok(())
     }
 
-    fn bf16_lin(&self, sc: &Scratch, s: &Stream, x: u64, w: &Linear, y: u64, ldy: usize, rows: usize) -> Result<()> {
-        crate::forward::linear_rows(s, sc.partial, x, w.k, w, y, ldy, rows)
+    fn bf16_lin(&self, s: &Stream, x: u64, w: &Linear, y: u64, ldy: usize, rows: usize) -> Result<()> {
+        dk::bf16_gemv(s, x, w.k, w.addr, y, ldy, rows, w.n, w.k)
     }
 
     /// The block pass of `seqs` sequences (headers uploaded): drafts and their probabilities in the scratch.
@@ -481,35 +499,56 @@ impl Drafter {
         let hdr = sc.hdr.addr();
         let e = &model.embed;
         dk::embed(s, hdr, seqs, e.codes, e.scales, e.ws2, sc.h)?;
+        prof::mark(s, "df_embed")?;
         let side1 = (2 * D / 16 * 4) as u64;
         for (i, l) in self.layers.iter().enumerate() {
             // Attention: norm, convolution, projections, head norms and RoPE, block attention, output projection,
             // convolution added to the residual.
             dk::rmsnorm(s, sc.h, D, l.in_norm, sc.hn, D, rows)?;
-            self.bf16_lin(sc, s, sc.hn, &l.attn_conv.0, sc.dynb, DYN, rows)?;
+            prof::mark(s, "df_norm")?;
+            self.bf16_lin(s, sc.hn, &l.attn_conv.0, sc.dynb, DYN, rows)?;
+            prof::mark(s, "df_convproj")?;
             dk::conv(s, sc.hn, true, sc.dynb, DYN, l.attn_conv.1, sc.hc, false, rows)?;
-            mk::w4a16(s, sc.hc, D, &l.qkv, sc.qkv, QKV, rows, mk::CFG_AUTO)?;
+            prof::mark(s, "df_conv")?;
+            w4(s, sc.hc, D, &l.qkv, sc.qkv, QKV, rows)?;
+            prof::mark(s, "df_qkv")?;
             dk::block_qkv(s, sc.qkv, l.q_norm, l.k_norm, hdr, seqs, sc.q, sc.bk, sc.bv)?;
+            prof::mark(s, "df_qknorm")?;
             dk::attention(s, sc.q, sc.bk, sc.bv, hdr, seqs, sc.tab.addr() + (i * sc.seqs * 8) as u64, 1, sc.part, sc.att)?;
-            mk::w4a16(s, sc.att, QW, &l.o, sc.o, D, rows, mk::CFG_AUTO)?;
+            prof::mark(s, "df_attn")?;
+            w4(s, sc.att, QW, &l.o, sc.o, D, rows)?;
+            prof::mark(s, "df_o")?;
             dk::conv(s, sc.o, false, sc.dynb + side1, DYN, l.attn_conv.1 + (2 * D * 2) as u64, sc.h, true, rows)?;
+            prof::mark(s, "df_conv")?;
             // MLP, the same way.
             dk::rmsnorm(s, sc.h, D, l.post_norm, sc.hn, D, rows)?;
-            self.bf16_lin(sc, s, sc.hn, &l.mlp_conv.0, sc.dynb, DYN, rows)?;
+            prof::mark(s, "df_norm")?;
+            self.bf16_lin(s, sc.hn, &l.mlp_conv.0, sc.dynb, DYN, rows)?;
+            prof::mark(s, "df_convproj")?;
             dk::conv(s, sc.hn, true, sc.dynb, DYN, l.mlp_conv.1, sc.hc, false, rows)?;
-            mk::w4a16(s, sc.hc, D, &l.gu, sc.gu, 2 * FF, rows, mk::CFG_AUTO)?;
+            prof::mark(s, "df_conv")?;
+            w4(s, sc.hc, D, &l.gu, sc.gu, 2 * FF, rows)?;
+            prof::mark(s, "df_gu")?;
             mk::swiglu(s, sc.gu, rows, FF, 0, sc.act)?;
-            mk::w4a16(s, sc.act, FF, &l.down, sc.o, D, rows, mk::CFG_AUTO)?;
+            prof::mark(s, "df_swiglu")?;
+            w4(s, sc.act, FF, &l.down, sc.o, D, rows)?;
+            prof::mark(s, "df_down")?;
             dk::conv(s, sc.o, false, sc.dynb + side1, DYN, l.mlp_conv.1 + (2 * D * 2) as u64, sc.h, true, rows)?;
+            prof::mark(s, "df_conv")?;
         }
         dk::rmsnorm(s, sc.h, D, self.norm, sc.out, D, rows)?;
+        prof::mark(s, "df_norm")?;
         // Every block row through the target's head (raw logits), its top 16, the selector's projection and walk
         // (row 0 of each block, the anchor's, is not used).
         let v = model.cfg.vocab;
-        mk::w4a16(s, sc.out, D, &model.head, sc.logits, v, rows, mk::CFG_AUTO)?;
+        w4(s, sc.out, D, &model.head, sc.logits, v, rows)?;
+        prof::mark(s, "df_head")?;
         k::topk(s, sc.logits, rows, v, v, dk::CAND, false, sc.ids, sc.vals)?;
-        self.bf16_lin(sc, s, sc.out, &self.select_proj, sc.hp, dk::RANK, rows)?;
-        dk::select(s, sc.ids, sc.vals, sc.hp, self.pred_cb, self.succ_cb, hdr, seqs, sc.drafts, sc.conf)
+        prof::mark(s, "df_topk")?;
+        self.bf16_lin(s, sc.out, &self.select_proj, sc.hp, dk::RANK, rows)?;
+        prof::mark(s, "df_selproj")?;
+        dk::select(s, sc.ids, sc.vals, sc.hp, self.pred_cb, self.succ_cb, hdr, seqs, sc.drafts, sc.conf)?;
+        prof::mark(s, "df_select")
     }
 
     /// A drafting round for `states` (at most `sc.seqs`): each sequence's context rows from the target's last step
@@ -541,7 +580,9 @@ impl Drafter {
             st.hi = blk;
         }
         let refs: Vec<&DState> = states.iter().map(|st| &**st).collect();
+        prof::mark(s, "start")?;
         sc.upload(self, s, &refs, &hdrs)?;
+        prof::mark(s, "df_upload")?;
         let body = |sc: &Scratch, s: &Stream| -> Result<()> {
             self.context_pass(sc, s, taps, tap_ld, n, ROUND_CAP)?;
             self.block_pass(model, sc, s, n)
@@ -562,6 +603,8 @@ impl Drafter {
         }
         let tok = s.download::<i32>(sc.drafts, n * DRAFTS)?;
         let conf = s.download::<f32>(sc.conf, n * DRAFTS)?;
+        prof::mark(s, "df_download")?;
+        prof::flush()?;
         Ok(Drafts {
             tokens: tok.chunks(DRAFTS).map(|c| c.to_vec()).collect(),
             conf: conf.chunks(DRAFTS).map(|c| c.to_vec()).collect(),

@@ -14,6 +14,7 @@
 
 #include <cuda_fp8.h>
 
+#include "mma.cuh"
 #include "qwen_shape.cuh"
 
 namespace {
@@ -523,6 +524,64 @@ __global__ void __launch_bounds__(HD) mu_block_qkv_kernel(const float* __restric
     bv[((size_t)r * KVH + kv) * HD + d] = f2bf(row[(QH + KVH + kv) * HD + d]);
 }
 
+// Y [M, N] (FP32, row stride ldy) = X [M, K] (BF16, row stride ldx) . W^T for BF16 weights W [N, K] (the drafter's
+// convolution and selector projections), on tensor cores. CTA (8 columns, 16 rows): warp w takes the K range
+// [w K / 8, (w + 1) K / 8) in k16 steps (fragments straight from global memory, a few steps in flight), then the 8
+// warps' sums are added in order. Needs K % 128 == 0, ldx and K even.
+constexpr int BG_WARPS = 8, BG_UNROLL = 4;
+__global__ void __launch_bounds__(BG_WARPS * 32) mu_bf16_gemv_kernel(const bf16* __restrict__ X, int ldx, const bf16* __restrict__ W, float* __restrict__ Y, int ldy,
+                                                                    int M, int N, int K) {
+    pdl_launch_dependents();
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, g8 = lane >> 2, t4 = lane & 3;
+    const int n0 = blockIdx.x * 8, r0 = blockIdx.y * 16;
+    const int kw = K / BG_WARPS, k0 = warp * kw, steps = kw / 16;
+    const int n = min(n0 + g8, N - 1);
+    const uint32_t* wrow = reinterpret_cast<const uint32_t*>(W + (size_t)n * K + k0 + t4 * 2);
+    const bool ra = r0 + g8 < M, rb = r0 + g8 + 8 < M;
+    const uint32_t* xa = reinterpret_cast<const uint32_t*>(X + (size_t)(ra ? r0 + g8 : 0) * ldx + k0 + t4 * 2);
+    const uint32_t* xb = reinterpret_cast<const uint32_t*>(X + (size_t)(rb ? r0 + g8 + 8 : 0) * ldx + k0 + t4 * 2);
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    // The weights are never written: their first steps load before the PDL wait.
+    uint32_t b[BG_UNROLL][2];
+#pragma unroll
+    for (int u = 0; u < BG_UNROLL; ++u)
+        if (u < steps) b[u][0] = __ldcs(wrow + u * 8), b[u][1] = __ldcs(wrow + u * 8 + 4);
+    pdl_wait();
+    for (int s0 = 0; s0 < steps; s0 += BG_UNROLL) {
+        uint32_t a[BG_UNROLL][4], nb[BG_UNROLL][2];
+#pragma unroll
+        for (int u = 0; u < BG_UNROLL; ++u) {
+            const int st = s0 + u;
+            if (st < steps) {
+                a[u][0] = ra ? __ldcg(xa + st * 8) : 0u;
+                a[u][1] = rb ? __ldcg(xb + st * 8) : 0u;
+                a[u][2] = ra ? __ldcg(xa + st * 8 + 4) : 0u;
+                a[u][3] = rb ? __ldcg(xb + st * 8 + 4) : 0u;
+            }
+            const int nx = st + BG_UNROLL;
+            if (nx < steps) nb[u][0] = __ldcs(wrow + nx * 8), nb[u][1] = __ldcs(wrow + nx * 8 + 4);
+        }
+#pragma unroll
+        for (int u = 0; u < BG_UNROLL; ++u) {
+            if (s0 + u < steps) mma_bf16(acc, a[u], b[u]);
+            b[u][0] = nb[u][0], b[u][1] = nb[u][1];
+        }
+    }
+    __shared__ float red[BG_WARPS][16][8];
+    red[warp][g8][t4 * 2] = acc[0];
+    red[warp][g8][t4 * 2 + 1] = acc[1];
+    red[warp][g8 + 8][t4 * 2] = acc[2];
+    red[warp][g8 + 8][t4 * 2 + 1] = acc[3];
+    __syncthreads();
+    if (threadIdx.x < 128) {
+        const int r = threadIdx.x / 8, c = threadIdx.x % 8;
+        float v = red[0][r][c];
+#pragma unroll
+        for (int w = 1; w < BG_WARPS; ++w) v += red[w][r][c];
+        if (r0 + r < M && n0 + c < N) Y[(size_t)(r0 + r) * ldy + n0 + c] = v;
+    }
+}
+
 template <class S>
 size_t att_smem() {
     return sizeof(AttSmem<S>);
@@ -663,5 +722,13 @@ extern "C" cudaError_t quench6k_mu_dflash_select(const int* ids, const float* va
                                                  int* drafts, float* conf, cudaStream_t st) {
     SQ_CHECK_LAUNCH(sq_launch(select_kernel<MuDraft>, seqs, 256, 0, st, ids, vals, hp, static_cast<const __nv_bfloat16*>(pred_cb), static_cast<const __nv_bfloat16*>(succ_cb),
                               hdr + H_TOK, drafts, (DraftQ*)nullptr, (SampleParams*)nullptr, conf));
+    SQ_RETURN_LAUNCH();
+}
+
+extern "C" cudaError_t quench6k_mu_dflash_bf16_gemv(const void* x, int ldx, const void* w, float* y, int ldy, int m, int n, int k, cudaStream_t st) {
+    if (k % (BG_WARPS * 16) != 0 || ldx % 2 != 0) return cudaErrorInvalidValue;
+    if (m == 0) return cudaSuccess;
+    SQ_CHECK_LAUNCH(sq_launch(mu_bf16_gemv_kernel, dim3((n + 7) / 8, (m + 15) / 16), BG_WARPS * 32, 0, st, static_cast<const bf16*>(x), ldx,
+                              static_cast<const bf16*>(w), y, ldy, m, n, k));
     SQ_RETURN_LAUNCH();
 }

@@ -184,6 +184,27 @@ pub enum MuseCmd {
         #[arg(long)]
         mlp: Option<String>,
     },
+    /// Decoding speed with and without the DFlash2 drafter at given contexts (each source's prompt after filler
+    /// tokens), outputs checked identical.
+    SpecBench {
+        #[arg(long)]
+        model: PathBuf,
+        #[arg(long)]
+        drafter: PathBuf,
+        #[arg(long, num_args = 1..)]
+        source: Vec<PathBuf>,
+        /// A fixture whose (long) prompt fills the context before each source's prompt.
+        #[arg(long)]
+        filler: PathBuf,
+        #[arg(long, value_delimiter = ',', default_values_t = [0usize, 4096])]
+        ctx: Vec<usize>,
+        #[arg(long, default_value_t = 256)]
+        n: usize,
+        #[arg(long, value_delimiter = ',', default_values_t = [String::from("15")])]
+        width: Vec<String>,
+        #[arg(long, default_value_t = 2048)]
+        chunk: usize,
+    },
     /// The drafter's inputs and outputs at cut points of fixtures' sequences, for the FP32 reference
     /// (tools/ref/muse_dflash_ref.py).
     DraftDump {
@@ -432,6 +453,19 @@ pub fn run(cmd: MuseCmd) -> Result<()> {
         } => {
             let widths = width.iter().map(|w| super::muse_spec::Width::parse(w)).collect::<Result<Vec<_>>>()?;
             super::muse_spec::spec_check(&model, &drafter, &fixture, n, &widths, chunk, batch, mlp.as_deref())
+        }
+        MuseCmd::SpecBench {
+            model,
+            drafter,
+            source,
+            filler,
+            ctx,
+            n,
+            width,
+            chunk,
+        } => {
+            let widths = width.iter().map(|w| super::muse_spec::Width::parse(w)).collect::<Result<Vec<_>>>()?;
+            super::muse_spec::spec_bench(&model, &drafter, &source, &filler, &ctx, n, &widths, chunk)
         }
         MuseCmd::DraftDump {
             model,

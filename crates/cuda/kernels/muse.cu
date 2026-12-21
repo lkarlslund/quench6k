@@ -1842,7 +1842,8 @@ cudaError_t quench6k_muse_w4a16_gemv(const void* a, int lda, const void* w, cons
         SQ_CHECK_LAUNCH(sq_launch(kern, dim3((n + COLS - 1) / COLS), WARPS * 32, smem, st, (const bf16*)a, lda, (const uint8_t*)w,        \
                                   (const uint8_t*)ws, ws2, y, ldy, m, n, k));                                                             \
     } while (0)
-    if (cfg == 0) cfg = m <= 8 ? 1 : 4;
+    // Wide matrices with 9-16 rows: 128 columns per CTA (each CTA's A chunk feeds 4x the weights).
+    if (cfg == 0) cfg = m <= 8 ? 1 : n >= 16384 ? 8 : 4;
     switch (cfg) {
         case 1: GV_LAUNCH(8, 1, 4, 4); break;
         case 2: GV_LAUNCH(8, 2, 4, 4); break;
@@ -1850,6 +1851,9 @@ cudaError_t quench6k_muse_w4a16_gemv(const void* a, int lda, const void* w, cons
         case 4: GV_LAUNCH(16, 1, 4, 4); break;
         case 5: GV_LAUNCH(16, 2, 4, 3); break;
         case 6: GV_LAUNCH(8, 1, 8, 4); break;
+        case 7: GV_LAUNCH(16, 2, 8, 3); break;
+        case 8: GV_LAUNCH(16, 4, 4, 3); break;
+        case 9: GV_LAUNCH(16, 2, 4, 4); break;
         default: return cudaErrorInvalidValue;
     }
 #undef GV_LAUNCH

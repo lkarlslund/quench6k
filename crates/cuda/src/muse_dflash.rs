@@ -116,6 +116,17 @@ pub mod ffi {
             att: *mut c_void,
             st: Stream,
         ) -> Error;
+        pub fn quench6k_mu_dflash_bf16_gemv(
+            x: *const c_void,
+            ldx: c_int,
+            w: *const c_void,
+            y: *mut f32,
+            ldy: c_int,
+            m: c_int,
+            n: c_int,
+            k: c_int,
+            st: Stream,
+        ) -> Error;
         pub fn quench6k_mu_dflash_select(
             ids: *const i32,
             vals: *const f32,
@@ -248,5 +259,15 @@ pub fn select(s: &Stream, ids: u64, vals: u64, hp: u64, pred_cb: u64, succ_cb: u
             conf as *mut f32,
             s.raw()
         )
+    )
+}
+
+/// Y [m, n] (FP32, row stride ldy) = X [m, k] (BF16, row stride ldx) . W^T for BF16 weights [n, k] on tensor cores
+/// (k a multiple of 128).
+#[allow(clippy::too_many_arguments)]
+pub fn bf16_gemv(s: &Stream, x: u64, ldx: usize, w: u64, y: u64, ldy: usize, m: usize, nn: usize, k: usize) -> Result<()> {
+    go!(
+        "mu_dflash_bf16_gemv",
+        ffi::quench6k_mu_dflash_bf16_gemv(p(x), n(ldx), p(w), y as *mut f32, n(ldy), n(m), n(nn), n(k), s.raw())
     )
 }

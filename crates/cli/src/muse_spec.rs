@@ -483,3 +483,101 @@ pub fn draft_dump(model_dir: &Path, drafter_dir: &Path, fixtures: &[std::path::P
     }
     Ok(())
 }
+
+/// Tokens of a filler source: a fixture's chat-dflash.json / chat.json prompt, or its sequence.
+fn filler_tokens(f: &Path) -> Result<Vec<i32>> {
+    for name in ["chat-dflash.json", "chat.json"] {
+        let p = f.join(name);
+        if p.exists() {
+            let v: serde_json::Value = serde_json::from_slice(&std::fs::read(&p)?)?;
+            return serde_json::from_value(v["prompt_ids"].clone()).with_context(|| format!("{}: prompt_ids", p.display()));
+        }
+    }
+    super::muse::prompt_of(f)
+}
+
+/// Decoding speed with and without drafts at given contexts: each source fixture's prompt after filler tokens (the
+/// start of the filler fixture's prompt) up to the context; plain greedy decoding of n tokens, then speculative
+/// decoding at each width, checked identical to the plain output.
+#[allow(clippy::too_many_arguments)]
+pub fn spec_bench(
+    model_dir: &Path,
+    drafter_dir: &Path,
+    sources: &[std::path::PathBuf],
+    filler: &Path,
+    ctxs: &[usize],
+    n: usize,
+    widths: &[Width],
+    chunk: usize,
+) -> Result<()> {
+    let (m, s) = super::muse::load(model_dir, None, None)?;
+    let d = Drafter::load(drafter_dir, &m, &s)?;
+    let mut ws = Workspace::with_seqs(&m, chunk, MAX_STEP, 1)?;
+    ws.enable_taps()?;
+    let mut sc = Scratch::new(&m, 1)?;
+    let stop: Vec<i32> = Vec::new();
+    let fill = filler_tokens(filler)?;
+    let mut ok = true;
+    for &ctx in ctxs {
+        for src in sources {
+            let name = src.file_name().map(|x| x.to_string_lossy().to_string()).unwrap_or_default();
+            let p = filler_tokens(src)?;
+            ensure!(!p.contains(&mv::IMAGE_TOKEN), "{name}: image prompts are not supported here");
+            let pre = ctx.saturating_sub(p.len());
+            ensure!(pre <= fill.len(), "filler has {} tokens, {pre} needed", fill.len());
+            let prompt: Vec<i32> = fill[..pre].iter().chain(&p).copied().collect();
+            let cap = prompt.len() + n + 2 * MAX_STEP;
+            let mut st = State::growable(&m, cap, &s)?;
+            st.reserve(cap)?;
+            let (want, secs) = plain(&m, &ws, &s, &mut st, &prompt, chunk, n, &stop)?;
+            drop(st);
+            let g = super::muse::gpu_line();
+            println!("ctx {:>7} {name:12} plain {:6.1} tok/s | gpu [{g}]", prompt.len(), (want.len() - 1) as f64 / secs);
+            for &width in widths {
+                let mut q = SpecSeq {
+                    st: State::growable(&m, cap, &s)?,
+                    dst: DState::new()?,
+                    anchor: 0,
+                    c: 0,
+                    row0: 0,
+                    out: Vec::new(),
+                    rounds: 0,
+                    accepted: 0,
+                    done: false,
+                    per_pos: [0; df::DRAFTS],
+                };
+                q.st.reserve(cap)?;
+                q.anchor = prefill(&m, Some((&d, &sc, &mut q.dst)), &ws, &s, &mut q.st, &prompt, chunk)?;
+                q.out.push(q.anchor);
+                s.synchronize()?;
+                let t0 = Instant::now();
+                let (mut td, mut tv) = (0.0, 0.0);
+                while !q.done {
+                    let (a, b) = round(&m, &d, &mut sc, &ws, &s, &mut [&mut q], width, n, &stop)?;
+                    td += a;
+                    tv += b;
+                }
+                let secs = t0.elapsed().as_secs_f64();
+                let same = q.out == want;
+                ok &= same;
+                println!(
+                    "ctx {:>7} {name:12} width {:5}: {:6.1} tok/s, {:.2} tokens per round, draft {:.2} ms, verify {:.2} ms{}",
+                    prompt.len(),
+                    width.name(),
+                    (q.out.len() - 1) as f64 / secs,
+                    (q.out.len() - 1) as f64 / q.rounds.max(1) as f64,
+                    td * 1e3 / q.rounds.max(1) as f64,
+                    tv * 1e3 / q.rounds.max(1) as f64,
+                    if same { "" } else { " DIFFERENT from plain" }
+                );
+                if quench6k_engine::muse::forward::prof::on() {
+                    println!("{}", quench6k_engine::muse::forward::prof::report());
+                    quench6k_engine::muse::forward::prof::reset();
+                }
+            }
+        }
+    }
+    println!("{}", if ok { "spec-bench: drafted output identical to plain everywhere" } else { "spec-bench: DIFFERENCES" });
+    ensure!(ok, "spec-bench found differences");
+    Ok(())
+}

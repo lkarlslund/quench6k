@@ -629,7 +629,7 @@ impl Workspace {
 
 /// Steps of one sequence of up to this many rows take the split decode attention (more rows: the kernel that
 /// shares key tiles between consecutive rows); batched steps always do.
-const DECODE_ATTN_ROWS: usize = 4;
+const DECODE_ATTN_ROWS: usize = MAX_STEP;
 
 /// QUENCH6K_MUSE_DECODE_ATTN=0: every step on the key-tile-sharing attention kernel (the same bits).
 fn decode_attn_on() -> bool {
