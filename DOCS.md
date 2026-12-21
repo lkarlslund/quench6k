@@ -602,9 +602,10 @@ edit file; `batch-check`: the odd sequences adapted, mixed with base ones in the
 `quench6k serve --model DIR` serves the package in the slot scheduler (`crates/cli/src/serve/muse.rs`): each
 slot's sequence has its own growable state (global caches mapped as it grows, sliding rings of window + 16 + 64
 positions, ring snapshots at the two latest prompt ends), so a conversation's next turn reuses its cached
-prefix; the decoding sequences step together (`Model::step`, each sequence's bits as alone) with prompt-lookup
-drafts until the DFlash2 drafter is in. Requests without sampling settings use the checkpoint's
-generation config (temperature 1, top_p 0.95, top_k 64).
+prefix; the decoding sequences step together (`Model::step`, each sequence's bits as alone) with the drafts of
+the DFlash2 drafter given by `--dflash DIR` ([below](#muse-glimmer-speculative-decoding)), else prompt-lookup
+drafts. Requests without sampling settings use the checkpoint's generation config (temperature 1, top_p 0.95,
+top_k 64).
 
 Images: OpenAI `image_url` parts (and `input_image`, `image`) and Anthropic image blocks, as base64 data URLs
 only (the server fetches no URLs); video parts are refused. The template writes one `<|patch|>` per image part,
@@ -638,6 +639,55 @@ transformers renders (`out/muse/oracle/renders.json`: 40 renders and 3 errors) a
 replies for the oracle's chat fixtures, rendering is token-identical and the parsed reasoning, content and tool
 calls are equal (`QUENCH6K_TEST_MUSE`, `QUENCH6K_TEST_MUSE_FIXTURES`, `QUENCH6K_TEST_MUSE_ORACLE` and
 `QUENCH6K_TEST_MUSE_CHAT` point the tests at them).
+
+#### Muse Glimmer speculative decoding
+
+`--dflash DIR` with Meta's DFlash2 drafter (`Muse-Glimmer-1.5-30B-NVFP4-assistant`;
+`crates/engine/src/muse/dflash.rs`, kernels in `kernels/dflash.cu` shared with Flash-Next's drafter) drafts 15
+tokens per pass: five dense layers (D 6656, 32 query / 8 key-value heads, q/k norms with gain, NeoX RoPE theta 5e5)
+over the block [anchor, mask x 15], non-causal, attending to a ring of the last 2048 positions' context keys and
+values. A position's context is the target's residual after blocks 1, 13, 25, 37 and 49 (the workspace's taps,
+FP32, cast to BF16 and concatenated), through `fc` and `hidden_norm`, then each layer's k / v projections, k-norm
+and RoPE; it goes into the sequence's rings as the position is committed (prompt chunks, the kept rows of each
+verification), so rejected drafts never reach them. Around each sublayer a two-tap dynamic convolution over the
+block (coefficients from the normed input, `kernel_projection` + `base_kernel`); the block rows start as the
+target's NVFP4 embedding rows (no norm) and end in the target's NVFP4 head (raw logits: no multiplier, no soft
+cap); the candidate selector walks one path through each row's top 16 (unary logit plus a rank-256 bilinear term
+between the predecessor and the candidate), and states each pick's probability among its 16. Weights as shipped:
+the projections NVFP4 W4A16 (GEMV kernels for up to 16 rows), the convolution projections, selector and
+codebooks BF16 (a tensor-core GEMV); residual FP32. A drafting round (context rows plus the block, every drafting
+sequence batched) runs as one CUDA graph per sequence count (`QUENCH6K_MUSE_DRAFT_GRAPHS=0`: eagerly, the same
+bits) and takes about 3.6 ms; the drafter holds 1.74 GiB, its rings 40 MiB per sequence.
+
+Verification is the target's own step (up to 16 rows per sequence, batched), so greedy output with drafts is the
+output without them, token for token, and sampled output follows the server's exact-verification rule (a draft
+is kept when it is the token the sampler picks at its position). Under an adapter overlay the drafter drafts for
+the edited target (its taps). Verification steps take the split decode attention and CUDA graphs like decode
+steps; on the global layers, rows of one sequence share key / value tiles once a step's keys pass 48K positions
+(`attn_verify`, up to 4 rows per CTA, the same bits as a row per CTA; `QUENCH6K_MUSE_VERIFY_RPC=1|2|4` fixes it):
+a 16-row verification at 256K positions takes 31 ms instead of 51.
+
+How many drafts a step verifies: in the server, the draft policy of drafters that state probabilities
+(`Drafter::Conf`: the count with the most expected tokens per second, from the stated probabilities as
+calibrated on the request's drafts so far and the timed steps; batched steps plan the rows across sequences).
+Measured single-sequence at 450 W (`spec-bench`, 256 tokens after 4K and 64K filler, code / prose / Danish / a tool
+call): a cutoff on the product of the stated probabilities of 0.1 to 0.3 is the best choice or within 2% of it
+everywhere; all 15 drafts are as good on code at 4K but up to 20% slower on prose and Danish, where most drafts
+are rejected and a 16-row verification costs 14 ms (4K) to 18 ms (64K) against 12.5 to 13.5 ms for two rows.
+Greedy output does not depend on the width. Decode speed with the policy (one sequence, 256 greedy tokens, 600 W;
+plain decoding in brackets): code 333 / 509 / 341 / 163 tok/s at a short prompt / 4K / 64K / 256K (87 / 82 / 77 /
+58), prose 170 / 152 / 136 / 102, Danish 148 / 135 / 97 / 90, a tool call 301 / 276 / 131 / 171.
+
+`quench6k muse spec-check --model DIR --drafter DIR --fixture F ... [--width 15,p0.3] [--batch] [--adapter FILE]`
+decodes each fixture greedily with and without drafts (and with `--batch` all fixtures together; with
+`--adapter` the even fixtures adapted and the odd ones base) and requires identical tokens; it prints tokens per
+verification and accepted drafts by position beside vLLM's DFlash run of the same prompt (the fixture's
+`chat-dflash.json`, whose prompt and completion length it uses). `--width` is a fixed count of drafts or
+`p<cutoff>` (drafts while the product of their stated probabilities stays at or above the cutoff) or `policy` (the
+server's draft policy, the drafter run every round).
+`muse spec-bench --source F ... --filler F --ctx 0,4096,65536` times decoding with and without drafts after
+filler tokens; `muse draft-dump` writes the drafter's inputs and outputs at cut points of fixtures for
+`tools/ref/muse_dflash_ref.py`, an FP32 reference on the dequantized weights.
 
 ### Muse Glimmer 1.5 images
 
@@ -1350,6 +1400,9 @@ the inspector's edits.
 | `QUENCH6K_M5_GRAPHS=0` | Mistral 5: run single-sequence steps and MTP passes eagerly instead of as CUDA graphs |
 | `QUENCH6K_M5_FUSE=0`, `QUENCH6K_M5_OVERLAP=0\|1`, `QUENCH6K_M5_GDP_SEQ=0`, `QUENCH6K_M5_IS_ROWS=0`, `QUENCH6K_M5_SEL_CLUSTER=0` | Mistral 5 A/B timing: separate kernels instead of the fused ones, short steps on one stream (`0`) or with only the shared expert beside the routed experts (`1`), other kernel shapes (the same bits) |
 | `QUENCH6K_M5_DUMP_OVERLAY=DIR` | Mistral 5 with `--adapter`: dump each edited block's writer inputs and outputs around the projection (eager single-sequence steps) for `tools/ref/mistral5_overlay_check.py` |
+| `QUENCH6K_MUSE_DRAFT_GRAPHS=0` | Muse Glimmer drafter: drafting rounds eagerly instead of as CUDA graphs (the same bits) |
+| `QUENCH6K_MUSE_VERIFY_RPC=1\|2\|4` | Muse Glimmer: rows of a sequence per CTA in the global layers' verification attention at every context (default: 4 from 48K positions, else 1; the same bits) |
+| `QUENCH6K_MUSE_DF_CFG=N` | Muse Glimmer drafter: the W4A16 GEMV variant of its projections (benches; the same bits) |
 | `QUENCH6K_MUSE_DUMP_OVERLAY=DIR` | Muse Glimmer with `--adapter`: dump each edited writer's input and its output around the projection (eager single-sequence steps; the MLP's input with `--mlp bf16` only) for `tools/ref/muse_overlay_check.py` |
 | `QUENCH6K_ADAPTER_SCALE=X` | Checks with `--adapter` (`chat`, `score`, `mistral5` and `muse` commands): run the sequences at this adapter scale instead of 1 (0: the base model with the adapter loaded) |
 | `QUENCH6K_M5_PROFILE=1`, `QUENCH6K_M5_KNOCKOUT=OPS`, `QUENCH6K_M5_LOG_PREFILL=1` | Mistral 5 debugging: per-op host timing (synchronizes every op), op groups skipped (timing only: wrong output), the server logs each prefill call |

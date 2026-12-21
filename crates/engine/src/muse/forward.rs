@@ -119,6 +119,9 @@ pub struct State {
     addr: Vec<u64>,
     eager: bool,
     snaps: Vec<Snap>,
+    /// The DFlash2 drafter's state of the sequence when it drafts ([`super::dflash::DState`]: positions follow
+    /// the sequence's).
+    pub draft: Option<super::dflash::DState>,
     /// The scale of the model's overlay for this sequence ([`State::set_overlay_scale`]).
     overlay_scale: f32,
 }
@@ -174,6 +177,7 @@ impl State {
             addr,
             eager,
             snaps: Vec::new(),
+            draft: None,
             overlay_scale: 0.0,
         })
     }
@@ -283,6 +287,9 @@ impl State {
         self.pos = pos;
         self.history.truncate(pos);
         self.snaps.retain(|sn| sn.at <= pos);
+        if let Some(d) = &mut self.draft {
+            d.truncate(pos);
+        }
         Ok(())
     }
 
@@ -370,6 +377,9 @@ impl State {
         self.history.truncate(b);
         self.last_t = 0;
         self.snaps.retain(|sn| sn.at <= b);
+        if let Some(d) = &mut self.draft {
+            d.truncate(b);
+        }
         Ok(b)
     }
 
@@ -394,6 +404,9 @@ impl State {
         self.ring_hi = v.ring_hi;
         self.history.clone_from(&v.history);
         self.snaps.retain(|sn| sn.at <= v.pos);
+        if let Some(d) = &mut self.draft {
+            d.truncate(v.pos);
+        }
         Ok(())
     }
 
@@ -420,6 +433,9 @@ impl State {
         self.last_t = 0;
         self.snaps.clear();
         self.image_keys.clear();
+        if let Some(d) = &mut self.draft {
+            d.reset();
+        }
         Ok(())
     }
 
@@ -622,9 +638,15 @@ impl Workspace {
 
     /// Keeps the residual after each of [`TAP_LAYERS`] for the step's rows (the drafter's context features).
     pub fn enable_taps(&mut self) -> Result<()> {
+        if self.taps.is_some() {
+            return Ok(());
+        }
         let b = DeviceBuffer::zeroed(TAP_LAYERS.len() * self.chunk * D * 4)?;
         self.taps = Some(b.addr());
         self._bufs.push(b);
+        // Steps captured before do not copy the taps.
+        self.graphs.borrow_mut().clear();
+        self.seen.borrow_mut().clear();
         Ok(())
     }
 
@@ -647,12 +669,28 @@ impl Workspace {
 
 /// Steps of one sequence of up to this many rows take the split decode attention (more rows: the kernel that
 /// shares key tiles between consecutive rows); batched steps always do.
-const DECODE_ATTN_ROWS: usize = 4;
+const DECODE_ATTN_ROWS: usize = MAX_STEP;
 
 /// QUENCH6K_MUSE_DECODE_ATTN=0: every step on the key-tile-sharing attention kernel (the same bits).
 fn decode_attn_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("QUENCH6K_MUSE_DECODE_ATTN").map_or(true, |v| v != "0"))
+}
+
+/// Rows of a sequence sharing key tiles in the split attention of the global layers, by the step's bucket of key
+/// groups (`gmax`, multiples of [`GROUP_BUCKET`]): once a layer's keys outgrow the L2 cache, rows reading them
+/// each on their own go to DRAM for every row. Sliding layers (2K keys) keep a row per CTA. QUENCH6K_MUSE_VERIFY_RPC
+/// = 1, 2 or 4 sets it for every context (the same bits).
+fn verify_rpc(gmax: usize) -> usize {
+    static R: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    let forced = *R.get_or_init(|| {
+        std::env::var("QUENCH6K_MUSE_VERIFY_RPC")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|r| [1, 2, 4].contains(r))
+    });
+    // Measured (16 rows, 450 W): no gain below 48K positions, 1.04x verify at 64K, 1.6x at 256K.
+    forced.unwrap_or(if gmax >= 4 * GROUP_BUCKET { 4 } else { 1 })
 }
 
 /// Steps of up to 64 rows run as CUDA graphs (QUENCH6K_MUSE_GRAPHS=0: eagerly), one per row count and bucket of
@@ -1009,7 +1047,6 @@ impl Model {
             && images.is_none()
             && ws.dump.is_none()
             && !(plan.overlay && super::overlay::dump_dir().is_some())
-            && ws.taps.is_none()
             && graphs_on()
             && !prof::on();
         if graph {
@@ -1143,18 +1180,36 @@ impl Model {
             if split {
                 let gmax = if l.sliding { gmax_s } else { gmax_g };
                 let part = ws.part(mk::attn_part_bytes(t, gmax))?;
-                mk::attn_decode(
-                    s,
-                    ws.q16,
-                    ws.qkvg + (mk::GCOL * 4) as u64,
-                    QKVG,
-                    t,
-                    &map,
-                    window,
-                    gmax,
-                    part,
-                    ws.att16,
-                )?;
+                let rpc = if l.sliding { 1 } else { verify_rpc(gmax) };
+                if t > states.len() && rpc > 1 {
+                    // A sequence with several rows: their key tiles shared (the same bits).
+                    mk::attn_verify(
+                        s,
+                        ws.q16,
+                        ws.qkvg + (mk::GCOL * 4) as u64,
+                        QKVG,
+                        t,
+                        &map,
+                        window,
+                        gmax,
+                        rpc,
+                        part,
+                        ws.att16,
+                    )?;
+                } else {
+                    mk::attn_decode(
+                        s,
+                        ws.q16,
+                        ws.qkvg + (mk::GCOL * 4) as u64,
+                        QKVG,
+                        t,
+                        &map,
+                        window,
+                        gmax,
+                        part,
+                        ws.att16,
+                    )?;
+                }
                 prof::mark(s, "attn_split")?;
             } else {
                 for (j, g) in segs.iter().enumerate() {

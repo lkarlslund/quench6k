@@ -174,6 +174,78 @@ pub enum MuseCmd {
         #[arg(long)]
         adapter: Option<PathBuf>,
     },
+    /// Speculative decoding with the DFlash2 drafter checked against plain greedy decoding: per fixture (and with
+    /// --batch all fixtures decoding together) the drafted output must equal the plain output token for token.
+    /// Reports tokens per verification beside vLLM's DFlash run of the same prompt (the fixture's
+    /// chat-dflash.json, whose prompt and completion length are used when present).
+    SpecCheck {
+        #[arg(long)]
+        model: PathBuf,
+        #[arg(long)]
+        drafter: PathBuf,
+        #[arg(long, num_args = 1..)]
+        fixture: Vec<PathBuf>,
+        /// Tokens per fixture (0: the vLLM run's completion length, else 256).
+        #[arg(long, default_value_t = 0)]
+        n: usize,
+        /// Drafts verified per round: counts 1..15 or p<cutoff> (drafts while the product of their probabilities
+        /// stays at or above the cutoff).
+        #[arg(long, value_delimiter = ',', default_values_t = [String::from("15")])]
+        width: Vec<String>,
+        /// An abliteration edit, run at scale 1 (QUENCH6K_ADAPTER_SCALE): spec-check on the even fixtures (the odd
+        /// ones base, mixed in batched steps), spec-bench on every sequence.
+        #[arg(long)]
+        adapter: Option<PathBuf>,
+        #[arg(long, default_value_t = 2048)]
+        chunk: usize,
+        #[arg(long)]
+        batch: bool,
+        #[arg(long)]
+        mlp: Option<String>,
+    },
+    /// Decoding speed with and without the DFlash2 drafter at given contexts (each source's prompt after filler
+    /// tokens), outputs checked identical.
+    SpecBench {
+        #[arg(long)]
+        model: PathBuf,
+        #[arg(long)]
+        drafter: PathBuf,
+        #[arg(long, num_args = 1..)]
+        source: Vec<PathBuf>,
+        /// A fixture whose (long) prompt fills the context before each source's prompt.
+        #[arg(long)]
+        filler: PathBuf,
+        #[arg(long, value_delimiter = ',', default_values_t = [0usize, 4096])]
+        ctx: Vec<usize>,
+        #[arg(long, default_value_t = 256)]
+        n: usize,
+        #[arg(long, value_delimiter = ',', default_values_t = [String::from("15")])]
+        width: Vec<String>,
+        /// An abliteration edit, run at scale 1 (QUENCH6K_ADAPTER_SCALE): spec-check on the even fixtures (the odd
+        /// ones base, mixed in batched steps), spec-bench on every sequence.
+        #[arg(long)]
+        adapter: Option<PathBuf>,
+        #[arg(long, default_value_t = 2048)]
+        chunk: usize,
+    },
+    /// The drafter's inputs and outputs at cut points of fixtures' sequences, for the FP32 reference
+    /// (tools/ref/muse_dflash_ref.py).
+    DraftDump {
+        #[arg(long)]
+        model: PathBuf,
+        #[arg(long)]
+        drafter: PathBuf,
+        #[arg(long, num_args = 1..)]
+        fixture: Vec<PathBuf>,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long, default_value_t = 4)]
+        cuts: usize,
+        #[arg(long, default_value_t = 37)]
+        step: usize,
+        #[arg(long, default_value_t = 2048)]
+        chunk: usize,
+    },
     /// Image rows of the vision encoder for image files (preprocessed here) or reference pixel arrays
     /// (`--reference` directories with pixel_values.npy and grid_thw.npy). With both, the preprocessing is checked
     /// bitwise against the reference's pixels; with a reference's embeds.npy, the rows are compared (cosine and
@@ -396,6 +468,43 @@ pub fn run(cmd: MuseCmd) -> Result<()> {
             };
             generate(&m, &s, &model, &prompt, n, chunk, &stop, out.as_deref(), images.as_ref())
         }
+        MuseCmd::SpecCheck {
+            model,
+            drafter,
+            fixture,
+            n,
+            width,
+            adapter,
+            chunk,
+            batch,
+            mlp,
+        } => {
+            let widths = width.iter().map(|w| super::muse_spec::Width::parse(w)).collect::<Result<Vec<_>>>()?;
+            super::muse_spec::spec_check(&model, &drafter, &fixture, n, &widths, chunk, batch, mlp.as_deref(), adapter.as_deref())
+        }
+        MuseCmd::SpecBench {
+            model,
+            drafter,
+            source,
+            filler,
+            ctx,
+            n,
+            width,
+            adapter,
+            chunk,
+        } => {
+            let widths = width.iter().map(|w| super::muse_spec::Width::parse(w)).collect::<Result<Vec<_>>>()?;
+            super::muse_spec::spec_bench(&model, &drafter, &source, &filler, &ctx, n, &widths, chunk, adapter.as_deref())
+        }
+        MuseCmd::DraftDump {
+            model,
+            drafter,
+            fixture,
+            out,
+            cuts,
+            step,
+            chunk,
+        } => super::muse_spec::draft_dump(&model, &drafter, &fixture, &out, cuts, step, chunk),
         MuseCmd::Vision {
             model,
             image,
@@ -456,7 +565,7 @@ fn vision_model<'a>(dir: &Path, s: &quench6k_cuda::Stream, img: &ImageArgs, slot
 
 /// The image rows of a fixture's sequence `tokens`: its images from `--image` files, else its reference pixel
 /// arrays (image-N-pixel_values.npy); the reference's rows with `--reference-rows`. None without images.
-fn fixture_images(
+pub(crate) fn fixture_images(
     dir: &Path,
     s: &quench6k_cuda::Stream,
     fixture: &Path,
@@ -614,7 +723,7 @@ fn gib(b: usize) -> f64 {
     b as f64 / (1u64 << 30) as f64
 }
 
-fn load(
+pub(crate) fn load(
     dir: &Path,
     mlp: Option<&str>,
     layers: Option<usize>,
@@ -645,7 +754,7 @@ pub(crate) fn load_serve(dir: &Path, adapter: Option<&Path>) -> Result<(Model, q
     load_with(dir, None, None, adapter)
 }
 
-fn load_with(dir: &Path, mlp: Option<&str>, layers: Option<usize>, adapter: Option<&Path>) -> Result<(Model, quench6k_cuda::Stream)> {
+pub(crate) fn load_with(dir: &Path, mlp: Option<&str>, layers: Option<usize>, adapter: Option<&Path>) -> Result<(Model, quench6k_cuda::Stream)> {
     let (mut m, s) = load(dir, mlp, layers)?;
     if let Some(a) = adapter {
         let o = quench6k_engine::muse::overlay::Overlay::load(a, &m, &s)?;
@@ -666,7 +775,7 @@ fn load_with(dir: &Path, mlp: Option<&str>, layers: Option<usize>, adapter: Opti
 
 /// The overlay scale of the commands' sequences: 1 with an overlay loaded (QUENCH6K_ADAPTER_SCALE: another
 /// scale, e.g. 0 for the base model with it loaded), else 0.
-fn overlay_scale(m: &Model) -> f32 {
+pub(crate) fn overlay_scale(m: &Model) -> f32 {
     let set = std::env::var("QUENCH6K_ADAPTER_SCALE").ok().and_then(|v| v.parse().ok());
     if m.overlay.is_some() { set.unwrap_or(1.0) } else { 0.0 }
 }
@@ -878,7 +987,7 @@ fn check_weights(dir: &Path, layers: Option<usize>, bf16: Option<&Path>) -> Resu
 }
 
 /// A fixture's tokens and prompt length: sequence.json, or prompt.json's prompt_ids (prompt only).
-fn sequence(fixture: &Path) -> Result<(Vec<i32>, usize)> {
+pub(crate) fn sequence(fixture: &Path) -> Result<(Vec<i32>, usize)> {
     #[derive(serde::Deserialize)]
     struct Sequence {
         tokens: Vec<i32>,
@@ -906,7 +1015,7 @@ fn sequence(fixture: &Path) -> Result<(Vec<i32>, usize)> {
     Ok((ids, n))
 }
 
-fn prompt_of(fixture: &Path) -> Result<Vec<i32>> {
+pub(crate) fn prompt_of(fixture: &Path) -> Result<Vec<i32>> {
     let (tokens, pl) = sequence(fixture)?;
     Ok(tokens[..pl].to_vec())
 }
@@ -1376,7 +1485,7 @@ fn batch_check(
     Ok(ok)
 }
 
-fn gpu_line() -> String {
+pub(crate) fn gpu_line() -> String {
     std::process::Command::new("nvidia-smi")
         .args(["--query-gpu=clocks.sm,temperature.gpu,power.draw,power.limit,clocks_throttle_reasons.active", "--format=csv,noheader"])
         .output()

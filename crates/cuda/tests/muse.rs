@@ -258,7 +258,7 @@ fn w4a16_vs_f64_and_invariant() {
             );
         }
         for m in [1usize, 2, 3, 8, 9, 16] {
-            for cfg in 1..=6 {
+            for cfg in 1..=9 {
                 if m > 8 && [1, 2, 3, 6].contains(&cfg) {
                     continue;
                 }

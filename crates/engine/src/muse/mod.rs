@@ -14,6 +14,7 @@
 //! pair its input scale); norms as FP32 gains. Activations: BF16 into the W4A16 projections (attention, head);
 //! the MLP per [`MlpAct`]. Residual lanes FP32.
 
+pub mod dflash;
 pub mod forward;
 pub mod image;
 pub mod overlay;
@@ -562,6 +563,15 @@ impl Loader<'_> {
             n: rows,
             k,
         })
+    }
+
+    /// A BF16 tensor as stored (dtype and element count checked).
+    fn bf16(&mut self, part: &str, name: &str, shape: &[usize]) -> Result<u64> {
+        let len = self.read(name, DType::BF16, shape)?;
+        let a = self.alloc(part, len)?;
+        self.s.upload_to(a, &self.host[..len])?;
+        self.s.synchronize()?;
+        Ok(a)
     }
 
     /// A norm's FP32 gain: w + offset.

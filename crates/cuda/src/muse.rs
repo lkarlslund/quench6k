@@ -179,6 +179,22 @@ pub mod ffi {
             out: *mut c_void,
             st: Stream,
         ) -> Error;
+        pub fn quench6k_muse_attn_verify(
+            q: *const c_void,
+            gate: *const f32,
+            ldg: c_int,
+            rows: c_int,
+            rpos: *const i32,
+            rseq: *const i32,
+            caches: *const u64,
+            ring: c_int,
+            window: c_int,
+            gmax: c_int,
+            rpc: c_int,
+            part: *mut c_void,
+            out: *mut c_void,
+            st: Stream,
+        ) -> Error;
         pub fn quench6k_muse_w4a16_gemv(
             a: *const c_void,
             lda: c_int,
@@ -948,6 +964,47 @@ pub fn attn_decode(
             n(map.ring),
             n(window),
             n(gmax),
+            pm(part),
+            pm(out),
+            s.raw()
+        )
+    )
+}
+
+/// [`attn_decode`] with the key / value tiles shared by up to `rpc` (2 or 4) consecutive rows of a sequence: the
+/// same partials and output, for verification steps.
+#[allow(clippy::too_many_arguments)]
+pub fn attn_verify(
+    s: &Stream,
+    q: u64,
+    gate: u64,
+    ldg: usize,
+    rows: usize,
+    map: &RowMap,
+    window: usize,
+    gmax: usize,
+    rpc: usize,
+    part: u64,
+    out: u64,
+) -> Result<()> {
+    assert!(
+        map.rpos != 0 && map.caches != 0 && map.kv_step == 0,
+        "attn_verify reads positions and caches from the device"
+    );
+    go!(
+        "muse_attn_verify",
+        ffi::quench6k_muse_attn_verify(
+            p(q),
+            f(gate),
+            n(ldg),
+            n(rows),
+            map.rpos as *const i32,
+            map.rseq as *const i32,
+            map.caches as *const u64,
+            n(map.ring),
+            n(window),
+            n(gmax),
+            n(rpc),
             pm(part),
             pm(out),
             s.raw()
