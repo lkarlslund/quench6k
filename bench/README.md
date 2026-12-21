@@ -27,9 +27,16 @@
 - `kbench.jsonl`: the experiment ledger, one record per kernel configuration measured by `quench6k
   kbench --log` (fields in [dev/KBENCH.md](../dev/KBENCH.md) "Experiment ledger"). Numbers and
   settings only: prompts from real conversations (`quench6k context-ids`) never go in this directory.
-- `results.svg`: rendered from both by `crates/benchplot` (see [DEVELOPMENT.md](../DEVELOPMENT.md)).
+- `mistral5-d4k.ids` contains 4,077 comma-separated Nano token IDs for the synthetic harbour
+  archive prompt. `mistral5.jsonl` stores decode rates as arrays of individual measurements,
+  in tokens per second. The chart and table use the median. For batches, `ctx` and `generate`
+  are arrays of per-request lengths, and the rate is the aggregate. `generate` includes the
+  first token produced during prefill. The reported rate excludes that token. `drafts` is a
+  limit. The `revision` field identifies the measured engine build.
+- `mistral5.svg` and the Nano table use only `mistral5.jsonl`. See the [Nano results](../BENCHMARK.md#mistral-5-nano).
+- `results.svg`: rendered from the two Flash-Next files by `crates/benchplot` (see [DEVELOPMENT.md](../DEVELOPMENT.md)).
 
-One JSON object per line:
+The Flash-Next files use one JSON object per line.
 
 | Field | |
 |---|---|

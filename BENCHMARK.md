@@ -1,5 +1,7 @@
 # Benchmark
 
+## Qwen3.8 Flash-Next
+
 ![Decode and prefill throughput by context length](bench/results.svg)
 
 One request on an RTX PRO 6000 Blackwell at 600 W, compared with NInfer 6000 measured on the same
@@ -41,6 +43,36 @@ top_k 20, 600-token answers to a coding, an explanation and a story prompt): 223
 Two concurrent requests (`batch-check`, greedy, the code and multiturn fixtures, 192 tokens each):
 418 tokens/s together with speculative pair rounds (3.4 tokens per request and round), 276 with
 batched plain steps.
+
+## Mistral 5 Nano
+
+![Nano decode throughput for one request and mixed batches](bench/mistral5.svg)
+
+Greedy decode on one RTX PRO 6000 at 600 W, 21 December 2026. Both engines generated the
+same 256 tokens from the [4,077-token synthetic archive prompt](bench/mistral5-d4k.ids).
+The first token comes from prefill. The quench6k timer covers the remaining 255 tokens
+after a warmup to capture CUDA graphs. NInfer uses its CLI decode timer. Prefill and model
+loading are excluded.
+
+<!-- nano:begin -->
+| Draft limit | quench6k (tok/s) | NInfer (tok/s) |
+|---|---:|---:|
+| Plain | 183.20 | 193.55 |
+| 1 | 275.75 | – |
+| 2 | 273.05 | 288.60 |
+| 3 | 271.70 | – |
+<!-- nano:end -->
+
+The quench6k numbers are medians of six runs per setting at `f8ee78f`, with 8,192-token
+prefill chunks and a 0.7 draft confidence threshold. NInfer `3490cb367` has two plain runs
+and one two-draft run, with its thinking-answer reserve set to zero. A dash means unmeasured.
+One draft was fastest here. Acceptance varies with the prompt.
+
+The batch panel shows aggregate throughput from one `batch-check` run per size with two
+drafts. Each larger batch adds different prompts, including a receipt image at eight requests.
+The timer covers generation after the first token of each request. Outputs, state checksums
+and draft counts matched individual runs. The [measurements](bench/mistral5.jsonl)
+include each prompt length and actual output length.
 
 ## Inkling 2 Mini
 
@@ -161,7 +193,7 @@ greedy, corpus text (`flint bench`: 128 tokens after the prompt; `flint batch-ch
 Tokens per second (8 sequences: summed). The architecture and kernels are the same, so the speed is
 too. SM clock 2.5-2.85 GHz, at most 54 °C. Data: `bench/flint11.jsonl`.
 
-## Method
+## Qwen3.8 Flash-Next method
 
 - `quench6k bench` uses the first N tokens of `bench/context.ids`. The 256K row uses 260,000
   of the 261,760 available tokens. With a target of 256 tokens, plain decode reports the median

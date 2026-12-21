@@ -7,6 +7,8 @@
 //! KV format and context. The Markdown file's text between `<!-- bench:begin -->` and `<!-- bench:end -->` is
 //! replaced with the tables.
 
+mod nano;
+
 use std::collections::BTreeMap;
 use std::fmt::Write;
 
@@ -371,7 +373,7 @@ fn svg(recs: &[Rec], ctxs: &[u64]) -> String {
         DECODE,
         |r| r.decode,
         0.0,
-        "Decode, tokens/s (one request)",
+        "Qwen3.8 Flash-Next · Decode, tokens/s",
     );
     panel(
         &mut s,
@@ -380,7 +382,7 @@ fn svg(recs: &[Rec], ctxs: &[u64]) -> String {
         PREFILL,
         |r| r.prefill,
         440.0,
-        "Prefill, tokens/s",
+        "Qwen3.8 Flash-Next · Prefill, tokens/s",
     );
     legend(&mut s, DECODE, 60.0, 318.0);
     legend(&mut s, PREFILL, 500.0, 318.0);
@@ -476,19 +478,50 @@ fn markdown(recs: &[Rec], ctxs: &[u64]) -> String {
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let (mut inputs, mut svg_out, mut md_out) = (Vec::new(), None, None);
+    let mut nano = false;
     let mut it = args.into_iter();
     while let Some(a) = it.next() {
         match a.as_str() {
+            "--nano" => nano = true,
             "--svg" => svg_out = it.next(),
             "--markdown" => md_out = it.next(),
             _ => inputs.push(a),
         }
     }
     if inputs.is_empty() {
-        bail!("usage: benchplot <records.jsonl>... [--svg out.svg] [--markdown BENCHMARK.md]");
+        bail!("usage: benchplot [--nano] <records.jsonl>... [--svg out.svg] [--markdown BENCHMARK.md]");
     }
+    let (image, md, section) = if nano {
+        let [path] = inputs.as_slice() else {
+            bail!("--nano needs one Nano JSONL file");
+        };
+        let (image, md) = nano::render(&std::fs::read_to_string(path)?)?;
+        (image, md, "nano")
+    } else {
+        let (image, md) = qwen(&inputs)?;
+        (image, md, "bench")
+    };
+    if let Some(path) = svg_out {
+        std::fs::write(&path, image)?;
+    }
+    match md_out {
+        Some(path) => {
+            let text = std::fs::read_to_string(&path)?;
+            let (b, e) = (format!("<!-- {section}:begin -->"), format!("<!-- {section}:end -->"));
+            let (i, j) = (
+                text.find(&b).with_context(|| format!("no {b} marker"))?,
+                text.find(&e).with_context(|| format!("no {e} marker"))?,
+            );
+            std::fs::write(&path, format!("{}{b}\n{md}{}", &text[..i], &text[j..]))?;
+        }
+        None => print!("{md}"),
+    }
+    Ok(())
+}
+
+fn qwen(inputs: &[String]) -> Result<(String, String)> {
     let mut latest: BTreeMap<_, Rec> = BTreeMap::new();
-    for path in &inputs {
+    for path in inputs {
         let text = std::fs::read_to_string(path).with_context(|| path.clone())?;
         for (i, line) in text
             .lines()
@@ -510,21 +543,5 @@ fn main() -> Result<()> {
     if ctxs.is_empty() {
         bail!("no quench6k records");
     }
-    if let Some(path) = svg_out {
-        std::fs::write(&path, svg(&recs, &ctxs))?;
-    }
-    let md = markdown(&recs, &ctxs);
-    match md_out {
-        Some(path) => {
-            let text = std::fs::read_to_string(&path)?;
-            let (b, e) = ("<!-- bench:begin -->", "<!-- bench:end -->");
-            let (i, j) = (
-                text.find(b).context("no bench:begin marker")?,
-                text.find(e).context("no bench:end marker")?,
-            );
-            std::fs::write(&path, format!("{}{b}\n{md}{}", &text[..i], &text[j..]))?;
-        }
-        None => print!("{md}"),
-    }
-    Ok(())
+    Ok((svg(&recs, &ctxs), markdown(&recs, &ctxs)))
 }

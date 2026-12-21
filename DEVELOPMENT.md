@@ -147,6 +147,11 @@ target/release/quench6k mistral5 mtp-check --model "$M" --ids-file "$P" --n 256 
     --chunk 8192 --reps 2 --widths 1,2,3 --stop-conf 0.7 --save out/m5-tokens
 ```
 
+For the published 4K run use `P=bench/mistral5-d4k.ids`, pass `--stop 999999` to run for the full
+256 tokens, and repeat the prompt six times after `--ids-file` in the same process. The batch chart
+uses `batch-check --mtp 2 --sizes 2,4,8 --n 80` on code, danish, think-max, tool-result,
+vision-receipt and multiturn, then the first 2,017 IDs of the archive prompt and the full prompt.
+
 For cross-engine measurements, match the power limit, prompt, stop conditions and reasoning settings.
 Compare the saved output IDs and report the actual token count. Record whether each timer includes
 graph capture.
@@ -176,6 +181,8 @@ quench6k bench --model $M --ctx ... --mtp 6 --adaptive --json bench/results.json
 quench6k bench --model $M --ctx ... --mtp 6 --adaptive --sampled --json bench/results.jsonl
 cargo run --release -p quench6k-benchplot -- bench/ninfer-6000.jsonl bench/results.jsonl \
     --svg bench/results.svg --markdown BENCHMARK.md
+cargo run --release -p quench6k-benchplot -- --nano bench/mistral5.jsonl \
+    --svg bench/mistral5.svg --markdown BENCHMARK.md
 ```
 
 `bench/README.md` describes the corpus and the record format. Before timing, `bench` checks 64 greedy
