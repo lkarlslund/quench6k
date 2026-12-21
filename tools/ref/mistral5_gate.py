@@ -51,13 +51,31 @@ import math
 import pathlib
 import sys
 
+import numpy as np
+
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-from mistral5_compare import compare, load  # noqa: E402
+import mistral5_compare  # noqa: E402
+
+
+def load(stem, sequence=None):
+    a = mistral5_compare.load(stem, strict=True)
+    if sequence is not None:
+        targets = np.asarray(sequence["tokens"][1:])
+        if a["P"] != len(targets) or a["meta"]["prompt_len"] != sequence["prompt_len"]:
+            raise ValueError(f"{stem}: scores do not cover the fixture")
+        ranked = a["ids"] == targets[:, None]
+        i, j = np.nonzero(ranked)
+        if (a["lp"][i, j] != a["tlp"][i]).any() or ((~ranked.any(axis=1)) & (a["tlp"] > a["lp"][:, -1])).any():
+            raise ValueError(f"{stem}: target logit disagrees with ranking")
+    return a
 
 
 def comp(base, other):
-    r = compare(base, other)
-    return r.get("completion")
+    # The diagnostic comparator permits a common prefix. A gate must score every completion position.
+    for key in ("positions", "prompt_len", "top_k"):
+        if base["meta"][key] != other["meta"][key]:
+            raise ValueError(f"{base['name']} vs {other['name']}: {key} mismatch")
+    return mistral5_compare.compare(base, other, completion_only=True)["completion"]
 
 
 def main():
@@ -83,19 +101,21 @@ def main():
            f"{'B-fork top1':>11s} {'KL':>8s} | {'floor top1':>10s} {'KL':>8s} | {'dNLL':>7s} | verdict")
     print(hdr)
     for fx in args.fixtures:
-        eng = load(pathlib.Path(args.engine) / f"{fx}{args.suffix}")
-        b = load(pathlib.Path(args.ref) / f"{fx}-B")
-        fk = load(pathlib.Path(args.fork) / fx / "fork")
+        seq_file = pathlib.Path(args.fork) / fx / "sequence.json"
+        seq = json.loads(seq_file.read_text()) if seq_file.exists() else None
+        eng = load(pathlib.Path(args.engine) / f"{fx}{args.suffix}", seq)
+        b = load(pathlib.Path(args.ref) / f"{fx}-B", seq)
+        fk = load(pathlib.Path(args.fork) / fx / "fork", seq)
         eb, ef, bf = comp(b, eng), comp(fk, eng), comp(fk, b)
         emb_src = ""
         if args.fork_embeds and (pathlib.Path(args.fork_embeds) / f"{fx}.bin").exists():
-            ef, emb_src = comp(fk, load(pathlib.Path(args.fork_embeds) / fx)), ", fork embeds"
+            ef, emb_src = comp(fk, load(pathlib.Path(args.fork_embeds) / fx, seq)), ", fork embeds"
         floor, floor_src = None, "B-fork"
         if args.rerun:
             for name in ("fork", "fork-rep1"):
                 p = pathlib.Path(args.rerun) / fx / name
                 if p.with_suffix(".bin").exists() and p.resolve() != (pathlib.Path(args.fork) / fx / "fork").resolve():
-                    floor, floor_src = comp(fk, load(p)), "fork-fork"
+                    floor, floor_src = comp(fk, load(p, seq)), "fork-fork"
                     break
         if floor is None:
             floor = bf
@@ -118,7 +138,7 @@ def main():
             agg["dnll"] += abs(eb["nll_b"] - eb["nll_a"]) * w
             agg["fork_dnll"] += abs(bf["nll_b"] - bf["nll_a"]) * w
             if args.base:
-                be = comp(b, load(pathlib.Path(args.base) / f"{fx}{args.suffix}"))
+                be = comp(b, load(pathlib.Path(args.base) / f"{fx}{args.suffix}", seq))
                 agg["base_kl"] += be["mean_kl"] * w
                 agg["base_miss"] += round((1 - be["top1_agree_ties"]) * w)
                 agg["base_dnll"] += abs(be["nll_b"] - be["nll_a"]) * w

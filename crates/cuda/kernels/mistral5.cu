@@ -2021,7 +2021,11 @@ __global__ void __launch_bounds__(512) attention_scores_kernel(const float* __re
 
 // Ring depth (tiles of 32 keys), threads (dims) per block, most keys of the decode path.
 constexpr int REC_S = 8, REC_T = 64, REC_KMAX = 2048;
+static_assert(REC_T == 64 && REC_KMAX == REC_T * 32);
 
+// Pad each score array to an even word count so the ring after both arrays and the indices stays 16-byte aligned.
+__host__ __device__ constexpr int rec_pitch(int k) { return (k + k / 32 + 1) & ~1; }
+constexpr int rec_words(int k) { return 2 * rec_pitch(k) + k; }
 
 // Part 2: block (row, head, quarter of the dims) of REC_T threads: prefix max, corrections and probabilities
 // into shared memory, then thread d runs acc[d] = fmaf(p, v[d], acc[d] * corr) over the keys in order; l as in
@@ -2032,56 +2036,64 @@ __global__ void __launch_bounds__(REC_T) attention_rec_kernel(const uint8_t* __r
                                                                const float* __restrict__ sc, float* out, int ldo) {
     pdl_wait();
     pdl_launch_dependents();
-    extern __shared__ __align__(16) float rec_smem[];  // corr [k], p [k], idx [k], V ring, scale ring
-    float* cs = rec_smem;
-    float* ps = rec_smem + k;
-    int* ids = reinterpret_cast<int*>(rec_smem + 2 * k);
-    __shared__ float seg[REC_T];
+    extern __shared__ __align__(16) float rec_smem[];  // corr [k/32][33], p [k/32][33], idx [k], V ring, scale ring
+    // One segment per thread. Stage the scores in coalesced order, padding each
+    // 32-key segment so each thread's j-th score resides in a separate bank.
+    constexpr int STRIDE = 33;
     const int r = blockIdx.x, h = blockIdx.y, dq = blockIdx.z, tid = threadIdx.x;
     const int n = count[r];
+    const int tiles = (n + 31) / 32;
     const float* d = sc + ((size_t)r * AH + h) * k;
-    // Prefix max: thread t owns keys [t * per, + per) (per <= REC_PER: k <= REC_KMAX); its scores and indices
-    // are loaded at once.
-    constexpr int REC_PER = REC_KMAX / REC_T;
-    const int per = (n + REC_T - 1) / REC_T;
-    const int b0 = min(n, tid * per), b1 = min(n, b0 + per);
-    float dv[REC_PER];
-    int iv[REC_PER];
-    float m = -INFINITY;
+    const int padded = rec_pitch(k);
+    float* cs = rec_smem;
+    float* ps = rec_smem + padded;
+    int* ids = reinterpret_cast<int*>(rec_smem + 2 * padded);
+    const int lane = tid & 31;
 #pragma unroll
-    for (int j = 0; j < REC_PER; ++j)
-        if (b0 + j < b1) {
-            dv[j] = d[b0 + j];
-            iv[j] = sel[(size_t)r * k + b0 + j];
+    for (int j = 0; j < REC_KMAX; j += REC_T) {
+        const int i = j + tid;
+        if (i < n) {
+            cs[i + i / 32] = d[i];
+            ids[i] = sel[(size_t)r * k + i];
         }
-#pragma unroll
-    for (int j = 0; j < REC_PER; ++j)
-        if (b0 + j < b1) m = fmaxf(m, dv[j]);
-    seg[tid] = m;
+    }
     __syncthreads();
-    float before = -INFINITY;  // max over all earlier segments (exact in any order)
-    for (int t = 0; t < tid; ++t) before = fmaxf(before, seg[t]);
-    m = before;
+    float dv[32], m = -INFINITY;
 #pragma unroll
-    for (int j = 0; j < REC_PER; ++j)
-        if (b0 + j < b1) {
-            const int i = b0 + j;
-            const float di = dv[j];
-            const float mn = fmaxf(m, di);
-            cs[i] = expf(m - mn);
-            ps[i] = expf(di - mn);
-            ids[i] = iv[j];
+    for (int j = 0; j < 32; ++j) {
+        dv[j] = tid * 32 + j < n ? cs[tid * STRIDE + j] : -INFINITY;
+        m = fmaxf(m, dv[j]);
+    }
+    // Exclusive maximum of the earlier segments, first within each warp,
+    // then bring the first warp's maximum into the second.
+    __shared__ float first;
+    const float segmax = m;
+#pragma unroll
+    for (int offset = 1; offset < 32; offset *= 2) m = fmaxf(m, __shfl_up_sync(0xffffffff, m, offset));
+    if (tid == 31) first = m;
+    __syncthreads();
+    m = __shfl_up_sync(0xffffffff, m, 1);
+    if (!lane) m = -INFINITY;
+    if (tid >= 32) m = fmaxf(m, first);
+    __shared__ int changed[REC_T];
+    changed[tid] = segmax > m || !isfinite(m);
+    if (tid < tiles) {
+#pragma unroll
+        for (int j = 0; j < 32; ++j) {
+            const float mn = fmaxf(m, dv[j]);
+            cs[tid * STRIDE + j] = expf(m - mn);
+            ps[tid * STRIDE + j] = expf(dv[j] - mn);
             m = mn;
         }
+    }
     __syncthreads();
     // This block's REC_T bytes of the V rows and their scale, 32 keys per tile, through an REC_S-deep cp.async
     // ring: 32 x (REC_T / 16) pieces of 16 B and one scale per key.
     constexpr int EB = B16 ? 2 : 1;                                   // bytes per V value
     constexpr int PIECES = 32 * REC_T * EB / 16;
-    uint8_t* vring = reinterpret_cast<uint8_t*>(rec_smem + 3 * k);  // [REC_S][32][REC_T * EB]
-    float* sring = rec_smem + 3 * k + REC_S * 32 * REC_T * EB / 4;    // [REC_S][32]
+    uint8_t* vring = reinterpret_cast<uint8_t*>(rec_smem + 2 * padded + k);  // [REC_S][32][REC_T * EB]
+    float* sring = rec_smem + 2 * padded + k + REC_S * 32 * REC_T * EB / 4;    // [REC_S][32]
     const int d0 = dq * REC_T;
-    const int tiles = (n + 31) / 32;
     auto issue = [&](int tl) {
         const int slot = tl % REC_S;
         const bool ok = tl < tiles;
@@ -2113,14 +2125,21 @@ __global__ void __launch_bounds__(REC_T) attention_rec_kernel(const uint8_t* __r
         float cr[32], pp[32], vv[32];
 #pragma unroll
         for (int j = 0; j < 32; ++j) {
-            cr[j] = cs[base + j];
-            pp[j] = ps[base + j];
+            cr[j] = cs[tl * STRIDE + j];
+            pp[j] = ps[tl * STRIDE + j];
             if constexpr (B16)
                 vv[j] = bf_bits(vt16[j * REC_T]);
             else
                 vv[j] = e4m3_value(vt[j * REC_T]) * st[j];
         }
-        if (cnt == 32) {
+        // With no new maximum every correction is exactly 1. Keep the same FMA order.
+        if (cnt == 32 && !changed[tl]) {
+#pragma unroll
+            for (int j = 0; j < 32; ++j) {
+                l = l + pp[j];
+                acc = fmaf(pp[j], vv[j], acc);
+            }
+        } else if (cnt == 32) {
 #pragma unroll
             for (int j = 0; j < 32; ++j) {
                 l = l * cr[j] + pp[j];
@@ -3342,11 +3361,17 @@ SQ_DEVICE void nv_part(const NvPart& P, int bl, const float* __restrict__ X, int
     if (any && ks < chunks) cur.load(P, row0, K, ks, lane);
     pdl_wait();
     pdl_launch_dependents();
+    // When multiple rows share a staged X, form hi + lo once per block instead of once
+    // per consuming warp. The router always uses the unrounded FP32 input.
+    constexpr bool stage_split = XS && (MT == 2 || MT == 4);
     if constexpr (XS) {
         // The block's copy of X [M, K], read from L2.
         for (int i = 4 * threadIdx.x; i < M * K; i += 4 * NV_WARPS * 32) {
             const int t = i / K, k = i - t * K;
             float4 q = __ldcg(reinterpret_cast<const float4*>(X + (size_t)t * ldx + k));
+            if (stage_split && !P.raw) {
+                q = make_float4(nv_x<SPLIT>(q.x), nv_x<SPLIT>(q.y), nv_x<SPLIT>(q.z), nv_x<SPLIT>(q.w));
+            }
             *reinterpret_cast<float4*>(xs + i) = q;
         }
         __syncthreads();
@@ -3371,7 +3396,7 @@ SQ_DEVICE void nv_part(const NvPart& P, int bl, const float* __restrict__ X, int
                 x[t][0] = q0.x, x[t][1] = q0.y, x[t][2] = q0.z, x[t][3] = q0.w;
                 x[t][4] = q1.x, x[t][5] = q1.y, x[t][6] = q1.z, x[t][7] = q1.w;
             }
-            if (!P.raw) {
+            if (!stage_split && !P.raw) {
 #pragma unroll
                 for (int j = 0; j < 8; ++j) x[t][j] = nv_x<SPLIT>(x[t][j]);
             }
@@ -3645,12 +3670,14 @@ static cudaError_t attention_launch(const float* proj, int ld, int qcol, const u
     }
     // Prefill (engine calls pass part): the tiled per-row kernel (the same bits as attention_kernel).
     if (part && T > part_rows) M5_LAUNCH(sq_launch(attention_tile_kernel<B16>, T, AT_THREADS, 0, st, proj, ld, qcol, kv, kvs, sel, count, k, out, ldo));
-    if (part && T <= part_rows && k <= REC_KMAX) {
+    // The recurrence reads whole 32-key tiles and places a 16-byte aligned copy ring after
+    // the padded scores and indices. For unpadded strides use the per-row kernel below.
+    if (part && T <= part_rows && k <= REC_KMAX && k % 32 == 0) {
         static bool attr = false;
         const size_t ring = REC_S * 32 * (REC_T * (B16 ? 2 : 1) + sizeof(float));
-        const size_t smem = 3 * (size_t)k * sizeof(float) + ring;
+        const size_t smem = rec_words(k) * sizeof(float) + ring;
         if (!attr) {
-            const cudaError_t e = cudaFuncSetAttribute(attention_rec_kernel<B16>, cudaFuncAttributeMaxDynamicSharedMemorySize, 3 * REC_KMAX * sizeof(float) + ring);
+            const cudaError_t e = cudaFuncSetAttribute(attention_rec_kernel<B16>, cudaFuncAttributeMaxDynamicSharedMemorySize, rec_words(REC_KMAX) * sizeof(float) + ring);
             if (e != cudaSuccess) return e;
             attr = true;
         }

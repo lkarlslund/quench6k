@@ -777,7 +777,7 @@ fn attention_split_matches_rows() {
     let (ah, ad, k) = (m5::AH, m5::AD, 2048usize);
     let nkeys = 5000usize;
     let ld = m5::A_PROJ;
-    let counts = [1usize, 31, 33, 700, 2048];
+    let counts = [1usize, 31, 33, 700, 2048, 32, 63, 64, 1023, 1024, 1025, 2047];
     let t = counts.len();
     let mut proj = vec![0f32; t * ld];
     for v in proj.iter_mut() {
@@ -807,6 +807,33 @@ fn attention_split_matches_rows() {
     let ga = s.download::<u32>(a.addr(), t * ah * ad).unwrap();
     let gb = s.download::<u32>(b.addr(), t * ah * ad).unwrap();
     assert_eq!(ga, gb, "split vs per-row bits");
+    // Row 2 has 33 selected keys. A packed 33-key stride must work even though the decode
+    // kernel's shared-memory ring and whole-tile reads require padding.
+    let r = 2;
+    m5::attention(
+        &s, dp.addr() + (r * ld * 4) as u64, ld, dkv.addr(), dks.addr(), dsel.addr() + (r * k * 4) as u64,
+        dcnt.addr() + (r * 4) as u64, counts[r], 1, b.addr(), ah * ad, part.addr(),
+    ).unwrap();
+    assert_eq!(s.download::<u32>(b.addr(), ah * ad).unwrap(), ga[r * ah * ad..(r + 1) * ah * ad]);
+    // Odd numbers of complete tiles still need an aligned V ring. Exercise both cache
+    // formats, including a tail that crosses the boundary between the two warps.
+    let kv16: Vec<u16> = (0..nkeys * 2 * ad).map(|_| (rng.next().to_bits() >> 16) as u16).collect();
+    let dkv16 = upload(&s, &kv16);
+    for (stride, count) in [(32, 32), (96, 95), (1056, 1025), (2048, 2048)] {
+        let dc = upload(&s, &[count as i32]);
+        let ids = dsel.addr() + (4 * k * 4) as u64; // The full 2048-key row.
+        for bf16 in [false, true] {
+            for (dst, scratch) in [(a.addr(), 0), (b.addr(), part.addr())] {
+                if bf16 {
+                    m5::attention16(&s, dp.addr(), ld, dkv16.addr(), ids, dc.addr(), stride, 1, dst, ah * ad, scratch).unwrap();
+                } else {
+                    m5::attention(&s, dp.addr(), ld, dkv.addr(), dks.addr(), ids, dc.addr(), stride, 1, dst, ah * ad, scratch).unwrap();
+                }
+            }
+            assert_eq!(s.download::<u32>(a.addr(), ah * ad).unwrap(), s.download::<u32>(b.addr(), ah * ad).unwrap(),
+                       "stride {stride}, count {count}, bf16 {bf16}");
+        }
+    }
     // CPU f64.
     let e4 = |c: u8| -> f64 { e4m3(c) as f64 };
     let mut worst = 0f64;
@@ -2620,7 +2647,7 @@ fn nv_matches_fp64_and_is_batch_invariant() {
                 }
                 assert!(worst < 4e-6, "n {n} k {kk} fmt {fmt} split {split}: error {worst:.2e} of sum |w x|");
                 // Each row alone, and with fewer rows: the same bits.
-                for m in [1usize, 3, 8] {
+                for m in [1usize, 2, 3, 4, 8] {
                     for t0 in [0usize, mmax - m] {
                         let y1 = zeroed(m * n * 4);
                         m5::nv(&s, dx.addr() + (t0 * kk * 4) as u64, kk, kk, m, split, &[part(y1.addr())]).unwrap();

@@ -7,6 +7,7 @@ use anyhow::{Context, Result, ensure};
 use clap::Subcommand;
 use quench6k_cuda::kernels as k;
 use quench6k_engine::checkpoint::Checkpoint;
+use quench6k_engine::oracle::Distributions;
 use quench6k_engine::mistral5::forward::{MAX_DRAFTS, MAX_VERIFY, State, TOP_K, Workspace};
 use quench6k_engine::mistral5::vision::{self as m5v, ImageRows, Vision};
 use quench6k_engine::mistral5::{self as m5e, Config, Model};
@@ -196,6 +197,7 @@ pub fn run(cmd: Mistral5Cmd) -> Result<()> {
         Mistral5Cmd::Plan { model, device_gib, ctx } => plan(&model, device_gib, ctx),
         Mistral5Cmd::CheckWeights { model, out, mxfp8, mxfp4 } => check_weights(&model, &out, &mxfp8, mxfp4.as_deref()),
         Mistral5Cmd::Score { model, fixture, out, suffix, chunk, limit, dump, repeat, image_embeds, mtp, dump_h } => {
+            ensure!(repeat > 0 && !fixture.is_empty(), "score needs at least one fixture and a positive repeat count");
             let (m, s) = load(&model)?;
             let vision = if image_embeds.is_none() && fixture.iter().any(|f| f.join("image-0.npy").exists()) { Some(Vision::load(&model, &s)?) } else { None };
             for f in &fixture {
@@ -203,14 +205,12 @@ pub fn run(cmd: Mistral5Cmd) -> Result<()> {
                 let path = out.join(format!("{name}{suffix}"));
                 let first = score(&m, vision.as_ref(), image_embeds.as_deref(), &s, f, &path, chunk, limit, dump.as_deref(), mtp, dump_h)?;
                 for r in 1..repeat {
-                    let again = score(&m, vision.as_ref(), image_embeds.as_deref(), &s, f, &out.join(format!("{name}{suffix}-repeat")), chunk, limit, None, false, false)?;
-                    let differ: Vec<usize> = (0..first.lse.len())
-                        .filter(|&p| {
-                            first.lse[p].to_bits() != again.lse[p].to_bits()
-                                || first.top_logits[p * TOP_K..(p + 1) * TOP_K] != again.top_logits[p * TOP_K..(p + 1) * TOP_K]
-                        })
-                        .collect();
-                    println!("{name}: repeat {r}: {} of {} positions differ from the first run {:?}", differ.len(), first.lse.len(), &differ[..differ.len().min(12)]);
+                    let again = score(&m, vision.as_ref(), image_embeds.as_deref(), &s, f, &out.join(format!("{name}{suffix}-repeat")), chunk, limit, None, mtp, false)?;
+                    ensure!(first.len() == again.len(), "{name}: repeat {r}: missing scores");
+                    for (a, b) in first.iter().zip(&again) {
+                        check_repeat(a, b).with_context(|| format!("{name}: repeat {r}, {}", a.meta.extra["mode"]))?;
+                    }
+                    println!("{name}: repeat {r}: identical");
                 }
             }
             Ok(())
@@ -384,12 +384,16 @@ fn check_weights(dir: &Path, out: &Path, mx8: &[String], mx4: Option<&str>) -> R
 }
 
 fn sequence(fixture: &Path) -> Result<(Vec<i32>, usize)> {
-    let seq: serde_json::Value = serde_json::from_slice(
-        &std::fs::read(fixture.join("sequence.json")).with_context(|| format!("{}/sequence.json", fixture.display()))?,
-    )?;
-    let tokens: Vec<i32> = seq["tokens"].as_array().context("sequence.json: tokens")?.iter().map(|v| v.as_i64().unwrap_or(0) as i32).collect();
-    let pl = (seq["prompt_len"].as_u64().unwrap_or(0) as usize).min(tokens.len());
-    Ok((tokens, pl))
+    #[derive(serde::Deserialize)]
+    struct Sequence {
+        tokens: Vec<i32>,
+        prompt_len: usize,
+    }
+    let path = fixture.join("sequence.json");
+    let Sequence { tokens, prompt_len } = serde_json::from_slice(&std::fs::read(&path).with_context(|| path.display().to_string())?)
+        .with_context(|| format!("invalid {}", path.display()))?;
+    ensure!((1..=tokens.len()).contains(&prompt_len), "sequence.json: prompt_len {prompt_len} for {} tokens", tokens.len());
+    Ok((tokens, prompt_len))
 }
 
 fn vision(model: Option<&Path>, fixture: Option<&Path>, files: &[PathBuf], out: &Path, preprocess_only: bool, layers: bool, repeat: usize) -> Result<()> {
@@ -430,6 +434,23 @@ fn vision(model: Option<&Path>, fixture: Option<&Path>, files: &[PathBuf], out: 
     Ok(())
 }
 
+/// Compare every stored score, including the target even when it falls outside the top K.
+fn check_repeat(a: &Distributions, b: &Distributions) -> Result<()> {
+    ensure!(a.meta.positions == b.meta.positions && a.meta.top_k == b.meta.top_k, "different score dimensions");
+    let k = a.meta.top_k;
+    for i in 0..a.meta.positions {
+        let rank = i * k..(i + 1) * k;
+        ensure!(
+            a.lse[i].to_bits() == b.lse[i].to_bits()
+                && a.target[i].to_bits() == b.target[i].to_bits()
+                && a.top_ids[rank.clone()] == b.top_ids[rank.clone()]
+                && a.top_logits[rank.clone()].iter().zip(&b.top_logits[rank]).all(|(x, y)| x.to_bits() == y.to_bits()),
+            "scores differ at position {i}"
+        );
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn score(
     model: &Model,
@@ -443,13 +464,15 @@ fn score(
     dump: Option<&Path>,
     mtp: bool,
     dump_h: bool,
-) -> Result<quench6k_engine::oracle::Distributions> {
+) -> Result<Vec<Distributions>> {
     let (mut tokens, prompt_len) = sequence(fixture)?;
     if limit > 0 {
         tokens.truncate(limit);
     }
     ensure!(tokens.len() >= 2, "{}: fewer than two tokens", fixture.display());
+    let prompt_len = prompt_len.min(tokens.len());
     let vocab = model.cfg.vocab;
+    ensure!(tokens.iter().all(|&x| x >= 0 && (x as usize) < vocab), "token id outside the vocabulary");
     let head_rows = 64;
     let cap = tokens.len() + 8;
     let mut ws = Workspace::new(model, chunk, head_rows, cap)?;
@@ -536,7 +559,7 @@ fn score(
     extra.insert("mode".into(), "teacher_forced".into());
     extra.insert("chunk".into(), chunk.into());
     extra.insert("seconds".into(), ((secs * 10.0).round() / 10.0).into());
-    let d = quench6k_engine::oracle::Distributions {
+    let d = Distributions {
         meta: quench6k_engine::oracle::DistributionMeta {
             engine: "quench6k-mistral5".into(),
             format: "oracle.distributions/1".into(),
@@ -553,34 +576,41 @@ fn score(
     if let Some(dir) = out.parent() {
         std::fs::create_dir_all(dir)?;
     }
+    d.validate(&tokens, prompt_len)?;
     d.save(out)?;
     if dump_h {
         let name = format!("{}-h.f32", out.file_name().unwrap_or_default().to_string_lossy());
         std::fs::write(out.with_file_name(name), hidden.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>())?;
     }
+    let mut scores = Vec::new();
     if mtp {
         ensure!(md.0.len() == pm, "MTP step 1: {} of {pm} positions", md.0.len());
         let mut extra = d.meta.extra.clone();
         extra.insert("mode".into(), "teacher_forced_mtp".into());
         extra.insert("mtp_step".into(), 1.into());
-        let dm = quench6k_engine::oracle::Distributions {
-            meta: quench6k_engine::oracle::DistributionMeta { positions: pm, extra, ..d.meta.clone() },
+        let dm = Distributions {
+            meta: quench6k_engine::oracle::DistributionMeta { positions: pm, prompt_len: prompt_len.min(pm + 1), extra, ..d.meta.clone() },
             lse: md.0,
             target: md.1,
             top_ids: md.2,
             top_logits: md.3,
         };
         let name = format!("{}-mtp1", out.file_name().unwrap_or_default().to_string_lossy());
+        if pm > 0 {
+            dm.validate(&tokens[1..], dm.meta.prompt_len)?;
+        }
         dm.save(&out.with_file_name(name))?;
         let top1 = (0..pm).filter(|&q| dm.top_ids[q * TOP_K] == tokens[q + 2]).count() as f64 / pm.max(1) as f64;
         let nll: f64 = dm.logprob().iter().map(|v| -v).sum::<f64>() / pm.max(1) as f64;
         let tail = (prompt_len.saturating_sub(1)..pm).collect::<Vec<_>>();
         let top1c = tail.iter().filter(|&&q| dm.top_ids[q * TOP_K] == tokens[q + 2]).count() as f64 / tail.len().max(1) as f64;
         println!("{}: MTP step 1: top-1 {top1:.3} (completion {top1c:.3}), mean NLL {nll:.4}", fixture.display());
+        scores.push(dm);
     }
     let nll: f64 = d.logprob().iter().map(|v| -v).sum::<f64>() / p as f64;
     println!("{}: {p} positions in {secs:.1}s ({:.0} tok/s), mean NLL {nll:.4}", fixture.display(), tokens.len() as f64 / secs);
-    Ok(d)
+    scores.push(d);
+    Ok(scores)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1040,4 +1070,33 @@ fn mtp_check(model: &Model, s: &quench6k_cuda::Stream, dir: &Path, prompts: &[Pr
         model.draft_sel.store(0, std::sync::atomic::Ordering::Relaxed);
     }
     Ok(all_same)
+}
+
+#[test]
+fn repeat_checks_all_score_bits() {
+    let scores = || Distributions {
+        meta: quench6k_engine::oracle::DistributionMeta {
+            engine: "test".into(),
+            format: "oracle.distributions/1".into(),
+            positions: 1,
+            prompt_len: 1,
+            top_k: 2,
+            extra: Default::default(),
+        },
+        lse: vec![2.0],
+        target: vec![-1.0],
+        top_ids: vec![2, 3],
+        top_logits: vec![1.0, 0.0],
+    };
+    let a = scores();
+    check_repeat(&a, &scores()).unwrap();
+    let mut b = scores();
+    b.target[0] = -1.5;
+    assert!(check_repeat(&a, &b).is_err());
+    let mut b = scores();
+    b.top_ids[1] = 4;
+    assert!(check_repeat(&a, &b).is_err());
+    let mut b = scores();
+    b.top_logits[1] = -0.0;
+    assert!(check_repeat(&a, &b).is_err());
 }

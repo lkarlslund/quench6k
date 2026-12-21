@@ -110,6 +110,47 @@ for Flash-Next and Qwen4-35B-A3B; a change meant for one model must leave the ot
 unchanged. `cargo test -p quench6k-cuda --test qwen4_shape` runs the code paths only Qwen4's shape takes
 (it sets the process's shape, so it is a test binary of its own).
 
+### Mistral 5 Nano
+
+The Mistral 5 gate uses a precise PyTorch reference and the published model's vLLM fork. Use the same
+fixture names and first deployed build for each comparison. Keep the text aggregate separate from the
+image fixtures. Set `M` to the consolidated checkpoint, `R` to the local reference directory and `BASE`
+to the directory of scores from the first deployed build. The following checks exercise GPU kernels,
+cached graphs across slot replacement, and score repeatability.
+
+```sh
+python3 -m unittest discover -s tools/ref -p test_mistral5_gate.py
+cargo test --release -p quench6k-cuda --test mistral5 --test mistral5_vision -- --test-threads=1
+QUENCH6K_TEST_MISTRAL5="$M" cargo test --release -p quench6k-engine graph_replay_after_slot_replacement -- --ignored
+target/release/quench6k mistral5 score --model "$M" --fixture "$R"/oracle/fork/*/ \
+    --chunk 8192 --mtp --repeat 2 --out out/m5-scores
+python3 -I tools/ref/mistral5_gate.py --policy ref --base "$BASE" --engine out/m5-scores \
+    --ref "$R/ref" --fork "$R/oracle/fork" --rerun "$R/oracle/fork-rerun" \
+    capital-short code danish long-100k long-24k long-6k multiturn prose \
+    think-default think-high think-low think-max tool-call tool-result
+```
+
+For vision, run the gate on `vision-shapes vision-multi vision-receipt vision-chart` without the text
+base. Use each engine's own image embeddings for the precision check. To isolate the text path against
+the fork, score the fixtures with available fork embeddings again using `--image-embeds DIR` and a
+different output directory, then pass that output directory as `--fork-embeds` to the gate.
+For changes intended to be exact, compare the binary scores against the previous build at the same
+chunk size. Include a small chunk such as 3 to exercise verification kernels and a sequence crossing
+2048 keys to exercise both indexer paths.
+
+For warm decode timing, set `P` to a prompt file containing comma- or whitespace-separated IDs.
+The first decode captures graphs. The second is timed, excluding prefill and the first output token.
+The command fails if the timed draft runs disagree with plain greedy decoding.
+
+```sh
+target/release/quench6k mistral5 mtp-check --model "$M" --ids-file "$P" --n 256 \
+    --chunk 8192 --reps 2 --widths 1,2,3 --stop-conf 0.7 --save out/m5-tokens
+```
+
+For cross-engine measurements, match the power limit, prompt, stop conditions and reasoning settings.
+Compare the saved output IDs and report the actual token count. Record whether each timer includes
+graph capture.
+
 ## Kernel iteration
 
 `quench6k kbench` loads the first few layers only, replays decode steps from a snapshot, checks

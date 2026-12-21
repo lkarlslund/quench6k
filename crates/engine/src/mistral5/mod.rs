@@ -205,7 +205,7 @@ impl Config {
         ensure!(u(&["residual", "wide_residual", "num_residuals"])? == 3, "params.json: three residual streams expected");
         ensure!(cfg.pattern.len() == cfg.n_layers, "params.json: pattern of {} sublayers, n_layers {}", cfg.pattern.len(), cfg.n_layers);
         ensure!(cfg.fp8_kv && cfg.fp8_indexer, "params.json: only the FP8 KV cache and FP8 indexer are implemented");
-        ensure!(cfg.topk <= 4096, "params.json: dsa.topk {} too large", cfg.topk);
+        ensure!((1..=4096).contains(&cfg.topk), "params.json: dsa.topk {} outside 1..=4096", cfg.topk);
         Ok(cfg)
     }
 }

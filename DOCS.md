@@ -366,6 +366,55 @@ products); `QUENCH6K_M5_W8A8=1` gives the FP8 projections MXFP8 inputs as the re
 precise). Within each set, results do not depend on how a sequence is split into chunks. A chunk of more than 64
 tokens and the same tokens in chunks of at most 64 differ in rounding.
 
+When every query in a step sees at most 2048 keys, attention uses every visible key in position order.
+The trunk and MTP layer skip the indexer's query projection in that case. They still cache indexer keys
+for later steps. CUDA graphs have a separate bucket ending at 2048 and belong to the sequence whose
+cache addresses they captured. Replacing a slot's state requires new captures even if the allocator
+reuses an address.
+
+The narrow GEMV for 2–4 rows forms the hi + lo sum once per block when it stages the input in shared
+memory. Each consuming warp previously formed the same sum. The router still reads FP32. On an RTX PRO
+6000 at 450 W, interleaved graph replays including the full head and argmax gave the following results.
+Each arm started from the same prefill. The per-step argmax IDs, final logits and state checksums matched.
+
+| Change | Prompt tokens | Rows per step | Median time before → after | Median speedup (p10–p90) |
+|---|---:|---:|---:|---:|
+| Skip indexer queries | 43 | 1 | 5.175 → 5.115 ms | 1.16% (1.10–1.18%) |
+| Stage hi + lo | 4077 | 2 | 6.267 → 6.230 ms | 0.60% (0.56–0.69%) |
+| Stage hi + lo | 4077 | 3 | 7.493 → 7.443 ms | 0.68% (0.63–0.78%) |
+| Stage hi + lo | 4077 | 4 | 8.206 → 8.116 ms | 1.07% (0.93–1.14%) |
+
+These are fixed-width steps. MTP acceptance and drafting time also affect generated tokens per second.
+The first comparison used eight alternating rounds of 72 steps, the others six rounds of 48 steps.
+The median difference between duplicate baseline arms was at most 0.05%. Under load the GPU ran near its
+power cap, with median clocks of 2640 and 2662 MHz and temperatures of 66 and 65 °C respectively.
+Staging the sum for one row slightly slowed short-context decode, so that path retains per-warp sums.
+
+Repeating the same tests at a 600 W limit gave these results. The median baseline-to-baseline
+difference stayed within 0.06%. During active samples above 400 W, median clocks were 2805 and
+2790 MHz, temperatures 60 and 68 °C, and board power 490 and 509 W respectively.
+
+| Change | Prompt tokens | Rows per step | Median time before → after | Median speedup (p10–p90) |
+|---|---:|---:|---:|---:|
+| Skip indexer queries | 43 | 1 | 5.128 → 5.068 ms | 1.18% (1.10–1.23%) |
+| Stage hi + lo | 4077 | 2 | 6.174 → 6.152 ms | 0.33% (0.25–0.51%) |
+| Stage hi + lo | 4077 | 3 | 7.375 → 7.344 ms | 0.38% (0.25–0.64%) |
+| Stage hi + lo | 4077 | 4 | 8.008 → 7.945 ms | 0.77% (0.73–0.80%) |
+
+Decode attention stages consecutive scores in shared memory with a padding word after each group of
+32. The two warps compute the prefix maximum of the groups, then each thread computes one group's
+corrections and probabilities. For a full group whose scores never exceed the previous finite maximum,
+every correction is exactly one. Skipping those multiplications keeps the order of the FP32 weighted
+sum. The same code handles the trunk's FP8 cache and the draft layer's BF16 cache.
+
+On the same GPU at 600 W, eight alternating rounds of 72 steps after 4077 prompt tokens gave
+5.474 → 5.444 ms for one row (+0.54%, p10–p90 0.46–0.59%) and 7.316 → 7.289 ms for three rows
+(+0.39%, 0.30–0.45%). Duplicate baseline medians differed by at most 0.07%. After 43 prompt tokens
+the difference was within the noise. Smaller blocks for the GDP input projection (one, two or four
+warps against eight) lost throughput at all four tested widths, so it retains eight warps. Median
+clocks and temperatures in the two experiments above 400 W were 2812 MHz at 55 °C for attention
+and 2790 MHz at 63 °C for the projection.
+
 Steps of up to 32 rows run each MoE block on two streams. The routed experts read only the shortcut read that
 the previous block's last residual write made, so their router, experts and output projection start on a side
 stream at the block's start, beside the mixer, its residual write and the shared expert, and the block's last
@@ -400,6 +449,10 @@ precise mode (with slack for the noise of short fixtures) and, with `--base`, th
 all fixtures by a fixed base build's (KL within 5%, top-1 misses within two standard deviations of a count, mean
 NLL difference); the default policy
 also bounds the distance to the fork by the fork's run-to-run spread.
+The gate requires matching position counts, prompt lengths and top-k widths. It validates rankings over
+the whole file and checks the target logits against the fork's `sequence.json` when present. Only completion
+positions contribute to the metrics. `mistral5 score --repeat 2` fails on any changed score bit or ranked
+token ID, including the first draft's scores with `--mtp`.
 
 ### Nemotron 3 Super / Munin 2.0
 

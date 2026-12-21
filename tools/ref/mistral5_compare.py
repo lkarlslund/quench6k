@@ -19,17 +19,29 @@ import sys
 import numpy as np
 
 
-def load(stem):
+def load(stem, *, strict=False):
     stem = pathlib.Path(stem)
     if stem.suffix in (".bin", ".json"):
         stem = stem.with_suffix("")
     meta = json.loads(stem.with_suffix(".json").read_text())
     P, K = meta["positions"], meta["top_k"]
     raw = stem.with_suffix(".bin").read_bytes()
+    if strict:
+        if meta["format"] != "oracle.distributions/1" or meta["mode"] != "teacher_forced":
+            raise ValueError(f"{stem}: expected teacher-forced oracle.distributions/1")
+        if not 1 <= meta["prompt_len"] <= P or K < 1 or len(raw) != 8 * P * (1 + K):
+            raise ValueError(f"{stem}: invalid dimensions or file size for {P} positions and top-{K}")
     lse = np.frombuffer(raw, "<f4", P, 0).astype(np.float64)
     tgt = np.frombuffer(raw, "<f4", P, 4 * P).astype(np.float64)
     ids = np.frombuffer(raw, "<i4", P * K, 8 * P).reshape(P, K)
     vals = np.frombuffer(raw, "<f4", P * K, 8 * P + 4 * P * K).reshape(P, K).astype(np.float64)
+    if strict:
+        if not all(np.isfinite(x).all() for x in (lse, tgt, vals)):
+            raise ValueError(f"{stem}: non-finite score")
+        if (ids < 0).any() or (np.diff(np.sort(ids), axis=1) == 0).any():
+            raise ValueError(f"{stem}: invalid ranked token ids")
+        if (vals[:, 0] > lse).any() or (np.diff(vals, axis=1) > 0).any():
+            raise ValueError(f"{stem}: inconsistent top logits")
     return {"meta": meta, "P": P, "K": K, "tlp": tgt - lse, "ids": ids, "lp": vals - lse[:, None], "name": str(stem)}
 
 
@@ -49,12 +61,12 @@ def topk_kl(a_ids, a_lp, b_ids, b_lp):
     return kl
 
 
-def compare(a, b, top=5):
+def compare(a, b, top=5, *, completion_only=False):
     P = min(a["P"], b["P"])
     pl = a["meta"].get("prompt_len") or b["meta"].get("prompt_len") or 0
     first = first_c = None
     rows = []
-    for p in range(P):
+    for p in range(max(0, pl - 1) if completion_only else 0, P):
         same = a["ids"][p, 0] == b["ids"][p, 0]
         # A tie in either top-2 makes the order arbitrary: count it as agreement when the other side's
         # top-1 is within 1e-3 of the top.

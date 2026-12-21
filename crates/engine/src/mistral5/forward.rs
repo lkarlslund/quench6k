@@ -1,7 +1,5 @@
-//! The Mistral 5 Nano forward pass: one sequence, chunks of tokens in order. Every op is row-independent and
-//! deterministic (the GDP recurrence is the exact sequential one, attention and the indexer run per query, the
-//! expert GEMMs per (token, expert) pair), so the result for a token does not depend on how the sequence is
-//! split into chunks: prefill and decode give the same bits.
+//! The Mistral 5 Nano forward pass. Decode and verification use the same arithmetic for each row.
+//! Prefill steps above GEMV_TOKENS use different projection and attention kernels and can round differently.
 //!
 //! Precision: FP32 residual streams, FP32 projection outputs (BF16 inputs into the GEMMs), the exact FP32 GDP
 //! recurrence, an FP8 KV cache and an FP8 indexer (as trained: E4M3 with a power-of-two scale per 128 values),
@@ -117,6 +115,9 @@ const SNAPS: usize = 2;
 /// layer ([`State::enable_mtp`]) its caches too. The per-position caches are address ranges for `cap` positions,
 /// mapped all at once ([`State::new`]) or as the sequence grows ([`State::growable`], [`State::reserve`]).
 pub struct State {
+    /// Graphs capture several independent allocations. Reusing the address of one after slot eviction
+    /// does not imply the other allocations are at their old addresses.
+    graph_id: u64,
     pub pos: usize,
     pub cap: usize,
     /// The tokens at positions < pos.
@@ -163,12 +164,15 @@ impl State {
     }
 
     fn build(model: &Model, cap: usize, eager: bool, mtp: bool, s: &Stream) -> Result<Self> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
         let n_gdp = model.blocks.iter().filter(|b| b.spec.mixer == MixerKind::Gdp).count();
         let gdp_bytes = n_gdp * (GDP_STATE + GDP_CONV);
         let gdp_buf = DeviceBuffer::new(gdp_bytes.max(16))?;
         s.memset(gdp_buf.addr(), 0, gdp_bytes)?;
         let gdp_base = gdp_buf.addr();
         let mut st = Self {
+            graph_id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             pos: 0,
             cap,
             history: Vec::new(),
@@ -227,6 +231,7 @@ impl State {
     pub fn enable_mtp(&mut self, model: &Model) -> Result<()> {
         ensure!(model.mtp.is_some(), "the model has no MTP layer");
         ensure!(self.pos == 0, "MTP enabled on a sequence that has started");
+        self.pause_mtp(false);
         if self.mtp.is_some() {
             return Ok(());
         }
@@ -355,8 +360,7 @@ impl State {
     /// position, or a snapshot's) and returns its length B (0: start over): at most the common prefix of the
     /// history and the prompt, below the prompt's length (its last token runs again for its logits), and before
     /// the first image whose content differs from the one the sequence held (`keys`: the prompt's images, which
-    /// the sequence holds afterwards). Every row of the model is independent of how a sequence is split into
-    /// steps, so the positions from B on compute to the bits of a cold prefill.
+    /// the sequence holds afterwards). A shorter final step can cross the prefill/decode rounding boundary.
     pub fn rewind(&mut self, prompt: &[i32], keys: &[(usize, u64)], s: &Stream) -> Result<usize> {
         ensure!(self.uncommitted.is_none(), "rewind with a verification step pending");
         let common = self.history.iter().zip(prompt).take_while(|(a, b)| a == b).count();
@@ -590,7 +594,7 @@ pub struct Workspace {
     pub mout: u64,
     /// The last MTP pass's last output row (the next draft's hidden input).
     mout_last: std::cell::Cell<u64>,
-    /// Captured MTP passes by (rows, key-count bucket, cache, heads, draft head).
+    /// Captured MTP passes by (rows, key-count bucket, state, heads, draft head).
     mgraphs: std::cell::RefCell<std::collections::HashMap<(usize, usize, u64, bool, usize), Graph>>,
 
     _buffers: Vec<DeviceBuffer>,
@@ -607,6 +611,7 @@ impl Workspace {
     /// A workspace for batched steps of up to `seqs` sequences of up to `verify_rows` rows each
     /// ([`Model::verify_batch`]); `head_rows` should hold them all.
     pub fn with_seqs(model: &Model, chunk: usize, head_rows: usize, cap: usize, seqs: usize, verify_rows: usize) -> Result<Self> {
+        ensure!(chunk > 0, "a step must have room for at least one token");
         ensure!(seqs >= 1 && (1..=MAX_VERIFY).contains(&verify_rows), "{seqs} sequences of {verify_rows} rows");
         ensure!(seqs == 1 || chunk >= seqs * verify_rows, "workspace of {chunk} rows for {seqs} sequences of {verify_rows} rows");
         let cfg = &model.cfg;
@@ -737,6 +742,11 @@ const GEMV_TOKENS: usize = 64;
 const GRAPH_ROWS: usize = 16;
 const GRAPH_KEYS: usize = 4096;
 const MAX_GRAPHS: usize = 64;
+
+/// Keep all-keys graphs separate. Above topk the indexer must run even on the first replay.
+fn graph_keys(keys: usize, topk: usize) -> usize {
+    if keys <= topk { topk } else { keys.div_ceil(GRAPH_KEYS) * GRAPH_KEYS }
+}
 
 fn graphs_on(ws: &Workspace) -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -1107,6 +1117,8 @@ impl Model {
         for (st, toks) in states.iter().zip(tokens) {
             ensure!(st.uncommitted.is_none(), "a verification step was not committed");
             ensure!((1..=ws.verify_rows).contains(&toks.len()), "{} tokens in a verification step (1 to {})", toks.len(), ws.verify_rows);
+            // A single-sequence prefill workspace can be too small to allocate verification records.
+            ensure!(toks.len() == 1 || ws.chunk >= ws.verify_rows, "workspace of {} rows: no room for verification records", ws.chunk);
             ensure!(st.pos + toks.len() <= st.cap, "sequence of {} tokens exceeds the state's {}", st.pos + toks.len(), st.cap);
             ensure!(st.pos + toks.len() <= ws.score_cap, "sequence of {} tokens exceeds the workspace's {}", st.pos + toks.len(), ws.score_cap);
             ensure!(toks.iter().all(|&x| x >= 0 && (x as usize) < cfg.vocab), "token id outside the vocabulary");
@@ -1173,6 +1185,7 @@ impl Model {
     /// draft pass: each costs about a one-token step's head, so a policy can stop once more drafts would not pay.
     #[allow(clippy::too_many_arguments)]
     pub fn commit_with(&self, st: &mut State, ws: &Workspace, s: &Stream, keep: usize, next: Option<i32>, want: usize, more: &mut dyn FnMut(&[f32]) -> bool) -> Result<Drafts> {
+        ensure!(next.is_none_or(|id| (id as usize) < self.cfg.vocab), "next token outside the vocabulary");
         let mut out = Drafts::default();
         let fed = Self::keep_rows(st, ws, s, 0, keep)?;
         if st.mtp.is_none() {
@@ -1224,7 +1237,9 @@ impl Model {
         more: &mut dyn FnMut(usize, &[f32]) -> bool,
     ) -> Result<Vec<Drafts>> {
         let n = states.len();
+        ensure!(n <= ws.seqs, "commit of {n} sequences (workspace {})", ws.seqs);
         ensure!(keep.len() == n && next.len() == n && want.len() == n, "commit of {n} sequences: {} keeps, {} nexts, {} wants", keep.len(), next.len(), want.len());
+        ensure!(next.iter().flatten().all(|&id| (id as usize) < self.cfg.vocab), "next token outside the vocabulary");
         let mut out = vec![Drafts::default(); n];
         // The trunk rows of the step, sequence by sequence (each sequence's rows from the first fed one).
         let mut fed = Vec::with_capacity(n);
@@ -1257,6 +1272,7 @@ impl Model {
             let hrow = |q: usize| -> u64 { if q + 1 == a { mtp.h_last } else { ws.hf + row(hf0 + q - a) } };
             let nj = last.saturating_sub(start);
             if nj > 0 {
+                ensure!(rows + nj <= ws.chunk, "MTP pass of {} rows (workspace {})", rows + nj, ws.chunk);
                 let mut q = start;
                 while q < last {
                     tokens.push(if q + 1 < end { toks[q + 1 - a] } else { next[j].unwrap() });
@@ -1290,7 +1306,6 @@ impl Model {
         if rows == 0 {
             return Ok(out);
         }
-        ensure!(rows <= ws.chunk, "MTP pass of {rows} rows (workspace {})", ws.chunk);
         // The h_last copies above read hidden rows the pass does not write, and the pass reads ws.mh: order holds.
         let mut up = Vec::with_capacity(rows + 1);
         up.push(0);
@@ -1412,8 +1427,8 @@ impl Model {
         let seg = |kmax: usize| MSeg { row0: 0, n, kmax, dpos: ws.mtok, kv: c.kv, ikc: c.ikc, iks: c.iks };
         let head = if heads { Some(n - 1) } else { None };
         if img == 0 && n <= GRAPH_ROWS && graphs_on(ws) {
-            let kmax = (pos + n).div_ceil(GRAPH_KEYS) * GRAPH_KEYS;
-            let key = (n, kmax, c.kv, heads, if heads { self.draft_sel.load(std::sync::atomic::Ordering::Relaxed).min(self.draft.len()) } else { 0 });
+            let kmax = graph_keys(pos + n, self.cfg.topk);
+            let key = (n, kmax, st.graph_id, heads, if heads { self.draft_sel.load(std::sync::atomic::Ordering::Relaxed).min(self.draft.len()) } else { 0 });
             let mut graphs = ws.mgraphs.borrow_mut();
             if !graphs.contains_key(&key) {
                 if graphs.len() >= MAX_GRAPHS {
@@ -1493,8 +1508,8 @@ impl Model {
         };
         let rec = if rec && t > 1 { ws.rec } else { 0 };
         if !images && t <= GRAPH_ROWS && graphs_on(ws) {
-            let kmax = (pos + t).div_ceil(GRAPH_KEYS) * GRAPH_KEYS;
-            let key = (t, kmax, st.gdp_base, rec != 0);
+            let kmax = graph_keys(pos + t, cfg.topk);
+            let key = (t, kmax, st.graph_id, rec != 0);
             let mut graphs = ws.graphs.borrow_mut();
             if !graphs.contains_key(&key) {
                 if graphs.len() >= MAX_GRAPHS {
@@ -1676,10 +1691,13 @@ impl Model {
             let (_, _, ikc, iks) = p.cache;
             m5::fp8_group(s, ws.ik + (p.row0 * m5::ID * F32) as u64, m5::ID, p.t, m5::ID, ikc, m5::ID, iks, 1, p.dpos)?;
         }
-        // Indexer queries: LayerNorm(a) -> wq_b -> FP8 per head.
-        m5::layernorm(s, ws.a_f, d, t, d, a.q_norm_w, a.q_norm_b, ieps, 0, d, ws.qin_f)?;
-        lin(&self.f8, s, ws, ws.qin_f, d, a.wq_b, ws.iq, iw, t, iw, d)?;
-        m5::fp8_group(s, ws.iq, iw, t, iw, ws.iqc, iw, ws.iqs, m5::IH, 0)?;
+        // select emits 0..n directly when n <= topk. Future queries still need the cached keys above.
+        // Keep the full projection for mixed batches so each row uses the same arithmetic as before.
+        if parts.iter().any(|p| p.kmax > cfg.topk) {
+            m5::layernorm(s, ws.a_f, d, t, d, a.q_norm_w, a.q_norm_b, ieps, 0, d, ws.qin_f)?;
+            lin(&self.f8, s, ws, ws.qin_f, d, a.wq_b, ws.iq, iw, t, iw, d)?;
+            m5::fp8_group(s, ws.iq, iw, t, iw, ws.iqc, iw, ws.iqs, m5::IH, 0)?;
+        }
         Ok::<(), anyhow::Error>(())
         })?;
         // Top-k keys per query.
@@ -1699,7 +1717,8 @@ impl Model {
                     iks,
                     r0,
                     p.dpos,
-                    p.kmax,
+                    // The last query of this score tile cannot see later rows of the step.
+                    p.kmax - (p.t - r0 - rr),
                     rr,
                     cfg.topk,
                     ws.scores,
@@ -2027,4 +2046,67 @@ fn dump_streams(s: &Stream, ws: &Workspace, t: usize, dir: &std::path::Path, bi:
     let bytes = unsafe { std::slice::from_raw_parts(v.as_ptr().cast::<u8>(), v.len() * 4) };
     f.write_all(bytes)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn graph_buckets_separate_sparse_queries() {
+        for k in [1024, 2048, 4096] {
+            for keys in 1..=2 * GRAPH_KEYS + 1 {
+                let bound = graph_keys(keys, k);
+                assert!(bound >= keys);
+                assert_eq!(bound <= k, keys <= k);
+            }
+        }
+    }
+
+    /// Keep a workspace across slot evictions. Replay one-token graphs through the switch to sparse
+    /// attention, comparing the hidden rows and caches with an eager pass on the same tokens.
+    #[test]
+    #[ignore = "requires QUENCH6K_TEST_MISTRAL5 and a GPU with room for the checkpoint"]
+    fn graph_replay_after_slot_replacement() -> Result<()> {
+        let path = std::env::var("QUENCH6K_TEST_MISTRAL5")?;
+        quench6k_cuda::set_device(0)?;
+        let s = Stream::new()?;
+        let model = Model::load(std::path::Path::new(&path), &s)?;
+        let k = model.cfg.topk;
+        {
+            let tiny = Workspace::new(&model, 2, MAX_VERIFY, 8)?;
+            let mut st = State::new(&model, 8, &s)?;
+            assert!(model.verify_batch(&mut [&mut st], &tiny, &s, &[&[1, 2]]).is_err());
+            assert_eq!(st.pos, 0);
+        }
+        let ws = Workspace::new(&model, k, MAX_VERIFY, k + 8)?;
+        assert!(graphs_on(&ws) && model.mtp.is_some());
+        let prefix: Vec<_> = (0..k - 2).map(|i| (1000 + i % 313) as i32).collect();
+        let run = |cap, eager| -> Result<_> {
+            let mut st = State::growable(&model, cap, true, &s)?;
+            st.reserve(k + 6)?;
+            model.forward(&mut st, &ws, &s, &prefix)?;
+            let mut hidden = Vec::new();
+            for tok in 2000..2008 {
+                if eager {
+                    model.verify_batch(&mut [&mut st], &ws, &s, &[&[tok]])?;
+                    model.commit_batch(&mut [&mut st], &ws, &s, &[1], &[None], &[0], &mut |_, _| false)?;
+                } else {
+                    model.forward(&mut st, &ws, &s, &[tok])?;
+                }
+                hidden.extend(s.download::<u32>(ws.hf, m5::D)?);
+                hidden.extend(s.download::<u32>(ws.mout, m5::D)?);
+            }
+            Ok((hidden, st.checksums(&s)?))
+        };
+        let expected = run(k + 8, true)?;
+        for (i, cap) in [k + 8, 65536].into_iter().enumerate() {
+            let actual = run(cap, false)?;
+            assert!(actual.0 == expected.0, "slot {i}: hidden states differ");
+            assert_eq!(actual.1, expected.1, "slot {i}: cache or recurrence differs");
+            assert_eq!(ws.graphs.borrow().len(), (i + 1) * 2);
+            assert_eq!(ws.mgraphs.borrow().len(), (i + 1) * 2);
+        }
+        Ok(())
+    }
 }
