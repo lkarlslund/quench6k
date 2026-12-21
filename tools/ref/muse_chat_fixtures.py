@@ -13,7 +13,8 @@ Start the server first (greedy, BF16 KV cache, no prefix caching, as the oracle 
 Conversations: every fixture of muse_fixtures.py that goes through a chat request (not think-off, which is
 generated from token ids), plus extra tool-calling cases below. Each request is sent twice: plain (the parsed message,
 the prompt and completion token ids via vLLM's `return_token_ids`) and streamed (the deltas joined), so the
-streaming parser can be checked against the plain one.
+streaming parser can be checked against the plain one. vLLM's greedy decode is not bit-reproducible, so the
+streamed request is repeated (up to 3 times) until its tokens equal the plain response's.
 
 Writes <out>/<name>.json per conversation and <out>/server.json (the server's /v1/models and /version answers).
 With --model the raw completion text (special tokens kept) is decoded next to the ids.
@@ -103,10 +104,11 @@ def post(url, body, stream=False, timeout=1800):
 
 def join_stream(events):
     """The streamed deltas joined into one message (tool-call deltas merged by index)."""
-    msg = {"reasoning": "", "content": "", "tool_calls": []}
+    msg = {"reasoning": "", "content": "", "tool_calls": [], "token_ids": []}
     finish = None
     for ev in events:
         for ch in ev.get("choices", []):
+            msg["token_ids"] += ch.get("token_ids") or []
             d = ch.get("delta", {})
             for k in ("reasoning", "reasoning_content"):
                 if d.get(k):
@@ -193,7 +195,12 @@ def main():
         t0 = time.time()
         try:
             r = post(base + "/v1/chat/completions", body)
-            ev = post(base + "/v1/chat/completions", dict(body, stream=True, return_token_ids=False), stream=True)
+            # vLLM's greedy decode is not bit-reproducible (near-ties flip between requests), so the streamed
+            # request is repeated until it produced the same tokens; only then is the parser comparison meaningful.
+            for attempt in range(1, 4):
+                stream = join_stream(post(base + "/v1/chat/completions", dict(body, stream=True), stream=True))
+                if stream["token_ids"] == r["choices"][0].get("token_ids"):
+                    break
         except urllib.error.HTTPError as e:
             rec = {"name": name, "request": req, "error": {"status": e.code, "body": e.read().decode()}}
             (out / f"{name}.json").write_text(json.dumps(rec, ensure_ascii=False, indent=1) + "\n")
@@ -204,19 +211,20 @@ def main():
                "prompt_token_ids": r.get("prompt_token_ids") or ch.get("prompt_token_ids"),
                "completion_token_ids": ch.get("token_ids"),
                "message": ch["message"], "finish_reason": ch.get("finish_reason"), "usage": r.get("usage"),
-               "stream": join_stream(ev), "seconds": round(time.time() - t0, 1)}
+               "stream": stream, "stream_attempts": attempt, "seconds": round(time.time() - t0, 1)}
         if tok is not None and rec["completion_token_ids"]:
             rec["completion_text"] = tok.decode(rec["completion_token_ids"], skip_special_tokens=False)
         m = ch["message"]
         reasoning = m.get("reasoning") or m.get("reasoning_content") or ""
         calls = [(t["function"]["name"], t["function"]["arguments"]) for t in m.get("tool_calls") or []]
         s = rec["stream"]
+        rec["stream_same_tokens"] = s["token_ids"] == rec["completion_token_ids"]
         rec["stream_matches"] = (s["reasoning"] == reasoning and s["content"] == (m.get("content") or "")
                                  and [(t["name"], t["arguments"]) for t in s["tool_calls"]] == calls)
         (out / f"{name}.json").write_text(json.dumps(rec, ensure_ascii=False, indent=1) + "\n")
         print(f"{name:22s} {len(rec['completion_token_ids'] or [])} tokens, {ch.get('finish_reason')}, reasoning "
               f"{len(reasoning)} chars, content {len(m.get('content') or '')} chars, {len(calls)} tool calls "
-              f"{calls[:3]}, stream matches: {rec['stream_matches']}", file=sys.stderr)
+              f"{calls[:3]}, stream matches: {rec['stream_matches']} (same tokens: {rec['stream_same_tokens']})", file=sys.stderr)
 
 
 if __name__ == "__main__":
