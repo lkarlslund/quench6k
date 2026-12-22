@@ -108,8 +108,10 @@ struct MtpCache {
 
 /// Positions a growable state maps ahead of what a step needs ([`State::reserve`]).
 const RESERVE_STEP: usize = 4096;
-/// Snapshots a state keeps ([`State::snapshot`]): the latest prompt ends.
-const SNAPS: usize = 2;
+/// Snapshots a state keeps ([`State::snapshot`]), the latest taken: the server takes two per prompt (before
+/// its last chunk and at its end), so the last two prompts' (a retry of either, or a branch after the
+/// earlier one's end, reuses all but at most a chunk).
+const SNAPS: usize = 4;
 
 /// A fresh [`State`] graph identity.
 fn next_graph_id() -> u64 {
@@ -337,9 +339,9 @@ impl State {
         Ok(())
     }
 
-    /// Remembers the GDP states and h_last at the current position (a prompt's end, before its first draft:
-    /// the MTP layer one position behind), so that [`State::rewind`] can come back to it. Keeps the latest
-    /// [`SNAPS`].
+    /// Remembers the GDP states and h_last at the current position (after a prefill step, or at a prompt's
+    /// end before its first draft: the MTP layer one position behind), so that [`State::rewind`] can come
+    /// back to it. Keeps the latest [`SNAPS`].
     pub fn snapshot(&mut self, s: &Stream) -> Result<()> {
         ensure!(self.uncommitted.is_none(), "snapshot with a verification step pending");
         let pos = self.pos;
@@ -490,6 +492,81 @@ impl State {
             out.push(if n == 0 { 0 } else { quench6k_cuda::device_checksum(b.addr(), n, s)? });
         }
         Ok(out)
+    }
+}
+
+/// What [`State::export`] wrote besides the bytes and the sequence's tokens: its positions, snapshots and image
+/// keys, and the layout the bytes follow (checked on import).
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Exported {
+    pub pos: usize,
+    pub mtp_pos: usize,
+    /// Snapshot positions, oldest first.
+    pub snaps: Vec<usize>,
+    pub image_keys: Vec<(usize, u64)>,
+    /// Bytes of the recurrent states (with h_last when the MTP layer is on) and of a snapshot, then bytes per
+    /// position of each cache.
+    pub layout: Vec<usize>,
+}
+
+impl State {
+    fn export_layout(&self) -> Vec<usize> {
+        let h = if self.mtp.is_some() || self.mtp_paused.is_some() { m5::D * F32 } else { 0 };
+        let mut v = vec![self.gdp_bytes + h, self.gdp_bytes + m5::D * F32];
+        v.extend(self.vm.iter().map(|(_, row, _)| *row));
+        v
+    }
+
+    /// Device ranges of everything a stored sequence of `pos` positions holds, in order: the GDP states (and
+    /// h_last), each snapshot, each cache's rows below `pos`.
+    fn export_pieces(&self, pos: usize, snaps: &[u64]) -> Vec<(u64, usize)> {
+        let mut v = vec![(self.gdp_base, self.gdp_bytes)];
+        if let Some(m) = self.mtp.as_ref().or(self.mtp_paused.as_ref()) {
+            v.push((m.h_last, m5::D * F32));
+        }
+        v.extend(snaps.iter().map(|&a| (a, self.gdp_bytes + m5::D * F32)));
+        v.extend(self.vm.iter().map(|(b, row, _)| (b.addr(), pos * row)));
+        v
+    }
+
+    /// The sequence as host bytes for a context store: everything [`State::rewind`] and the steps after it read
+    /// (recurrent states, snapshots, cache rows below the position). The sequence must be between requests.
+    pub fn export(&self, s: &Stream) -> Result<(Exported, Vec<u8>)> {
+        ensure!(self.uncommitted.is_none(), "export with a verification step pending");
+        ensure!(self.mapped_positions() >= self.pos, "export of {} positions with {} mapped", self.pos, self.mapped_positions());
+        let snaps: Vec<u64> = self.snaps.iter().map(|(_, b)| b.addr()).collect();
+        let data = crate::context_store::download(s, &self.export_pieces(self.pos, &snaps))?;
+        let e = Exported {
+            pos: self.pos,
+            mtp_pos: self.mtp_pos,
+            snaps: self.snaps.iter().map(|(at, _)| *at).collect(),
+            image_keys: self.image_keys.clone(),
+            layout: self.export_layout(),
+        };
+        Ok((e, data))
+    }
+
+    /// Back to an [`State::export`]ed sequence (`history`: its tokens): this one's contents are replaced. Out of
+    /// device memory (caches, snapshots): an error whose message contains "out of memory", the sequence empty.
+    pub fn import(&mut self, e: &Exported, history: &[i32], data: &[u8], s: &Stream) -> Result<()> {
+        ensure!(e.layout == self.export_layout(), "a stored context of another layout");
+        ensure!(history.len() == e.pos && e.pos <= self.cap && e.pos > 0, "a stored context of {} positions ({} tokens)", e.pos, history.len());
+        ensure!(e.mtp_pos <= e.pos && e.snaps.iter().all(|&a| a > 0 && a <= e.pos), "a stored context's positions");
+        self.reset(s)?;
+        self.reserve(e.pos)?;
+        let mut snaps = Vec::with_capacity(e.snaps.len());
+        for &at in &e.snaps {
+            snaps.push((at, DeviceBuffer::new(self.gdp_bytes + m5::D * F32)?));
+        }
+        let addrs: Vec<u64> = snaps.iter().map(|(_, b)| b.addr()).collect();
+        crate::context_store::upload(s, data, &self.export_pieces(e.pos, &addrs))?;
+        self.snaps = snaps;
+        self.pos = e.pos;
+        self.mtp_pos = e.mtp_pos;
+        self.history = history.to_vec();
+        self.image_keys = e.image_keys.clone();
+        self.last_t = 0;
+        Ok(())
     }
 }
 

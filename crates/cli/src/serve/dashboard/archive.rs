@@ -236,9 +236,23 @@ impl Writer {
             .read(true)
             .write(true)
             .open(dir.join("LOCK"))?;
-        lock.try_lock().context(
-            "statistics directory is already in use; choose a distinct --stats-dir for each server",
-        )?;
+        // A lock just released by this process can still be held for a moment: flock locks belong to
+        // the open file description, which a child forked by another thread shares until it execs (or
+        // exits). Another server holding the directory keeps it past the wait.
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        loop {
+            match lock.try_lock() {
+                Ok(()) => break,
+                Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => {
+                    return Err(anyhow::Error::from(std::io::Error::from(e)).context(
+                        "statistics directory is already in use; choose a distinct --stats-dir for each server",
+                    ));
+                }
+            }
+        }
         let mut checkpoint = match std::fs::read(dir.join("checkpoint.json")) {
             Ok(data) => {
                 let c: Checkpoint =

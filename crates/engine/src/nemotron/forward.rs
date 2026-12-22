@@ -386,14 +386,22 @@ impl State {
         Ok(())
     }
 
-    /// Checksums (quench6k_cuda::device_checksum) of the caches of positions < pos and of the Mamba
+    /// Checksums (quench6k_cuda::device_checksum) of the caches of positions < pos (the MTP layer's below
+    /// mtp_pos: its rows above are not written yet and may hold an earlier sequence's) and of the Mamba
     /// block: for bitwise comparisons of sequences.
     pub fn checksums(&self, s: &Stream) -> Result<[u64; 2]> {
-        let kv = self.pos * self.row_bytes();
-        Ok([
-            if kv == 0 { 0 } else { quench6k_cuda::device_checksum(self.kv.addr(), kv, s)? },
-            quench6k_cuda::device_checksum(self.mamba.addr(), self.mamba.bytes(), s)?,
-        ])
+        let row = self.row_bytes();
+        let full = if self.mtp { self.mtp_pos.min(self.pos) } else { self.pos };
+        let mut kv = if full == 0 { 0 } else { quench6k_cuda::device_checksum(self.kv.addr(), full * row, s)? };
+        // The main layers' rows (the MTP layer's is each position's last).
+        let main = row - self.kv_format.row_bytes();
+        for p in full..self.pos {
+            if main > 0 {
+                let c = quench6k_cuda::device_checksum(self.kv.addr() + (p * row) as u64, main, s)?;
+                kv = (kv ^ c).wrapping_mul(0x100_0000_01b3);
+            }
+        }
+        Ok([kv, quench6k_cuda::device_checksum(self.mamba.addr(), self.mamba.bytes(), s)?])
     }
 
     /// A copy of the sequence's position, history and recurrent state (for benches that decode several
