@@ -121,6 +121,11 @@ impl<'m> SlotEngine for Engine<'m> {
     fn last_t(&self, st: &State) -> usize {
         st.last_t
     }
+    fn checksums(&self, st: &State, src: u64) -> Result<String> {
+        let logits = quench6k_cuda::device_checksum(src, self.model.cfg.vocab * 4, self.s)?;
+        let [kv, mamba] = st.checksums(self.s)?;
+        Ok(format!("logits {logits:016x} caches {kv:016x} mamba {mamba:016x}"))
+    }
     fn rewind(&mut self, st: &mut State, prompt: &[i32]) -> Result<usize> {
         st.rewind(prompt, self.s)
     }

@@ -937,7 +937,8 @@ These models (and Muse Glimmer) run in a scheduler of their own over their engin
 - Context store (Mistral 5 and Muse Glimmer): a slot's conversation is saved, with its cache rows,
   recurrent states or rings and their snapshots, tokens, image keys and adapter variant, once the slot
   has been idle 2 seconds with nothing running (60 seconds while other requests run: a save pauses
-  their steps for its copy), before a request overwrites most of it, before its device memory is given
+  their steps for its copy), and at least ten times its copy's estimated time (2 GB/s: about 30
+  seconds for 1M Mistral 5 positions, so a quick agent loop is not copied and written after every turn), before a request overwrites most of it, before its device memory is given
   up (memory pressure, the idle limits, `POST /v1/memory/free`, the dashboard), at unload and at
   shutdown (changed conversations, most recently used first, for at most 40 seconds, then pending disk
   writes). An unchanged conversation is not saved again, and a save replaces the entry of the same
@@ -1410,6 +1411,7 @@ the inspector's edits.
 |---|---|
 | `QUENCH6K_TRACE=FILE` | Appends each request's prompt token IDs and generated tokens to FILE (JSON lines) |
 | `QUENCH6K_TIMING=1` | Logs chat-template rendering and tokenization times |
+| `QUENCH6K_SLOT_CHECKSUMS=1` | Mistral 5, Muse Glimmer, Nemotron-H in the server: logs checksums of each prompt's last logits and of the state after its prefill (`checksums:` lines), to compare a re-sent, restored or fresh prompt bit for bit |
 | `QUENCH6K_SAMPLED_DRAFTS=P` | Sampled requests draw drafts at P% of the temperature (default 100; 0: greedy drafts) |
 | `QUENCH6K_PLE_WARM_THREADS=N` | Threads that read embedding rows ahead of prefill (default 64) |
 | `QUENCH6K_HY4_FP8=LIST` | Hy4-flash: BF16 projections quantized to FP8 at load, as name fragments (`all`, `none`; default `shared_experts,routed_expert,lm_head`) |

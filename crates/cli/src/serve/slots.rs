@@ -60,6 +60,11 @@ const PROBE_MAX: usize = 1024;
 /// BUSY_SAVE while other requests run (a save holds their steps for its copy).
 const IDLE_SAVE: Duration = Duration::from_secs(2);
 const BUSY_SAVE: Duration = Duration::from_secs(60);
+/// A save also waits ten times its copy's estimated time (device-to-host bytes per second, as measured
+/// for stored contexts): a conversation in a quick agent loop is not copied (and written to disk) after
+/// every turn, and its next turn rarely waits for a copy.
+const SAVE_RATE: f64 = 2.0e9;
+const SAVE_WAIT_COPIES: f64 = 10.0;
 /// Most time saving contexts at shutdown (systemd and serve-models stop a server after a minute).
 const PERSIST_TIME: Duration = Duration::from_secs(40);
 
@@ -1121,13 +1126,15 @@ impl<E: SlotEngine> Sched<'_, E> {
         }
     }
 
-    /// Saves one changed idle slot's context once it has been idle `after`.
+    /// Saves one changed idle slot's context once it has been idle `after` (longer for a large one: see
+    /// SAVE_WAIT_COPIES).
     fn save_idle(&mut self, after: Duration) {
         if self.store.is_none() {
             return;
         }
+        let wait = |b: usize| after.max(Duration::from_secs_f64(SAVE_WAIT_COPIES * b as f64 / SAVE_RATE));
         let due = (0..self.cfg.slots)
-            .filter(|&i| self.dirty[i] && self.reqs[i].is_none() && self.used[i].elapsed() >= after)
+            .filter(|&i| self.dirty[i] && self.reqs[i].is_none() && self.used[i].elapsed() >= wait(self.device_bytes(i)))
             .min_by_key(|&i| self.used[i]);
         if let Some(i) = due {
             if self.stash(i).is_none() {
