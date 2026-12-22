@@ -946,6 +946,12 @@ the same policies:
   JSON generation HTTP requests, including rejected requests; `generations` counts completed attempts
   (tool-call retries count again). Input/prompt and cached token counts cover completed attempts;
   output and uncached prefill tokens include in-flight work. No prompt text or output content is stored.
+  `usage_by_model` has the lifetime usage of each model name requests named (the base model and the
+  adapted or steered one apart): `requests`, `generations`, `prompt_tokens`, `cached_tokens`,
+  `generated_tokens`, `errors`, `busy_ms` (prefill plus decode time) and `last_used`, recorded since
+  `usage_by_model_since`; what a statistics directory held before (written by an older server) is
+  `usage_before_by_model`, not attributed to a name. Here `requests` counts requests that reached
+  generation.
   Statistics use embedded tsink with a 32 MiB engine memory budget and durable WAL writes. Configure
   `--stats-dir` (default `$XDG_STATE_HOME/quench6k/stats`, or `~/.local/state/quench6k/stats`) and
   `--stats-retention-days` (default 31). Use a distinct directory for each server. Minute aggregates
@@ -1074,14 +1080,31 @@ local port, one at a time; requests (streams included) pass through to it.
   loaded, or with `?model=` naming another model than the loaded one, they get HTTP 404 (what clients
   probing for endpoints such as llama.cpp's `/props` expect from a server without them). Other requests
   without a model go to the loaded model; with none loaded they get HTTP 400 `no_model_loaded`.
-  `/` with no model loaded shows a model picker instead.
+  `/` with no model serving shows a status page of serve-models instead (see below).
 - By hand: `POST /v1/load` with `{"model": NAME}` loads that model without waiting for the settle
   period and answers at once (HTTP 202 while it loads, 200 when it is already loaded); `POST /v1/unload`
   stops the loaded model. Both refuse with HTTP 409 `model_busy` while a request runs or a model loads.
   `GET /health` gives the loaded model, its `state` (`unloaded`, `loading`, `loaded` or `failed`, with
   `error`), the running requests and the catalog's `models`. The loaded model's dashboard (`/`) has a
   model drop-down with Load and Unload buttons that use these.
-- A failed load is reported to the waiting requests and on `/health`; the next request tries again.
+- `/health` also has `load`, the backend's load: `phase` (`waiting` while the previous model's process
+  stops, `starting`, then the server's own `reading weights`, `building`, `sizing context`, `opening`,
+  and `ready` or `failed` with `failed_in`), `waiting` (what for), `elapsed` (seconds since it was asked
+  for), `server_elapsed` and `bytes` (the model server's clock and the model-file bytes it has read),
+  `expected_seconds` and `expected_bytes` (the entry's last load, kept in the state file with the
+  contexts), and `took`. The model server reports these to serve-models through a file named by
+  `QUENCH6K_LOAD_PROGRESS` (any `quench6k serve` writes one when that variable is set). `switch` is a
+  request for another model refused in the last retry period: the model it wants, the one it waits for,
+  and why.
+- `/` follows all of it without a reload: while no model serves it shows the load in progress (phases,
+  progress against the last load, weights read, elapsed, what it waits for), a failed load with its
+  error, or the picker; once the model serves, the same address turns into its dashboard, which turns
+  back into the status page when the model is unloaded or another one starts loading.
+- `GET /usage`: the usage of every catalog model by name (as `usage_by_model` above, plus `loaded`), read
+  from each entry's statistics directory (`--stats-dir`, or the default one), and per entry its
+  directory's `totals` and `before_by_model`. The status page and the dashboard show it as a table.
+- A failed load is reported to the waiting requests and on `/health`; the next request tries again
+  (`/health` keeps reporting the failure in `load` until the next load).
 
 A prompt of as many tokens as the served context (`--context`, or the capped one) or more is rejected
 with HTTP 400 and code `context_length_exceeded`.

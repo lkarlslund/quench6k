@@ -210,6 +210,7 @@ impl Gguf {
     }
 
     pub fn data(&self, t: &TensorInfo) -> &[u8] {
+        crate::fileio::count_read(t.bytes);
         &self.map[t.offset..t.offset + t.bytes]
     }
 

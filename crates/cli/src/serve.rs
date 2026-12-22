@@ -32,7 +32,11 @@ mod memory;
 mod mistral5;
 mod muse;
 mod nemotron;
+mod progress;
 mod slots;
+
+/// The environment variable a parent sets to follow the server's load (serve/progress.rs).
+pub(crate) use progress::ENV as LOAD_PROGRESS_ENV;
 
 pub struct ServeOptions {
     pub model: PathBuf,
@@ -182,6 +186,8 @@ struct Job {
     tx: tmpsc::UnboundedSender<Msg>,
     /// Activation capture: the output file and metadata to embed.
     capture: Option<(PathBuf, Value)>,
+    /// The requested model name ([`Metrics::models`] index): what its usage is counted under.
+    model: usize,
 }
 
 struct InspectJob {
@@ -262,6 +268,8 @@ struct Metrics {
     reloads: AtomicU64,
     /// Device memory by what holds it, and the limits on idle contexts.
     memory: memory::Shared,
+    /// Usage by served model name ([`model_names`] order).
+    models: Vec<dashboard::ModelUsage>,
 }
 
 impl Metrics {
@@ -310,6 +318,26 @@ impl Metrics {
         add(&self.generated_tokens, generated as u64);
         add(&self.prefill_micros, (prefill * 1e6) as u64);
         add(&self.decode_micros, (decode * 1e6) as u64);
+        if let Some(m) = self.live.get(slot).and_then(|l| self.models.get(l.model())) {
+            m.done(prompt, cached, generated, prefill + decode);
+        }
+    }
+
+    /// The usage record of a requested model name (the base model's for any other name).
+    fn model_index(&self, name: &str) -> usize {
+        self.models.iter().position(|m| m.name == name).unwrap_or(0)
+    }
+
+    fn model_request(&self, model: usize) {
+        if let Some(m) = self.models.get(model) {
+            m.request();
+        }
+    }
+
+    fn model_error(&self, model: usize) {
+        if let Some(m) = self.models.get(model) {
+            m.errors.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     /// The Prometheus text exposition.
@@ -473,6 +501,15 @@ fn generation_top_k(model: &std::path::Path) -> Option<usize> {
 }
 
 pub fn run(opts: ServeOptions) -> Result<()> {
+    progress::start();
+    let result = serve(opts);
+    if let Err(e) = &result {
+        progress::failed(e);
+    }
+    result
+}
+
+fn serve(opts: ServeOptions) -> Result<()> {
     let chat = Chat::load(&opts.model, opts.chat_template.as_deref())?;
     // The token a tool-call block starts with (rewinding to it drops the whole block).
     let tool_call_token = if let Some(m) = &chat.m5 {
@@ -538,7 +575,27 @@ pub fn run(opts: ServeOptions) -> Result<()> {
         );
     }
     let vision = opts.vision && (!flint || mistral5 || muse);
-    let metrics = Arc::new(Metrics::new(slots));
+    // With a pack, the base name runs unsteered and the steered name applies --strength (default 1).
+    let steered = steering.then(|| {
+        (
+            opts.steered_name
+                .clone()
+                .unwrap_or_else(|| format!("{}-steered", opts.name)),
+            opts.steer.strength.unwrap_or(1.0),
+        )
+    });
+    let adapted = opts.steer.adapter.is_some().then(|| {
+        opts.adapted_name
+            .clone()
+            .unwrap_or_else(|| format!("{}-adapted", opts.name))
+    });
+    let mut metrics = Metrics::new(slots);
+    metrics.models = std::iter::once(opts.name.as_str())
+        .chain(steered.as_ref().map(|(name, _)| name.as_str()))
+        .chain(adapted.as_deref())
+        .map(dashboard::ModelUsage::new)
+        .collect();
+    let metrics = Arc::new(metrics);
     let settings_dir = memory::settings_dir(opts.stats_dir.as_ref());
     metrics.memory.limits.init(
         memory::Setting {
@@ -767,22 +824,9 @@ pub fn run(opts: ServeOptions) -> Result<()> {
         }
     });
     let context = ready_rx.recv().context("worker thread")??;
+    progress::set(progress::OPENING);
     let sampler = dashboard::start(metrics.clone(), opts.stats_dir, opts.stats_retention_days)?;
-    // With a pack, the base name runs unsteered and the steered name applies --strength (default 1).
-    let steered = steering.then(|| {
-        (
-            opts.steered_name
-                .clone()
-                .unwrap_or_else(|| format!("{}-steered", opts.name)),
-            opts.steer.strength.unwrap_or(1.0),
-        )
-    });
     let default_strength = 0.0;
-    let adapted = opts.steer.adapter.is_some().then(|| {
-        opts.adapted_name
-            .clone()
-            .unwrap_or_else(|| format!("{}-adapted", opts.name))
-    });
     if let Some(name) = &adapted {
         println!("models: {} (base), {name} (adapter)", opts.name);
     }
@@ -850,6 +894,7 @@ pub fn run(opts: ServeOptions) -> Result<()> {
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(async move {
         let listener = tokio::net::TcpListener::bind(opts.listen).await?;
+        progress::set(progress::READY);
         println!("serving on http://{}", opts.listen);
         axum::serve(listener, router)
             .with_graceful_shutdown(async {
@@ -874,7 +919,10 @@ pub fn run(opts: ServeOptions) -> Result<()> {
 /// Runs a model load with its allocations counted as the model's weights.
 fn weights<T>(load: impl FnOnce() -> T) -> T {
     let _scope = quench6k_cuda::accounting::scope(quench6k_cuda::accounting::Kind::Weights);
-    load()
+    progress::set(progress::READING);
+    let loaded = load();
+    progress::set(progress::BUILDING);
+    loaded
 }
 
 /// The slot scheduler over an engine (Inkling 2, Hy4-flash, Flint) once its setup succeeded, else the
@@ -891,6 +939,7 @@ fn serve_slots<E: slots::SlotEngine>(
 ) -> Result<Exit> {
     let mut e = engine.context("worker setup")?;
     if first {
+        progress::set(progress::SIZING);
         cfg.context = fit::fit_context(&mut e, cfg.slots, cfg.context)?;
     }
     started(cfg.context);
@@ -1219,7 +1268,7 @@ fn schedule(
             waiting_for_memory = false;
             let job = queue.pop_front().unwrap().job;
             metrics.queued.fetch_sub(1, Ordering::Relaxed);
-            metrics.live[free].begin(job.ids.len());
+            metrics.live[free].begin(job.ids.len(), job.model);
             // Requests decode speculatively, together in group rounds when several are running (requests
             // with plain decoding take batched plain steps; see Session::step).
             let speculate = job.mtp;
@@ -2577,6 +2626,8 @@ async fn generate(
     let (mut total, mut cached_first) = (0usize, None);
     let mut params = p.params.clone();
     let mut ids = p.ids.clone();
+    let model = app.metrics.model_index(&p.model);
+    app.metrics.model_request(model);
     for attempt in 0.. {
         let (tx, mut rx) = tmpsc::unbounded_channel();
         if p.progress {
@@ -2591,6 +2642,7 @@ async fn generate(
             mtp: p.mtp,
             tx,
             capture: p.capture.clone(),
+            model,
         })
         .map_err(|_| "generation worker stopped".to_string())?;
         let (n, finish, cached) = drive(
@@ -2605,6 +2657,7 @@ async fn generate(
         .await
         .inspect_err(|_| {
             app.metrics.errors.fetch_add(1, Ordering::Relaxed);
+            app.metrics.model_error(model);
         })?;
         total += n;
         cached_first.get_or_insert(cached);
@@ -3354,12 +3407,15 @@ async fn generate_raw(
     mut on_text: impl FnMut(String),
 ) -> Result<(String, usize, Finish, usize, bool), String> {
     let (tx, mut rx) = tmpsc::unbounded_channel();
+    let model = app.metrics.model_index(&p.model);
+    app.metrics.model_request(model);
     app.enqueue(Job {
         ids: p.ids.clone(),
         params: p.params.clone(),
         mtp: p.mtp,
         tx,
         capture: p.capture.clone(),
+        model,
     })
     .map_err(|_| "generation worker stopped".to_string())?;
     let hold = p
@@ -3405,6 +3461,7 @@ async fn generate_raw(
             }
             Msg::Error(e) => {
                 app.metrics.errors.fetch_add(1, Ordering::Relaxed);
+                app.metrics.model_error(model);
                 return Err(e);
             }
         }

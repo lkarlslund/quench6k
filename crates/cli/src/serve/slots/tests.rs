@@ -460,7 +460,9 @@ fn server_cfg(cfg: Config, o: Opts) -> Server {
     let context = cfg.context;
     let gate = Arc::new(Mutex::new(()));
     let mock = Mock { o, pace: pace.clone(), used: used.clone(), log: log.clone(), ids: 0, capacity: context, last: 0, gate: gate.clone() };
-    let metrics = Arc::new(Metrics::new(cfg.slots));
+    let mut metrics = Metrics::new(cfg.slots);
+    metrics.models = ["m", "m-uncensored"].map(crate::serve::dashboard::ModelUsage::new).into();
+    let metrics = Arc::new(metrics);
     let worker_metrics = metrics.clone();
     let worker = std::thread::spawn(move || {
         matches!(schedule(mock, &cfg, &rx, &worker_metrics, Vec::new()), Exit::Unload(_))
@@ -475,8 +477,12 @@ impl Server {
         self.send_p(ids, params(max_tokens, Vec::new()), mtp)
     }
     fn send_p(&self, ids: Vec<i32>, params: GenParams, mtp: bool) -> Reply {
+        self.send_m(ids, params, mtp, 0)
+    }
+    /// A request naming model `model` (0: "m", 1: "m-uncensored").
+    fn send_m(&self, ids: Vec<i32>, params: GenParams, mtp: bool, model: usize) -> Reply {
         let (tx, rx) = tmpsc::unbounded_channel();
-        let job = Job { ids, params, mtp, tx, capture: None };
+        let job = Job { ids, params, mtp, tx, capture: None, model };
         self.jobs.send(Work::Generate(QueuedJob { job, cache_key: Vec::new() })).unwrap();
         rx
     }
@@ -546,6 +552,28 @@ fn concurrent_requests_match_alone() {
             srv.stop();
         }
     }
+}
+
+/// Finished generations count under the model name their request named, also when requests for
+/// both names run at once.
+#[test]
+fn usage_is_counted_by_requested_name() {
+    let srv = server(4, 512, Opts::default());
+    let gate = srv.gate.lock().unwrap();
+    let rxs: Vec<Reply> = [(0, 0, 20), (1, 1, 30), (2, 0, 10), (3, 1, 5)]
+        .into_iter()
+        .map(|(seed, model, n)| srv.send_m(prompt(seed, 10 + seed as usize), params(n, Vec::new()), true, model))
+        .collect();
+    drop(gate);
+    for rx in rxs {
+        assert!(collect(rx).1.is_ok());
+    }
+    let base = srv.metrics.models[0].totals();
+    let adapted = srv.metrics.models[1].totals();
+    assert_eq!((base.generations, base.prompt_tokens, base.generated_tokens), (2, 10 + 12, 20 + 10));
+    assert_eq!((adapted.generations, adapted.prompt_tokens, adapted.generated_tokens), (2, 11 + 13, 30 + 5));
+    assert!(base.last_used > 0 && adapted.last_used > 0);
+    srv.stop();
 }
 
 /// A request goes to the free slot holding the longest prefix of its prompt, else to the least
@@ -670,7 +698,7 @@ fn cancellation() {
     // Its client is gone before the scheduler can take it.
     let (tx, rx) = tmpsc::unbounded_channel();
     drop(rx);
-    let job = Job { ids: prompt(9, 10), params: params(50, Vec::new()), mtp: false, tx, capture: None };
+    let job = Job { ids: prompt(9, 10), params: params(50, Vec::new()), mtp: false, tx, capture: None, model: 0 };
     srv.jobs.send(Work::Generate(QueuedJob { job, cache_key: Vec::new() })).unwrap();
     let a = prompt(1, 10);
     let mut ra = srv.send(a.clone(), 3000, false);

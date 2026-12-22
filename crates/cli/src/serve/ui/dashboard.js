@@ -16,12 +16,14 @@ document.addEventListener('alpine:init', () => {
     let renderDomain = null;
     let applyingOptions = false;
     let chartGroup = null;
+    let healthTimer = null;
+    let usageTimer = null;
     const sum = values => (values || []).reduce((a, b) => a + b, 0);
     const formatter = new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 });
     return {
       server: {}, totals: {}, periodTotals: {}, slots: [], queued: 0, paused: false, error: '',
       lastUpdated: 0, range: 900, zoomed: false, outputRate: 0, prefillRate: 0, hasTraffic: false,
-      models: [], loadedModel: '', pick: '', switching: false, switchError: '',
+      models: [], loadedModel: '', pick: '', switching: false, switchError: '', switchNotice: '', modelUsage: [],
       memory: null, freeing: false, freeStatus: '', freeError: '', showLimits: false, limitGib: '', limitMinutes: '', limitsEdited: false, savingLimits: false, limitsStatus: '',
       hiddenSlots: [], colors: ['#ff966b', '#79adff', '#65d5ab', '#c3a1ff', '#ffc579', '#6ed8de', '#ef9bc1', '#b6d887'],
       ranges: [{ label: '5m', seconds: 300 }, { label: '15m', seconds: 900 }, { label: '1h', seconds: 3600 }, { label: '1d', seconds: 86400 }, { label: '7d', seconds: 604800 }, { label: '31d', seconds: 2678400 }],
@@ -133,6 +135,12 @@ document.addEventListener('alpine:init', () => {
       },
       number(value) { return formatter.format(value || 0); },
       integer(value) { return Math.round(value || 0).toLocaleString(); },
+      duration(ms) { const s = (ms || 0) / 1000; return !ms ? '—' : s < 90 ? this.number(s) + ' s' : s < 5400 ? Math.round(s / 60) + ' min' : this.number(s / 3600) + ' h'; },
+      ago(ms) {
+        if (!ms) return 'never';
+        const s = (Date.now() - ms) / 1000;
+        return s < 60 ? 'just now' : s < 3600 ? Math.round(s / 60) + ' min ago' : s < 172800 ? Math.round(s / 3600) + ' h ago' : new Date(ms).toLocaleDateString();
+      },
       compact(value) { return new Intl.NumberFormat(undefined, { notation: 'compact', maximumFractionDigits: 1 }).format(value || 0); },
       bytes(value) {
         if (!value) return '0 B';
@@ -157,16 +165,36 @@ document.addEventListener('alpine:init', () => {
           this.detectModels();
         });
       },
-      /* Under serve-models, /health lists the catalog: offer loading another model or unloading this one. */
+      /* Under serve-models, /health lists the catalog: offer loading another model or unloading this one,
+         and follow it: once this model is no longer the one served (unloaded, or another one loading),
+         reload: the address then shows the load's progress, and this model's dashboard again once loaded. */
       async detectModels() {
+        clearTimeout(healthTimer);
+        if (disposed) return;
         try {
           const health = await (await fetch('/health', { cache: 'no-store' })).json();
-          if (Array.isArray(health.models)) {
+          if (!Array.isArray(health.models)) return; // a single-model server: no picker
+          if (this.models.length && (health.state !== 'loaded' || health.model !== this.loadedModel)) { location.reload(); return; }
+          if (!this.models.length) {
             this.loadedModel = health.model || '';
             this.pick = this.loadedModel;
             this.models = health.models;
+            this.fetchUsage();
           }
-        } catch (e) { /* a single-model server: no picker */ }
+          const w = health.switch;
+          this.switchNotice = w ? w.model + ' is waiting: ' + w.waiting_for + ' ' + w.why + ' (switches after ' + Math.round(w.settle_secs) + ' s idle)' : '';
+        } catch (e) { /* the stats poll reports connection errors */ }
+        healthTimer = setTimeout(() => this.detectModels(), 2000);
+      },
+      /* Usage of every catalog model by name (serve-models); a single server's comes with /stats. */
+      async fetchUsage() {
+        clearTimeout(usageTimer);
+        if (disposed) return;
+        try {
+          const usage = await (await fetch('/usage', { cache: 'no-store' })).json();
+          this.modelUsage = usage.models || [];
+        } catch (e) { /* kept until the next poll */ }
+        usageTimer = setTimeout(() => this.fetchUsage(), 10000);
       },
       async switchModel(path, body) {
         this.switching = true;
@@ -189,6 +217,8 @@ document.addEventListener('alpine:init', () => {
       destroy() {
         disposed = true;
         clearTimeout(timer);
+        clearTimeout(healthTimer);
+        clearTimeout(usageTimer);
         controller?.abort();
         resizeObserver?.disconnect();
         if (chartGroup) echarts.disconnect(chartGroup);
@@ -257,6 +287,7 @@ document.addEventListener('alpine:init', () => {
           serverStart = data.server.started_at;
           this.server = data.server;
           this.totals = data.totals;
+          if (!this.models.length) this.modelUsage = Object.entries(data.usage_by_model || {}).map(([name, t]) => ({ name, ...t }));
           this.slots = data.current.slots;
           this.queued = data.current.queued;
           this.lastUpdated = data.current.timestamp;

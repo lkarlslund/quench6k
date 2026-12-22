@@ -840,6 +840,8 @@ footer>div {
 }
 
 .usage-panel { margin-bottom: 18px; }
+.usage-panel .by-model { margin-top: 14px; }
+.model-tag { margin-left: 8px; padding: 2px 6px; color: var(--green); border-color: #2d5546; }
 
 /* Device memory under the heading: a stacked bar of the whole device, legend, actions, limits. */
 .memory {

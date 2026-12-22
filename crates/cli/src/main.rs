@@ -625,11 +625,11 @@ enum Command {
     },
 }
 
-/// The model names and context `quench6k serve <args>` serves (for `serve-models`).
-fn serve_identity(args: &[String]) -> Result<(Vec<String>, usize)> {
+/// The model names and context `quench6k serve <args>` serves, and its `--stats-dir` (for `serve-models`).
+fn serve_identity(args: &[String]) -> Result<(Vec<String>, usize, Option<PathBuf>)> {
     let argv = ["quench6k", "serve"].into_iter().map(String::from).chain(args.iter().cloned());
     let cli = Cli::try_parse_from(argv).map_err(|e| anyhow::anyhow!("catalog serve arguments {args:?}: {e}"))?;
-    let Command::Serve { name, context, steer, steered_name, adapted_name, .. } = cli.command else {
+    let Command::Serve { name, context, steer, steered_name, adapted_name, stats_dir, .. } = cli.command else {
         unreachable!()
     };
     let mut names = vec![name.clone()];
@@ -639,7 +639,7 @@ fn serve_identity(args: &[String]) -> Result<(Vec<String>, usize)> {
     if steer.adapter.is_some() {
         names.push(adapted_name.unwrap_or_else(|| format!("{name}-adapted")));
     }
-    Ok((names, context))
+    Ok((names, context, stats_dir))
 }
 
 fn main() -> Result<()> {
