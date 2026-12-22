@@ -327,6 +327,7 @@ async fn build(app: Arc<App>, atlas: Arc<Atlas>, source: Source, params: GenPara
                 };
                 let (tx, rx) = tmpsc::unbounded_channel();
                 let job = super::Job {
+                    model: app.metrics.model_index(&p.model),
                     ids: p.ids,
                     params: p.params,
                     mtp: true,

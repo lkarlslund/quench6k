@@ -1204,7 +1204,7 @@ impl<E: SlotEngine> Sched<'_, E> {
             let job = queue.pop_front().unwrap();
             self.metrics.queued.fetch_sub(1, Ordering::Relaxed);
             self.used[slot] = Instant::now();
-            self.metrics.live[slot].begin(job.ids.len());
+            self.metrics.live[slot].begin(job.ids.len(), job.model);
             let t0 = Instant::now();
             let reused = {
                 let st = self.states[slot].as_mut().unwrap();

@@ -68,6 +68,50 @@ impl Totals {
     }
 }
 
+/// Lifetime usage of one requested model name (see `ModelUsage`).
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default)]
+pub(in super::super) struct ModelTotals {
+    pub requests: u64,
+    pub generations: u64,
+    pub prompt_tokens: u64,
+    pub cached_tokens: u64,
+    pub generated_tokens: u64,
+    pub errors: u64,
+    /// Prefill plus decode time of its generations, in milliseconds.
+    pub busy_ms: u64,
+    /// When it was last used (milliseconds since the epoch; 0: never).
+    pub last_used: u64,
+}
+
+impl ModelTotals {
+    fn add(&self, o: &Self) -> Self {
+        Self {
+            requests: self.requests.saturating_add(o.requests),
+            generations: self.generations.saturating_add(o.generations),
+            prompt_tokens: self.prompt_tokens.saturating_add(o.prompt_tokens),
+            cached_tokens: self.cached_tokens.saturating_add(o.cached_tokens),
+            generated_tokens: self.generated_tokens.saturating_add(o.generated_tokens),
+            errors: self.errors.saturating_add(o.errors),
+            busy_ms: self.busy_ms.saturating_add(o.busy_ms),
+            last_used: self.last_used.max(o.last_used),
+        }
+    }
+}
+
+/// Stored usage by model name plus this run's.
+pub(in super::super) fn merge_models(
+    base: &BTreeMap<String, ModelTotals>,
+    run: &BTreeMap<String, ModelTotals>,
+) -> BTreeMap<String, ModelTotals> {
+    let mut all = base.clone();
+    for (name, t) in run {
+        let merged = all.get(name).map_or_else(|| t.clone(), |b| b.add(t));
+        all.insert(name.clone(), merged);
+    }
+    all
+}
+
 #[derive(Clone, Default, Deserialize, Serialize)]
 struct Bucket {
     sample: Sample,
@@ -115,6 +159,15 @@ struct Checkpoint {
     since: u64,
     totals: Totals,
     pending: Option<Bucket>,
+    /// Lifetime usage by requested model name (absent in checkpoints of older servers).
+    #[serde(default)]
+    models: BTreeMap<String, ModelTotals>,
+    /// When usage by model name began to be recorded here (milliseconds; None before).
+    #[serde(default)]
+    models_since: Option<u64>,
+    /// The totals recorded before that, not attributed to a name.
+    #[serde(default)]
+    before_models: Totals,
 }
 
 /// Minutes queries read from the writer rather than from tsink.
@@ -132,6 +185,10 @@ pub(in super::super) struct Archive {
     background_errors: std::sync::atomic::AtomicU64,
     pub(super) base: Totals,
     pub since: u64,
+    /// Stored usage by model name, when that began, and the totals recorded before.
+    pub(super) base_models: BTreeMap<String, ModelTotals>,
+    pub(super) models_since: u64,
+    pub(super) before_models: Totals,
     pub retention_seconds: u64,
     pub error: Mutex<Option<String>>,
     pub queries: Arc<tokio::sync::Semaphore>,
@@ -205,6 +262,12 @@ impl Writer {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
             Err(e) => return Err(e.into()),
         };
+        if checkpoint.models_since.is_none() {
+            // A directory written by an older server (or a new one): what it holds so far was not
+            // recorded by name.
+            checkpoint.models_since = Some(timestamp());
+            checkpoint.before_models = checkpoint.totals.clone();
+        }
         let retention_seconds = u64::from(days) * 86400;
         // A dormant server can outlive its graph retention; lifetime totals still survive.
         let cutoff = timestamp().saturating_sub(retention_seconds * 1000);
@@ -257,6 +320,9 @@ impl Writer {
             background_errors: std::sync::atomic::AtomicU64::new(0),
             base: checkpoint.totals.clone(),
             since: checkpoint.since,
+            base_models: checkpoint.models.clone(),
+            models_since: checkpoint.models_since.unwrap_or_default(),
+            before_models: checkpoint.before_models.clone(),
             retention_seconds,
             error: Mutex::new(None),
             queries: Arc::new(tokio::sync::Semaphore::new(2)),
@@ -354,6 +420,11 @@ impl Writer {
         self.unwritten_dirty = saved.is_err();
         self.archive.recent().unwritten = self.unwritten.clone();
         saved.and(result)
+    }
+
+    /// This run's usage by model name, stored with the next checkpoint.
+    pub(super) fn set_models(&mut self, run: &BTreeMap<String, ModelTotals>) {
+        self.checkpoint.models = merge_models(&self.archive.base_models, run);
     }
 
     fn save(&self) -> Result<()> {
@@ -702,6 +773,48 @@ mod tests {
         );
         assert_eq!(result[0].output_tps.len(), 13);
         writer.finish(&Totals::default()).unwrap();
+    }
+    #[test]
+    fn usage_by_model_persists_and_old_checkpoints_still_open() {
+        let dir = Temp::new();
+        std::fs::create_dir_all(&dir.0).unwrap();
+        // A checkpoint an older server wrote: no usage by model name.
+        let old = r#"{"version":1,"since":1000,"totals":{"requests":5,"generated_tokens":70},"pending":null}"#;
+        std::fs::write(dir.0.join("checkpoint.json"), old).unwrap();
+        let (archive, mut writer) = Writer::open(dir.0.clone(), 31).unwrap();
+        assert_eq!((archive.since, archive.base.requests), (1000, 5));
+        assert!(archive.base_models.is_empty());
+        // What the directory held before is kept apart, not attributed to a name.
+        assert_eq!(archive.before_models.requests, 5);
+        let since = archive.models_since;
+        assert!(since > 0);
+        let used = |requests, tokens, last_used| ModelTotals {
+            requests,
+            generated_tokens: tokens,
+            last_used,
+            ..Default::default()
+        };
+        let run = BTreeMap::from([("m".to_string(), used(2, 10, 7)), ("m-uncensored".to_string(), used(1, 4, 9))]);
+        writer.set_models(&run);
+        let runtime = Totals { requests: 3, generated_tokens: 14, ..Default::default() };
+        writer.finish(&runtime).unwrap();
+        drop(writer);
+        drop(archive);
+        let (archive, mut writer) = Writer::open(dir.0.clone(), 31).unwrap();
+        assert_eq!(archive.base.requests, 8);
+        assert_eq!(archive.base_models, run);
+        assert_eq!((archive.models_since, archive.before_models.requests), (since, 5));
+        // The next run adds to the stored usage; the latest use wins.
+        let next = BTreeMap::from([("m".to_string(), used(1, 1, 8))]);
+        assert_eq!(merge_models(&archive.base_models, &next)["m"], used(3, 11, 8));
+        writer.set_models(&next);
+        writer.finish(&Totals::default()).unwrap();
+        drop(writer);
+        drop(archive);
+        let stored: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.0.join("checkpoint.json")).unwrap()).unwrap();
+        assert_eq!(stored["models"]["m"]["requests"], 3);
+        assert_eq!(stored["models"]["m-uncensored"]["requests"], 1);
+        assert_eq!(stored["before_models"]["requests"], 5);
     }
     #[test]
     fn native_downsampling_keeps_integer_counts_and_peak_concurrency() {

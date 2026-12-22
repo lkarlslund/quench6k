@@ -15,7 +15,7 @@ use super::{App, Metrics, model_names};
 mod archive;
 pub(super) use archive::Archive;
 pub(super) use archive::default_dir as default_stats_dir;
-use archive::{Totals, Writer};
+use archive::{ModelTotals, Totals, Writer};
 
 const HISTORY_SECONDS: usize = 3600;
 const PHASES: [&str; 5] = ["idle", "prefill", "decode", "error", "unavailable"];
@@ -30,10 +30,13 @@ pub(super) struct LiveSlot {
     // Cumulative live counters; completed-generation counters retain their existing semantics.
     prefilled_total: AtomicU64,
     generated_total: AtomicU64,
+    /// The running request's model name ([`Metrics::models`] index): what its usage is counted under.
+    model: AtomicU64,
 }
 
 impl LiveSlot {
-    pub(super) fn begin(&self, prompt: usize) {
+    pub(super) fn begin(&self, prompt: usize, model: usize) {
+        self.model.store(model as u64, Ordering::Relaxed);
         self.prompt.store(prompt as u64, Ordering::Relaxed);
         self.cached.store(0, Ordering::Relaxed);
         self.progress.store(0, Ordering::Relaxed);
@@ -72,6 +75,72 @@ impl LiveSlot {
     pub(super) fn phase(&self) -> u64 {
         self.phase.load(Ordering::Relaxed)
     }
+
+    /// The model name index of the slot's (last) request.
+    pub(super) fn model(&self) -> usize {
+        self.model.load(Ordering::Relaxed) as usize
+    }
+}
+
+/// Usage of one served model name (the base model, or the adapted or steered one): requests that
+/// named it and the generations they ran. Generations are counted when they finish.
+#[derive(Default)]
+pub(super) struct ModelUsage {
+    pub(super) name: String,
+    requests: AtomicU64,
+    generations: AtomicU64,
+    prompt_tokens: AtomicU64,
+    cached_tokens: AtomicU64,
+    generated_tokens: AtomicU64,
+    pub(super) errors: AtomicU64,
+    /// Prefill plus decode time of its generations.
+    busy_micros: AtomicU64,
+    /// When it was last used (milliseconds since the epoch; 0: never).
+    last_used: AtomicU64,
+}
+
+impl ModelUsage {
+    pub(super) fn new(name: &str) -> Self {
+        Self { name: name.to_string(), ..Default::default() }
+    }
+
+    /// A request named this model.
+    pub(super) fn request(&self) {
+        self.requests.fetch_add(1, Ordering::Relaxed);
+        self.last_used.store(timestamp(), Ordering::Relaxed);
+    }
+
+    pub(super) fn done(&self, prompt: usize, cached: usize, generated: usize, seconds: f64) {
+        self.generations.fetch_add(1, Ordering::Relaxed);
+        self.prompt_tokens.fetch_add(prompt as u64, Ordering::Relaxed);
+        self.cached_tokens.fetch_add(cached as u64, Ordering::Relaxed);
+        self.generated_tokens.fetch_add(generated as u64, Ordering::Relaxed);
+        self.busy_micros.fetch_add((seconds * 1e6) as u64, Ordering::Relaxed);
+        self.last_used.store(timestamp(), Ordering::Relaxed);
+    }
+
+    pub(super) fn totals(&self) -> ModelTotals {
+        ModelTotals {
+            requests: self.requests.load(Ordering::Relaxed),
+            generations: self.generations.load(Ordering::Relaxed),
+            prompt_tokens: self.prompt_tokens.load(Ordering::Relaxed),
+            cached_tokens: self.cached_tokens.load(Ordering::Relaxed),
+            generated_tokens: self.generated_tokens.load(Ordering::Relaxed),
+            errors: self.errors.load(Ordering::Relaxed),
+            busy_ms: self.busy_micros.load(Ordering::Relaxed) / 1000,
+            last_used: self.last_used.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// This run's usage by model name (names never used are left out).
+fn model_totals(metrics: &Metrics) -> std::collections::BTreeMap<String, ModelTotals> {
+    metrics
+        .models
+        .iter()
+        .map(|m| (m.name.clone(), m.totals()))
+        .filter(|(_, t)| *t != ModelTotals::default())
+        .collect()
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -198,6 +267,7 @@ pub(super) fn start(
                         dt,
                     )
                 };
+                writer.set_models(&model_totals(&metrics));
                 let result = writer.record(&sample, &totals, dt);
                 archive.report(result);
                 match receive.recv_timeout(Duration::from_secs(1)) {
@@ -207,6 +277,7 @@ pub(super) fn start(
             }
             // Capture counters advanced since the last sample, then drain the minute and WAL.
             let totals = Totals::read(&metrics);
+            writer.set_models(&model_totals(&metrics));
             let result = writer.finish(&totals);
             archive.report(result);
         })?;
@@ -311,6 +382,10 @@ pub(super) async fn stats(State(app): State<Arc<App>>, Query(query): Query<Since
     let totals = archive
         .as_ref()
         .map_or_else(|| session_totals.clone(), |a| a.base.add(&session_totals));
+    let session_models = model_totals(metrics);
+    let usage_by_model = archive
+        .as_ref()
+        .map_or_else(|| session_models.clone(), |a| archive::merge_models(&a.base_models, &session_models));
     let value = json!({
         "server": {
             "name": app.name, "models": model_names(&app).collect::<Vec<_>>(),
@@ -322,6 +397,11 @@ pub(super) async fn stats(State(app): State<Arc<App>>, Query(query): Query<Since
             "kv_format": if quench6k_engine::forward::KV_FP8.load(Ordering::Relaxed) { "FP8" } else { "BF16" },
         },
         "totals": totals, "session_totals": session_totals,
+        // Lifetime usage by requested model name, recorded since `usage_by_model_since`; what was
+        // recorded before (by an older server, not by name) is `usage_before_by_model`.
+        "usage_by_model": usage_by_model,
+        "usage_by_model_since": archive.as_ref().map(|a| a.models_since),
+        "usage_before_by_model": archive.as_ref().map(|a| a.before_models.clone()),
         "current": { "timestamp": now, "queued": metrics.queued.load(Ordering::Relaxed), "slots": slots },
         "samples": samples,
     });
@@ -397,14 +477,14 @@ mod tests {
         let metrics = Metrics::new(2);
         let mut history = History::default();
         history.record(&metrics, 1000, 0.0);
-        metrics.live[0].begin(1000);
+        metrics.live[0].begin(1000, 0);
         metrics.live[0].prefill(900, 900);
         metrics.live[0].prefill(1000, 900);
         metrics.live[0].decoding();
         for _ in 0..10 {
             metrics.live[0].output();
         }
-        metrics.live[1].begin(200);
+        metrics.live[1].begin(200, 0);
         metrics.live[1].prefill(200, 0);
         metrics.queued.store(3, Ordering::Relaxed);
         history.record(&metrics, 3000, 2.0);
@@ -418,7 +498,7 @@ mod tests {
         assert_eq!(metrics.generations[0].load(Ordering::Relaxed), 0);
         // Request reuse resets only current-request state, never the cumulative live counters.
         metrics.live[0].end(false);
-        metrics.live[0].begin(100);
+        metrics.live[0].begin(100, 0);
         metrics.live[0].prefill(100, 100);
         history.record(&metrics, 4000, 3.0);
         assert_eq!(history.samples.back().unwrap().prefill_tps[0], 0.0);

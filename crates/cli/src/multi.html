@@ -7,22 +7,27 @@
   <title>quench6k · Models</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23ff8956'/%3E%3Cpath d='M9 10h14M9 16h10M9 22h6' stroke='%23111316' stroke-width='3'/%3E%3C/svg%3E">
   <style>
-    :root { color-scheme: dark; --bg: #111315; --surface: #1a1d20; --border: #2d3136; --muted: #929ba6; --text: #edf0f4; --accent: #ff8956; --green: #65d5ab; --red: #ff8e8e;
+    :root { color-scheme: dark; --bg: #111315; --surface: #1a1d20; --border: #2d3136; --muted: #929ba6; --text: #edf0f4; --accent: #ff8956; --green: #65d5ab; --blue: #79adff; --red: #ff8e8e;
       font-family: Inter,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif; }
     * { box-sizing: border-box; }
+    [hidden] { display: none !important; }
     body { margin: 0; background: var(--bg); color: var(--text); font-size: 14px; -webkit-font-smoothing: antialiased; }
-    header { height: 76px; padding: 0 max(32px,calc((100vw - 1376px)/2)); display: flex; align-items: center; border-bottom: 1px solid var(--border); background: #151719; }
+    header { height: 76px; padding: 0 max(32px,calc((100vw - 1376px)/2)); display: flex; align-items: center; justify-content: space-between; border-bottom: 1px solid var(--border); background: #151719; }
     .brand { display: flex; align-items: center; gap: 11px; font-size: 22px; font-weight: 750; letter-spacing: -1px; }
     .brand b { color: var(--accent); font-weight: inherit; }
     .mark { display: flex; flex-direction: column; gap: 4px; width: 29px; }
     .mark i { display: block; height: 3px; background: var(--accent); border-radius: 1px; width: 25px; }
     .mark i:nth-child(2) { width: 18px; } .mark i:nth-child(3) { width: 11px; }
-    main { max-width: 640px; margin: 0 auto; padding: 56px 32px; }
+    .connection { font-size: 12px; color: var(--muted); display: flex; gap: 8px; align-items: center; }
+    .connection i { width: 6px; height: 6px; border-radius: 50%; background: var(--green); }
+    .connection.error i { background: var(--red); }
+    main { max-width: 920px; margin: 0 auto; padding: 48px 32px; }
     .eyebrow { font-size: 10px; letter-spacing: 1.7px; color: #747e89; margin: 0 0 8px; }
-    h1 { font-size: 34px; letter-spacing: -1px; margin: 0 0 8px; }
+    h1 { font-size: 34px; letter-spacing: -1px; margin: 0 0 8px; overflow-wrap: anywhere; }
     h1 span { color: var(--accent); }
-    p { color: var(--muted); line-height: 1.5; margin: 0 0 28px; }
-    .card { background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 22px; }
+    h2 { font-size: 15px; font-weight: 600; margin: 0 0 4px; }
+    p { color: var(--muted); line-height: 1.5; margin: 0 0 24px; }
+    .card { background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 22px; margin-bottom: 18px; }
     label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 8px; }
     .row { display: flex; gap: 10px; flex-wrap: wrap; }
     select { flex: 1; min-width: 0; background: #22272c; color: var(--text); border: 1px solid #394048; border-radius: 4px; padding: 9px 10px; font: inherit; }
@@ -30,64 +35,224 @@
     button:disabled { opacity: .5; cursor: default; }
     select:focus-visible, button:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
     .status { margin-top: 16px; min-height: 20px; font-size: 13px; color: var(--muted); display: flex; gap: 9px; align-items: center; }
-    .status.loading { color: #79adff; } .status.error { color: var(--red); }
+    .status.loading { color: var(--blue); } .status.error { color: var(--red); }
     .status i { width: 6px; height: 6px; border-radius: 50%; background: currentColor; flex: none; }
     .status.loading i { animation: pulse 1s ease-in-out infinite; }
     @keyframes pulse { 50% { opacity: .25; } }
+    /* The load in progress: phases, a bar, and the numbers behind it. */
+    .steps { list-style: none; display: flex; flex-wrap: wrap; gap: 6px 18px; margin: 0 0 18px; padding: 0; font-size: 12px; color: #66717c; }
+    .steps li { display: flex; align-items: center; gap: 7px; }
+    .steps li i { width: 8px; height: 8px; border-radius: 50%; border: 1px solid currentColor; }
+    .steps li.done { color: #9aa5b0; } .steps li.done i { background: var(--green); border-color: var(--green); }
+    .steps li.now { color: var(--text); font-weight: 600; } .steps li.now i { background: var(--blue); border-color: var(--blue); animation: pulse 1s ease-in-out infinite; }
+    .steps li.failed { color: var(--red); } .steps li.failed i { background: var(--red); border-color: var(--red); }
+    .bar { position: relative; height: 8px; border-radius: 4px; background: #262b30; overflow: hidden; }
+    .bar b { position: absolute; inset: 0 auto 0 0; width: 0; background: var(--blue); border-radius: 4px; transition: width .9s linear; }
+    .bar.unknown b { width: 30%; animation: sweep 1.6s ease-in-out infinite; }
+    .bar.failed b { background: var(--red); }
+    @keyframes sweep { from { left: -30%; } to { left: 100%; } }
+    .facts { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 14px; margin: 18px 0 0; }
+    .facts div { min-width: 0; }
+    .facts dt { font-size: 10px; letter-spacing: 1.2px; color: #747e89; margin-bottom: 4px; }
+    .facts dd { margin: 0; font-size: 15px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+    .facts dd small { color: var(--muted); font-size: 12px; }
+    .waiting { margin: 16px 0 0; color: #ffc579; font-size: 13px; }
+    .failure { margin: 16px 0 0; color: var(--red); font-size: 13px; white-space: pre-wrap; overflow-wrap: anywhere; }
+    /* Usage by model across the catalog. */
+    .table-scroll { overflow-x: auto; margin: 14px -22px -22px; }
+    table { border-collapse: collapse; width: 100%; white-space: nowrap; }
+    th { font-size: 10px; color: #7e8a97; font-weight: 400; text-align: left; padding: 11px 22px; background: #171a1d; border-top: 1px solid var(--border); border-bottom: 1px solid var(--border); }
+    td { padding: 11px 22px; border-bottom: 1px solid #292e33; color: #c2cbd5; font-size: 12px; }
+    tbody tr:last-child td { border-bottom: 0; }
+    .numeric { text-align: right; font-variant-numeric: tabular-nums; font-family: ui-monospace,SFMono-Regular,Consolas,monospace; }
+    .tag { display: inline-block; margin-left: 8px; padding: 1px 6px; border-radius: 3px; font-size: 10px; background: #1f3a2f; color: var(--green); }
+    .tag.loading { background: #1d2a40; color: var(--blue); }
+    .note { font-size: 11px; color: #6f7d8a; margin: 18px 0 0; }
     @media (max-width: 760px) { header { height: 65px; padding: 0 20px; } main { padding: 32px 16px; } h1 { font-size: 28px; } }
   </style>
 </head>
 <body>
-  <header><span class="brand"><span class="mark" aria-hidden="true"><i></i><i></i><i></i></span><span>quench<b>6k</b></span></span></header>
+  <header><span class="brand"><span class="mark" aria-hidden="true"><i></i><i></i><i></i></span><span>quench<b>6k</b></span></span><span class="connection" id="connection" role="status"><i></i><span>Connecting</span></span></header>
   <main>
     <p class="eyebrow">SERVE-MODELS</p>
-    <h1>No model loaded<span>.</span></h1>
-    <p>Requests that name a model load it on demand. Pick one to load it now; the engine dashboard opens when it is ready.</p>
-    <div class="card">
+    <h1 id="title">No model loaded<span>.</span></h1>
+    <p id="lead">Requests that name a model load it on demand. Pick one to load it now; the engine dashboard opens when it is ready.</p>
+
+    <section class="card" id="load-card" hidden aria-labelledby="load-title">
+      <h2 id="load-title">Load progress</h2>
+      <ol class="steps" id="steps"></ol>
+      <div class="bar" id="bar" role="progressbar" aria-label="Load progress" aria-valuemin="0" aria-valuemax="100"><b></b></div>
+      <dl class="facts">
+        <div><dt>PHASE</dt><dd id="phase">—</dd></div>
+        <div><dt>WEIGHTS READ</dt><dd id="bytes">—</dd></div>
+        <div><dt>ELAPSED</dt><dd id="elapsed">—</dd></div>
+        <div><dt>LAST LOAD</dt><dd id="expected">—</dd></div>
+      </dl>
+      <p class="waiting" id="waiting" hidden></p>
+      <p class="failure" id="failure" role="alert" hidden></p>
+    </section>
+
+    <section class="card" aria-label="Load a model">
       <label for="model">Model</label>
       <div class="row">
         <select id="model"></select>
         <button id="load" type="button">Load</button>
       </div>
       <div class="status" id="status" role="status" aria-live="polite"></div>
-    </div>
+    </section>
+
+    <section class="card" aria-labelledby="usage-title">
+      <h2 id="usage-title">Usage by model</h2>
+      <p style="margin:0;font-size:12px">Every catalog model, by the name requests used. Input includes cached tokens; busy time is prefill plus generation.</p>
+      <div class="table-scroll"><table>
+        <thead><tr><th>Model</th><th class="numeric">Requests</th><th class="numeric">Input tokens</th><th class="numeric">Cached</th><th class="numeric">Output tokens</th><th class="numeric">Busy</th><th class="numeric">Errors</th><th>Last used</th></tr></thead>
+        <tbody id="usage"><tr><td colspan="8">Loading…</td></tr></tbody>
+      </table></div>
+      <p class="note" id="usage-note" hidden></p>
+    </section>
   </main>
   <script>
     'use strict';
-    const select = document.getElementById('model');
-    const button = document.getElementById('load');
-    const status = document.getElementById('status');
-    let timer = null;
+    const $ = id => document.getElementById(id);
+    const select = $('model'), button = $('load'), status = $('status');
+    const PHASES = ['waiting', 'starting', 'reading weights', 'building', 'sizing context', 'opening', 'ready'];
+    const PHASE_LABELS = { waiting: 'Previous model stopping', starting: 'Starting', 'reading weights': 'Reading weights', building: 'Building', 'sizing context': 'Sizing context', opening: 'Opening', ready: 'Ready', failed: 'Failed' };
+    let timer = null, usageTimer = null, lastState = '';
+    const integer = new Intl.NumberFormat();
+    function gib(bytes) { return (bytes / 1073741824).toFixed(1) + ' GiB'; }
+    function seconds(s) { return s >= 90 ? Math.floor(s / 60) + ' min ' + Math.round(s % 60) + ' s' : (s < 10 ? s.toFixed(1) : Math.round(s)) + ' s'; }
+    function compact(n) { return n >= 1e9 ? (n / 1e9).toFixed(2) + ' B' : n >= 1e6 ? (n / 1e6).toFixed(2) + ' M' : n >= 1e4 ? (n / 1e3).toFixed(1) + ' k' : integer.format(n); }
+    function ago(ms) {
+      if (!ms) return 'never';
+      const s = (Date.now() - ms) / 1000;
+      if (s < 60) return 'just now';
+      if (s < 3600) return Math.round(s / 60) + ' min ago';
+      if (s < 86400 * 2) return Math.round(s / 3600) + ' h ago';
+      return new Date(ms).toLocaleDateString();
+    }
     function show(text, kind) {
       status.className = 'status' + (kind ? ' ' + kind : '');
       status.replaceChildren();
       if (!text) return;
       status.append(document.createElement('i'), document.createTextNode(text));
     }
+    function connection(ok) {
+      const c = $('connection');
+      c.classList.toggle('error', !ok);
+      c.lastChild.textContent = ok ? 'Live' : 'Reconnecting';
+    }
+    function title(text, name) {
+      const h = $('title');
+      h.replaceChildren(document.createTextNode(text));
+      if (name) { const b = document.createElement('b'); b.textContent = name; h.append(b); }
+      const dot = document.createElement('span'); dot.textContent = '.'; h.append(dot);
+    }
+    function steps(phase, failed) {
+      // Waiting for a previous model to stop is a step only while it happens.
+      const phases = phase === 'waiting' ? PHASES : PHASES.slice(1);
+      const at = phases.indexOf(phase);
+      $('steps').replaceChildren(...phases.map((p, i) => {
+        const li = document.createElement('li');
+        li.className = failed && i === at ? 'failed' : i < at ? 'done' : i === at ? 'now' : '';
+        li.append(document.createElement('i'), document.createTextNode(PHASE_LABELS[p]));
+        return li;
+      }));
+    }
+    /* The load card: the backend's load (or the last failed one). */
+    function renderLoad(load, failed) {
+      $('load-card').hidden = !load;
+      if (!load) return;
+      const phase = failed ? (load.failed_in || (load.server_phase !== 'failed' && load.server_phase) || 'starting') : load.phase;
+      steps(phase, failed);
+      $('phase').textContent = failed ? 'Failed' + (phase && phase !== 'failed' ? ' (' + (PHASE_LABELS[phase] || phase).toLowerCase() + ')' : '') : PHASE_LABELS[load.phase] || load.phase;
+      const bytes = load.bytes;
+      $('bytes').replaceChildren(document.createTextNode(bytes == null ? '—' : gib(bytes)));
+      if (bytes != null && load.expected_bytes) {
+        const small = document.createElement('small'); small.textContent = ' of ~' + gib(load.expected_bytes); $('bytes').append(small);
+      }
+      $('elapsed').textContent = seconds(load.elapsed || 0);
+      $('expected').textContent = load.expected_seconds ? 'took ' + seconds(load.expected_seconds) : 'first load here';
+      // The bar follows the server's clock against its last load; without one it only shows activity.
+      const bar = $('bar');
+      let fraction = null;
+      if (load.phase === 'ready') fraction = 1;
+      else if (load.expected_seconds && load.server_elapsed != null) fraction = Math.min(0.99, load.server_elapsed / load.expected_seconds);
+      else if (load.expected_bytes && bytes != null && load.phase === 'reading weights') fraction = Math.min(0.99, bytes / load.expected_bytes);
+      bar.classList.toggle('failed', !!failed);
+      bar.classList.toggle('unknown', !failed && fraction === null);
+      bar.firstChild.style.width = failed ? '100%' : fraction === null ? '' : (100 * fraction).toFixed(1) + '%';
+      if (fraction === null) bar.removeAttribute('aria-valuenow'); else bar.setAttribute('aria-valuenow', Math.round(100 * fraction));
+      $('waiting').hidden = !load.waiting;
+      $('waiting').textContent = load.waiting ? 'Waiting for ' + load.waiting + ' (it saves its contexts first).' : '';
+      $('failure').hidden = !failed;
+      $('failure').textContent = failed || '';
+    }
     async function refresh() {
       clearTimeout(timer);
       let health;
       try {
         health = await (await fetch('/health', { cache: 'no-store' })).json();
+        connection(true);
       } catch (e) {
-        show('The server does not answer; retrying…', 'error');
+        connection(false);
         timer = setTimeout(refresh, 2000);
         return;
       }
       if (select.options.length === 0) {
         for (const name of health.models || []) select.add(new Option(name, name));
       }
+      // Loaded: this address serves the model's dashboard now.
       if (health.state === 'loaded') { location.reload(); return; }
       const loading = health.state === 'loading';
-      if (health.model && (loading || health.state === 'failed')) select.value = health.model;
+      const failure = health.state === 'failed' ? health.error : health.load?.error || '';
+      if (loading) {
+        title('Loading ', health.model);
+        $('lead').textContent = 'The dashboard opens here by itself once the model serves. Requests for it wait for the load.';
+      } else if (failure) {
+        title('Loading failed');
+        $('lead').textContent = (health.load?.model || health.model) + ' did not load. Pick a model to try again.';
+      } else {
+        title('No model loaded');
+        $('lead').textContent = 'Requests that name a model load it on demand. Pick one to load it now; the engine dashboard opens here by itself when it is ready.';
+      }
+      renderLoad(health.load, failure || null);
+      const model = health.load?.model || health.model;
+      if (model && lastState !== health.state + model && (loading || failure)) select.value = model;
+      lastState = health.state + (model || '');
       select.disabled = button.disabled = loading;
-      if (loading) show('Loading ' + health.model + '…', 'loading');
-      else if (health.state === 'failed') show(health.error || 'Loading failed', 'error');
+      if (loading) show('');
       else if (!status.classList.contains('error')) show('');
-      timer = setTimeout(refresh, loading ? 1000 : 5000);
+      timer = setTimeout(refresh, loading ? 1000 : 2500);
+    }
+    function cell(text, numeric) {
+      const td = document.createElement('td');
+      if (numeric) td.className = 'numeric';
+      td.textContent = text;
+      return td;
+    }
+    async function refreshUsage() {
+      clearTimeout(usageTimer);
+      try {
+        const usage = await (await fetch('/usage', { cache: 'no-store' })).json();
+        $('usage').replaceChildren(...usage.models.map(m => {
+          const tr = document.createElement('tr');
+          const name = cell(m.name);
+          if (m.loaded) { const t = document.createElement('span'); t.className = 'tag'; t.textContent = 'loaded'; name.append(t); }
+          tr.append(name, cell(integer.format(m.requests), true), cell(compact(m.prompt_tokens), true), cell(compact(m.cached_tokens), true),
+            cell(compact(m.generated_tokens), true), cell(m.busy_ms ? seconds(m.busy_ms / 1000) : '—', true), cell(integer.format(m.errors), true), cell(ago(m.last_used)));
+          return tr;
+        }));
+        // What the statistics directories held before usage was recorded by name.
+        const before = usage.entries.filter(e => e.before_by_model?.requests);
+        const note = $('usage-note');
+        note.hidden = !before.length;
+        note.textContent = before.length ? 'Recorded before usage was kept by name (not in the table): ' + before.map(e => e.names.join(' / ') + ' ' + integer.format(e.before_by_model.requests) + ' requests, ' + compact(e.before_by_model.generated_tokens || 0) + ' output tokens').join('; ') + '.' : '';
+      } catch (e) { /* the health poll reports the connection */ }
+      usageTimer = setTimeout(refreshUsage, 10000);
     }
     button.addEventListener('click', async () => {
       button.disabled = true;
+      show('');
       try {
         const response = await fetch('/v1/load', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ model: select.value }) });
         if (!response.ok) {
@@ -104,6 +269,7 @@
       refresh();
     });
     refresh();
+    refreshUsage();
   </script>
 </body>
 </html>
