@@ -19,6 +19,15 @@
 //!   device: the newest one beyond its plan ends (else the newest one), with an error that says so;
 //!   requests within their plans go on.
 //!
+//! - Context store (engines with [`SlotEngine::store_id`]): a slot's conversation is saved (cache rows,
+//!   recurrent states and snapshots, tokens, image keys, adapter variant) when the slot has been idle a
+//!   moment, before another request overwrites it, before its state is dropped for memory or moved out
+//!   (limits, POST /v1/memory/free), and at shutdown or unload; a request whose prompt a stored context
+//!   serves better than any slot restores it instead of prefilling. Restored contexts continue with the
+//!   bits of the live ones.
+//! - Each admission logs one `reuse:` line: the slot and stored context sharing the most with the prompt,
+//!   what was reused, and why not more.
+//!
 //! A sequence's results never depend on which others share its steps: the engine's batched step is
 //! bit-identical to its steps alone, a sequence's tokens do not depend on how many drafts it verifies
 //! (a verified row's bits are those of the plain step's), and sampling and stopping are the request's
@@ -31,8 +40,10 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
+use quench6k_engine::context_store::{ContextStore, StoreOptions};
 use quench6k_engine::hy4::policy::{DraftPolicy, MAX_DRAFTS};
 use quench6k_engine::session::{Finish, GenParams};
+use serde_json::{Value, json};
 
 use super::{Exit, Job, Metrics, Msg, Work, memory};
 
@@ -45,6 +56,12 @@ const PLAN_MARGIN: usize = 4096;
 /// Batched steps without drafts before the sequences try them (see Sched::probe), at first and at most.
 const PROBE_EVERY: usize = 32;
 const PROBE_MAX: usize = 1024;
+/// A changed idle slot's context is saved to the store after this long idle (nothing running), or after
+/// BUSY_SAVE while other requests run (a save holds their steps for its copy).
+const IDLE_SAVE: Duration = Duration::from_secs(2);
+const BUSY_SAVE: Duration = Duration::from_secs(60);
+/// Most time saving contexts at shutdown (systemd and serve-models stop a server after a minute).
+const PERSIST_TIME: Duration = Duration::from_secs(40);
 
 /// Most positions (at most `limit`) one sequence's plan ([`SlotEngine::plan_bytes`], monotonic) fits in
 /// `avail` device bytes less the headroom.
@@ -483,6 +500,38 @@ pub(super) trait SlotEngine {
         anyhow::ensure!(scale == 0.0, "adapters are not supported for this model");
         Ok(())
     }
+    /// The image keys (first position, content key) of the request being admitted, after
+    /// [`SlotEngine::images`]; and of the sequence a state holds.
+    fn prompt_images(&self) -> Vec<(usize, u64)> {
+        Vec::new()
+    }
+    fn held_images(&self, _st: &Self::State) -> Vec<(usize, u64)> {
+        Vec::new()
+    }
+    /// What keeps a rewind below the common prefix (images aside), for the reuse log.
+    fn rewind_limit(&self) -> &'static str {
+        "reuse goes back only to the live state or chunk-boundary snapshots"
+    }
+    /// Identity of the engine's stored contexts (layout and numerics; the model's is added); None: no
+    /// context store (contexts moved out of device memory are dropped).
+    fn store_id(&self) -> Option<String> {
+        None
+    }
+    /// A state's context for the store (between requests).
+    fn save(&mut self, _st: &Self::State) -> Result<Saved> {
+        anyhow::bail!("contexts of this model are not stored")
+    }
+    /// Restores a [`SlotEngine::save`]d context (`tokens`: its history, `meta`: its [`Saved::meta`]) into
+    /// `st`, replacing what it holds; its variant is set already. Out of device memory: an error whose
+    /// message contains "out of memory".
+    fn load(&mut self, _st: &mut Self::State, _tokens: &[i32], _meta: &Value, _data: &[u8]) -> Result<()> {
+        anyhow::bail!("contexts of this model are not stored")
+    }
+    /// Checksums of a prompt's last logits (`src`) and of the state after its prefill, for bitwise
+    /// comparisons of requests (QUENCH6K_SLOT_CHECKSUMS).
+    fn checksums(&self, _st: &Self::State, _src: <Self::Sampler as SlotSampler>::Src) -> Result<String> {
+        anyhow::bail!("no checksums for this model")
+    }
     /// Keeps the longest reusable cached prefix of `prompt` (at most all but its last token).
     fn rewind(&mut self, st: &mut Self::State, prompt: &[i32]) -> Result<usize>;
     /// Remembers the state at the current position (for [`SlotEngine::rewind`]): at a prompt's end, and
@@ -511,6 +560,17 @@ pub(super) trait SlotEngine {
     ) -> Vec<Result<Option<Draft>>>;
 }
 
+/// A state's context for the store ([`SlotEngine::save`]).
+pub(super) struct Saved {
+    /// Positions the state can rewind to besides its own (snapshots).
+    pub snaps: Vec<usize>,
+    /// Image keys of the sequence.
+    pub images: Vec<(usize, u64)>,
+    /// The engine's own metadata ([`SlotEngine::load`] gets it back).
+    pub meta: Value,
+    pub data: Vec<u8>,
+}
+
 pub(super) struct Config {
     pub slots: usize,
     /// Each slot's capacity (prompt + completion).
@@ -518,6 +578,39 @@ pub(super) struct Config {
     pub plan_tokens: usize,
     pub prefill_share: f64,
     pub unload_idle: Option<Duration>,
+    /// The context store's tiers and the model's identity (engines with [`SlotEngine::store_id`]).
+    pub store: Option<StoreOptions>,
+}
+
+/// The store's tag of an adapter scale ("" for the base model).
+fn variant_tag(scale: f32) -> String {
+    if scale == 0.0 { String::new() } else { format!("adapter={scale}") }
+}
+
+/// Positions before the first image that differs between a sequence's images (`held`) and a prompt's
+/// (`keys`): (first position, content key), ascending.
+pub(super) fn image_limit(held: &[(usize, u64)], keys: &[(usize, u64)]) -> usize {
+    let same = held.iter().zip(keys).take_while(|(a, b)| a == b).count();
+    match (held.get(same), keys.get(same)) {
+        (Some(a), Some(b)) => a.0.min(b.0),
+        (Some(a), None) => a.0,
+        (None, Some(b)) => b.0,
+        (None, None) => usize::MAX,
+    }
+}
+
+fn common_prefix(a: &[i32], b: &[i32]) -> usize {
+    a.iter().zip(b).take_while(|(x, y)| x == y).count()
+}
+
+/// What a stored context (its tokens, snapshot positions and images) can give `prompt`: its length when
+/// the prompt continues it, else its highest snapshot at or below where they part (below the prompt's
+/// last token and its first changed image); and the tokens they share.
+fn stored_reuse(tokens: &[i32], snaps: &[usize], images: &[(usize, u64)], prompt: &[i32], keys: &[(usize, u64)]) -> (usize, usize) {
+    let common = common_prefix(tokens, prompt);
+    let limit = common.min(prompt.len().saturating_sub(1)).min(image_limit(images, keys));
+    let keep = if tokens.len() <= limit { tokens.len() } else { snaps.iter().copied().filter(|&a| a <= limit).max().unwrap_or(0) };
+    (keep, common)
 }
 
 /// How a request drafts.
@@ -815,6 +908,11 @@ struct Sched<'a, E: SlotEngine> {
     probe: (usize, usize),
     /// When the next memory report is due.
     publisher: memory::Publisher,
+    store: Option<ContextStore>,
+    /// Per slot: whether its context changed since it was saved, and the stored entry it was saved as or
+    /// restored from.
+    dirty: Vec<bool>,
+    saved_as: Vec<Option<usize>>,
 }
 
 fn is_oom(e: &anyhow::Error) -> bool {
@@ -892,10 +990,152 @@ impl<E: SlotEngine> Sched<'_, E> {
         if let Err(e) = self.e.sync() {
             eprintln!("{} worker: {e:#}", self.e.name());
         }
+        let stored = self.stash(i).and_then(|id| self.store.as_ref()?.stored_tokens(id));
         self.states[i] = None;
-        eprintln!("{} worker: slot {i}: context of {tokens} tokens dropped from device memory", self.e.name());
+        self.dirty[i] = false;
+        eprintln!(
+            "{} worker: slot {i}: context of {tokens} tokens {} device memory",
+            self.e.name(),
+            if stored.is_some() { "moved to the context store from" } else { "dropped from" }
+        );
         self.metrics.kv_bytes[i].store(self.device_bytes(i) as u64, Ordering::Relaxed);
-        memory::Freed { slot: i, tokens, bytes, stored: None }
+        memory::Freed { slot: i, tokens, bytes, stored }
+    }
+
+    /// Saves idle slot `i`'s context to the store unless it holds it already (unchanged since saved or
+    /// restored, or the same tokens): its entry. A save replaces the entry it extends (the same
+    /// conversation, earlier).
+    fn stash(&mut self, i: usize) -> Option<usize> {
+        let store = self.store.as_mut()?;
+        let st = self.states[i].as_ref()?;
+        let n = self.e.pos(st);
+        if n == 0 || self.reqs[i].is_some() {
+            return None;
+        }
+        if !self.dirty[i]
+            && let Some(id) = self.saved_as[i].filter(|&id| store.stored_tokens(id).is_some())
+        {
+            return Some(id);
+        }
+        let tokens = self.e.history(st).to_vec();
+        let tag = variant_tag(self.e.variant(st));
+        if let Some(id) = store.entry_id(&tokens, &tag) {
+            (self.dirty[i], self.saved_as[i]) = (false, Some(id));
+            return Some(id);
+        }
+        let t = Instant::now();
+        let saved = match self.e.sync().and_then(|()| self.e.save(st)) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("{} worker: slot {i}: saving the context: {e:#}", self.e.name());
+                return None;
+            }
+        };
+        let copy = t.elapsed().as_secs_f64();
+        let meta = json!({"snaps": saved.snaps, "images": saved.images, "engine": saved.meta}).to_string();
+        let bytes = saved.data.len();
+        let id = match store.insert_meta(tokens.clone(), &tag, meta, saved.data) {
+            Ok(Some(id)) => id,
+            Ok(None) => {
+                eprintln!("{} worker: slot {i}: a context of {n} tokens ({} MiB) does not fit the context store", self.e.name(), bytes >> 20);
+                return None;
+            }
+            Err(e) => {
+                eprintln!("{} worker: slot {i}: storing the context: {e:#}", self.e.name());
+                return None;
+            }
+        };
+        if let Some(old) = self.saved_as[i].filter(|&old| old != id) {
+            let extended = store.entries(&tag).any(|(e, toks, _)| e == old && tokens.starts_with(toks));
+            if extended && let Err(e) = store.remove(old) {
+                eprintln!("{} worker: removing a stored context: {e:#}", self.e.name());
+            }
+        }
+        (self.dirty[i], self.saved_as[i]) = (false, Some(id));
+        eprintln!(
+            "{} worker: slot {i}: context of {n} tokens saved to the context store ({} MiB: copy {copy:.2}s, {:.2}s in all)",
+            self.e.name(),
+            bytes >> 20,
+            t.elapsed().as_secs_f64()
+        );
+        Some(id)
+    }
+
+    /// Replaces slot `slot`'s context (its variant set) with stored entry `id`.
+    fn restore(&mut self, slot: usize, id: usize) -> Result<usize> {
+        let store = self.store.as_mut().expect("store");
+        let meta = store.meta(id).map(str::to_string).ok_or_else(|| anyhow::anyhow!("the stored context is gone"))?;
+        let (tokens, data) = store.get(id)?;
+        let meta: Value = serde_json::from_str(&meta)?;
+        let n = tokens.len();
+        self.with_memory(slot, |e, st| e.reserve(st, n))?;
+        self.with_memory(slot, |e, st| e.load(st, &tokens, &meta["engine"], data.as_slice()))?;
+        (self.dirty[slot], self.saved_as[slot]) = (false, Some(id));
+        Ok(n)
+    }
+
+    /// The stored context of variant `tag` that gives `prompt` the most: (entry, positions it gives, tokens
+    /// shared).
+    fn stored_best(&self, prompt: &[i32], tag: &str, keys: &[(usize, u64)]) -> Option<(usize, usize, usize)> {
+        let store = self.store.as_ref()?;
+        let mut best: Option<(usize, usize, usize)> = None;
+        for (id, tokens, meta) in store.entries(tag) {
+            if tokens.first() != prompt.first() {
+                continue;
+            }
+            let m: Value = serde_json::from_str(meta).unwrap_or_default();
+            let snaps: Vec<usize> = serde_json::from_value(m["snaps"].clone()).unwrap_or_default();
+            let images: Vec<(usize, u64)> = serde_json::from_value(m["images"].clone()).unwrap_or_default();
+            let (keep, common) = stored_reuse(tokens, &snaps, &images, prompt, keys);
+            if best.is_none_or(|b| (keep, common) > (b.1, b.2)) {
+                best = Some((id, keep, common));
+            }
+        }
+        best
+    }
+
+    /// Saves every idle slot's changed context (the most recently used first, for at most `limit`), then
+    /// writes the store's host tier to disk.
+    fn persist(&mut self, limit: Duration) {
+        if self.store.is_none() {
+            return;
+        }
+        let t = Instant::now();
+        let mut order: Vec<usize> = (0..self.cfg.slots).filter(|&i| self.dirty[i] && self.reqs[i].is_none()).collect();
+        order.sort_by_key(|&i| Reverse(self.used[i]));
+        let mut left = 0;
+        for i in order {
+            if t.elapsed() >= limit {
+                left += 1;
+                continue;
+            }
+            self.stash(i);
+        }
+        if left > 0 {
+            eprintln!("{} worker: {left} changed context(s) not saved: out of time", self.e.name());
+        }
+        if let Some(store) = self.store.as_mut()
+            && let Err(e) = store.persist()
+        {
+            eprintln!("{} worker: writing stored contexts: {e:#}", self.e.name());
+        }
+    }
+
+    /// Saves one changed idle slot's context once it has been idle `after`.
+    fn save_idle(&mut self, after: Duration) {
+        if self.store.is_none() {
+            return;
+        }
+        let due = (0..self.cfg.slots)
+            .filter(|&i| self.dirty[i] && self.reqs[i].is_none() && self.used[i].elapsed() >= after)
+            .min_by_key(|&i| self.used[i]);
+        if let Some(i) = due {
+            if self.stash(i).is_none() {
+                // Not storable (too big, an error): not again until it changes.
+                self.dirty[i] = false;
+            }
+            self.publish_memory(true);
+        }
     }
 
     /// The slots' memory for a report.
@@ -937,7 +1177,17 @@ impl<E: SlotEngine> Sched<'_, E> {
     fn publish_memory(&mut self, changed: bool) {
         let shape = (0..self.cfg.slots).map(|i| (self.reqs[i].is_some(), self.states[i].is_some()));
         if self.publisher.due(changed, shape) {
-            self.metrics.memory.publish(memory::Report::measure(self.slot_reports(), None, self.e.device_memory()));
+            let store = self.store.as_ref().map(|s| {
+                let u = s.usage();
+                memory::StoreReport {
+                    entries: u.entries,
+                    host_bytes: u.host_bytes as u64,
+                    host_limit: u.host_limit as u64,
+                    disk: u.disk,
+                    disk_bytes: u.disk_bytes as u64,
+                }
+            });
+            self.metrics.memory.publish(memory::Report::measure(self.slot_reports(), store, self.e.device_memory()));
         }
     }
 
@@ -1108,6 +1358,70 @@ impl<E: SlotEngine> Sched<'_, E> {
         let _ = r.job.tx.send(Msg::Done(finish, r.reused));
     }
 
+    /// The reuse line of a request admitted on `slot` (counts and positions only): what it reused, the slot
+    /// and the stored context that share the most with its prompt, and why less was reused. `held`: per slot
+    /// (tokens shared, held, busy, same variant) before admission; `images`: where the slot's images and the
+    /// prompt's first differ; `stored`: the best stored context (entry, usable, shared).
+    #[allow(clippy::too_many_arguments)]
+    fn reuse_line(
+        &self,
+        slot: usize,
+        prompt: &[i32],
+        reused: usize,
+        held: &[(usize, usize, bool, bool)],
+        images: usize,
+        stored: Option<(usize, usize, usize)>,
+        restored: Option<String>,
+    ) -> String {
+        let len = prompt.len();
+        let (common, had, _, same) = held[slot];
+        let mut line = format!("reuse: {} slot {slot}, prompt {len}: reused {reused}", self.e.name());
+        let mut why: Vec<String> = Vec::new();
+        match &restored {
+            Some(note) if note.starts_with("restored") => line += &format!(" ({note})"),
+            Some(note) => why.push(note.clone()),
+            None => line += &format!(" (slot held {had}, {common} in common)"),
+        }
+        let best = (0..held.len()).filter(|&i| i != slot && held[i].0 > 0).max_by_key(|&i| (held[i].0, Reverse(i)));
+        if let Some(k) = best {
+            let (c, h, busy, same_k) = held[k];
+            line += &format!("; best other slot {k}: {c} of {h} in common");
+            if c.min(len - 1) > reused {
+                why.push(if !same_k {
+                    format!("slot {k} holds the other adapter variant")
+                } else if busy {
+                    format!("slot {k} is busy")
+                } else {
+                    format!("slot {k} shares only a beginning with its conversation")
+                });
+            }
+        }
+        if let Some((_, keep, c)) = stored {
+            line += &format!("; best stored: {c} in common, {keep} usable");
+            if restored.is_none() && keep > reused {
+                why.push("the stored context gives too little more to restore".into());
+            }
+        }
+        if restored.is_none() {
+            if !same && had > 0 {
+                why.push("the slot held the other adapter variant".into());
+            } else {
+                let ideal = common.min(len - 1);
+                if images < ideal && reused <= images {
+                    why.push(format!("image changed at {images}"));
+                }
+                let limit = ideal.min(images);
+                if reused < limit {
+                    why.push(format!("{limit} wanted: {}", self.e.rewind_limit()));
+                }
+            }
+        }
+        if !why.is_empty() {
+            line += &format!("; less: {}", why.join(", "));
+        }
+        line
+    }
+
     /// Starts queued requests on free slots while their plans fit. False when the front one waits.
     fn admit(&mut self, queue: &mut VecDeque<Job>) {
         while let Some(job) = queue.front() {
@@ -1184,6 +1498,24 @@ impl<E: SlotEngine> Sched<'_, E> {
                 continue;
             }
             self.waiting_for_memory = false;
+            // What every slot holds of the prompt (for the reuse line): tokens shared, held, busy, same
+            // variant; and the images of the slot's conversation.
+            let scale = job.params.adapter_scale;
+            let held: Vec<(usize, usize, bool, bool)> = (0..self.cfg.slots)
+                .map(|i| {
+                    self.states[i].as_ref().map_or((0, 0, false, true), |st| {
+                        let h = self.e.history(st);
+                        (common_prefix(h, &job.ids), h.len(), self.reqs[i].is_some(), self.e.variant(st) == scale)
+                    })
+                })
+                .collect();
+            let held_images = self.states[slot].as_ref().map_or(Vec::new(), |st| self.e.held_images(st));
+            // The slot's conversation into the store before this request overwrites much of it.
+            let (common, had, _, same) = held[slot];
+            let upper = if same { common.min(job.ids.len() - 1) } else { 0 };
+            if self.dirty[slot] && had > upper + self.e.chunk() {
+                self.stash(slot);
+            }
             if let Err(e) = self.e.set_variant(self.states[slot].as_mut().unwrap(), job.params.adapter_scale) {
                 let job = queue.pop_front().unwrap();
                 self.metrics.queued.fetch_sub(1, Ordering::Relaxed);
@@ -1207,10 +1539,35 @@ impl<E: SlotEngine> Sched<'_, E> {
             self.used[slot] = Instant::now();
             self.metrics.live[slot].begin(job.ids.len(), job.model);
             let t0 = Instant::now();
-            let reused = {
+            let keys = self.e.prompt_images();
+            let mut reused = {
                 let st = self.states[slot].as_mut().unwrap();
                 self.e.rewind(st, &job.ids)
             };
+            // A stored context that gives the prompt clearly more is restored (a copy over the host link
+            // costs far less per position than computing it).
+            let stored = self.stored_best(&job.ids, &variant_tag(scale), &keys);
+            let mut restore_note = None;
+            if let (Ok(b), Some((id, keep, _))) = (&reused, stored)
+                && keep > *b + (keep / 32).max(self.e.chunk() / 8)
+            {
+                let t = Instant::now();
+                restore_note = Some(match self.restore(slot, id) {
+                    Ok(n) => format!("restored {n} from the context store in {:.2}s", t.elapsed().as_secs_f64()),
+                    // The state is as rewound, or emptied by a load that failed (its image rows kept).
+                    Err(e) => {
+                        eprintln!("{} worker: slot {slot}: restoring a stored context: {e:#}", self.e.name());
+                        "restoring the stored context failed".to_string()
+                    }
+                });
+                let st = self.states[slot].as_mut().unwrap();
+                reused = self.e.rewind(st, &job.ids);
+            }
+            if let Ok(b) = &reused {
+                let line = self.reuse_line(slot, &job.ids, *b, &held, image_limit(&held_images, &keys), stored, restore_note);
+                eprintln!("{line}");
+            }
+            self.dirty[slot] = true;
             let d = &self.drafting;
             let mode = if !job.mtp {
                 Mode::Plain
@@ -1370,6 +1727,13 @@ impl<E: SlotEngine> Sched<'_, E> {
 
     /// The prompt's end: snapshot, first token, first drafts.
     fn first_token(&mut self, slot: usize, src: <E::Sampler as SlotSampler>::Src) -> Result<()> {
+        if std::env::var_os("QUENCH6K_SLOT_CHECKSUMS").is_some() {
+            let st = self.states[slot].as_ref().unwrap();
+            match self.e.checksums(st, src) {
+                Ok(sums) => eprintln!("checksums: {} slot {slot}, {} positions: {sums}", self.e.name(), self.e.pos(st)),
+                Err(e) => eprintln!("checksums: {e:#}"),
+            }
+        }
         self.with_memory(slot, |e, st| e.snapshot(st))?;
         // The prompt is in the caches: what only its prefill needed (image rows) goes.
         self.e.release(self.states[slot].as_mut().unwrap());
@@ -1580,6 +1944,23 @@ pub(super) fn schedule<E: SlotEngine>(e: E, cfg: &Config, jobs: &mpsc::Receiver<
     };
     let drafting_costs = e.drafting().costs;
     let max_step = e.max_step();
+    let store = match (e.store_id(), &cfg.store) {
+        (Some(id), Some(opts)) => {
+            let mut opts = opts.clone();
+            opts.model_id = format!("{}/{id}", opts.model_id);
+            match ContextStore::open(opts) {
+                Ok(st) => {
+                    eprintln!("{} worker: context store: {} stored contexts", e.name(), st.len());
+                    Some(st)
+                }
+                Err(err) => {
+                    eprintln!("{} worker: no context store: {err:#}", e.name());
+                    None
+                }
+            }
+        }
+        _ => None,
+    };
     let mut s = Sched {
         eos: e.eos().to_vec(),
         drafting: e.drafting(),
@@ -1597,13 +1978,17 @@ pub(super) fn schedule<E: SlotEngine>(e: E, cfg: &Config, jobs: &mpsc::Receiver<
         stats: Stats::from_env(cfg.slots),
         probe: (0, PROBE_EVERY),
         publisher: memory::Publisher::default(),
+        store,
+        dirty: vec![false; cfg.slots],
+        saved_as: vec![None; cfg.slots],
     };
     let mut queue: VecDeque<Job> = VecDeque::new();
     // Unload requests wait until nothing runs or is queued.
     let mut unload: Vec<mpsc::Sender<()>> = Vec::new();
-    // Requests to move idle contexts out of device memory.
+    // Requests to move idle contexts out of device memory, and to save contexts (shutdown).
     let mut frees: Vec<memory::FreeJob> = Vec::new();
-    let take = |w: Work, queue: &mut VecDeque<Job>, unload: &mut Vec<mpsc::Sender<()>>, frees: &mut Vec<memory::FreeJob>| match w {
+    let mut persists: Vec<mpsc::Sender<()>> = Vec::new();
+    let take = |w: Work, queue: &mut VecDeque<Job>, unload: &mut Vec<mpsc::Sender<()>>, frees: &mut Vec<memory::FreeJob>, persists: &mut Vec<mpsc::Sender<()>>| match w {
         Work::Generate(q) => queue.push_back(q.job),
         Work::Inspect(job) => {
             let _ = job.tx.send(Err("inspection is not supported for this model".into()));
@@ -1614,14 +1999,12 @@ pub(super) fn schedule<E: SlotEngine>(e: E, cfg: &Config, jobs: &mpsc::Receiver<
         Work::Lens(job) => {
             let _ = job.tx.send(Err("not supported for this model".into()));
         }
-        Work::Persist(ack) => {
-            let _ = ack.send(());
-        }
+        Work::Persist(ack) => persists.push(ack),
         Work::Unload(ack) => unload.push(ack),
         Work::Memory(job) => frees.push(job),
     };
     for w in waiting {
-        take(w, &mut queue, &mut unload, &mut frees);
+        take(w, &mut queue, &mut unload, &mut frees, &mut persists);
     }
     let mut idle_since = Instant::now();
     // Decode time owed to the running requests for the prefill time spent (see --prefill-share).
@@ -1630,21 +2013,38 @@ pub(super) fn schedule<E: SlotEngine>(e: E, cfg: &Config, jobs: &mpsc::Receiver<
     loop {
         s.enforce_limits();
         s.publish();
+        if let Some(store) = s.store.as_mut()
+            && let Err(e) = store.poll()
+        {
+            eprintln!("{} worker: stored contexts: {e:#}", s.e.name());
+        }
+        if !persists.is_empty() {
+            s.persist(PERSIST_TIME);
+            for ack in persists.drain(..) {
+                let _ = ack.send(());
+            }
+        }
         if !s.busy() && queue.is_empty() {
             if let Some(st) = s.stats.as_mut() {
                 st.print(s.e.name());
             }
             if !unload.is_empty() || cfg.unload_idle.is_some_and(|d| idle_since.elapsed() >= d) {
+                // The reloaded model starts from the store.
+                s.persist(PERSIST_TIME);
                 return Exit::Unload(unload);
             }
+            s.save_idle(IDLE_SAVE);
             match jobs.recv_timeout(Duration::from_millis(100)) {
-                Ok(w) => take(w, &mut queue, &mut unload, &mut frees),
+                Ok(w) => take(w, &mut queue, &mut unload, &mut frees, &mut persists),
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                Err(mpsc::RecvTimeoutError::Disconnected) => return Exit::Closed,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    s.persist(PERSIST_TIME);
+                    return Exit::Closed;
+                }
             }
         }
         while let Ok(w) = jobs.try_recv() {
-            take(w, &mut queue, &mut unload, &mut frees);
+            take(w, &mut queue, &mut unload, &mut frees, &mut persists);
         }
         // Between steps: no running request is touched, and requests arriving meanwhile wait for this.
         for job in frees.drain(..) {
@@ -1652,6 +2052,10 @@ pub(super) fn schedule<E: SlotEngine>(e: E, cfg: &Config, jobs: &mpsc::Receiver<
             s.publish_memory(true);
             let _ = job.tx.send(r);
         }
+        if !persists.is_empty() {
+            continue;
+        }
+        s.save_idle(BUSY_SAVE);
         idle_since = Instant::now();
         s.admit(&mut queue);
         s.publish();

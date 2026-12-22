@@ -547,6 +547,13 @@ fn serve(opts: ServeOptions) -> Result<()> {
             .map(|d| std::time::Duration::from_secs_f64(d * 86400.0)),
         model_id: String::new(),
     };
+    // The slot scheduler's models keep their contexts in a store of their own: --cache-dir, else a
+    // directory under the user's cache directory (apart from the session's contexts, whose disk limit
+    // would otherwise count and delete them first).
+    let slot_store = quench6k_engine::context_store::StoreOptions {
+        dir: opts.cache_dir.clone().or_else(default_slot_store_dir),
+        ..store.clone()
+    };
     let steering = steer.steering.is_some();
     let hy4 = quench6k_engine::hy4::Hy4Model::is_hy4(&opts.model);
     let inkling = quench6k_engine::inkling::InklingModel::is_inkling(&opts.model);
@@ -627,12 +634,21 @@ fn serve(opts: ServeOptions) -> Result<()> {
                     println!("model loaded again in {:.1}s", t0.elapsed().as_secs_f64());
                 }
             };
+            // The store's identity of the model (its weights, adapter and drafter), refreshed every load.
+            let slot_opts = (mistral5 || muse).then(|| model_id(&model_dir, &steer)).and_then(|id| match id {
+                Ok(id) => Some(quench6k_engine::context_store::StoreOptions { model_id: id, ..slot_store.clone() }),
+                Err(e) => {
+                    eprintln!("no context store: {e:#}");
+                    None
+                }
+            });
             let mut cfg = slots::Config {
                 slots,
                 context,
                 plan_tokens,
                 prefill_share,
                 unload_idle,
+                store: slot_opts,
             };
             // A model with an engine of its own loaded: report, then run the slot scheduler.
             let started = |ready: &mut Option<mpsc::Sender<Result<usize>>>, context: usize| {
@@ -914,6 +930,16 @@ fn serve(opts: ServeOptions) -> Result<()> {
         let _ = std::io::stdout().flush();
         std::process::exit(0)
     })
+}
+
+/// The slot scheduler's context store without --cache-dir: `$XDG_CACHE_HOME/quench6k/slot-contexts` (or
+/// `~/.cache/...`).
+fn default_slot_store_dir() -> Option<PathBuf> {
+    let root = std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))?;
+    Some(root.join("quench6k/slot-contexts"))
 }
 
 /// Runs a model load with its allocations counted as the model's weights.

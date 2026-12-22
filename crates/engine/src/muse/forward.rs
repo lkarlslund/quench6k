@@ -83,6 +83,20 @@ pub trait ImageRows {
     fn fill(&self, s: &Stream, pos0: usize, tokens: &[i32], ids: u64, h: u64) -> Result<()>;
 }
 
+/// What [`State::export`] wrote besides the bytes and the sequence's tokens: its positions, snapshots, drafter
+/// positions and image keys, and the layout the bytes follow (checked on import).
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Exported {
+    pub pos: usize,
+    pub ring_hi: usize,
+    /// Snapshots (position, ring_hi), oldest first.
+    pub snaps: Vec<(usize, usize)>,
+    /// The drafter's rings' held positions (lo, hi).
+    pub draft: Option<(usize, usize)>,
+    pub image_keys: Vec<(usize, u64)>,
+    pub layout: Vec<usize>,
+}
+
 /// A snapshot of the rings ([`State::snapshot`]).
 struct Snap {
     /// The sequence's position when taken.
@@ -383,6 +397,66 @@ impl State {
             d.truncate(b);
         }
         Ok(b)
+    }
+
+    /// Device ranges of everything a stored sequence of `pos` positions holds, in order: the rings, each
+    /// snapshot's, the drafter's rings, each global cache's rows below `pos`.
+    fn export_pieces(&self, pos: usize, snaps: &[u64]) -> Vec<(u64, usize)> {
+        let mut v = vec![(self.rings.addr(), self.ring_bytes)];
+        v.extend(snaps.iter().map(|&a| (a, self.ring_bytes)));
+        if let Some(d) = &self.draft {
+            v.push((d.rings_addr(), super::dflash::DState::bytes()));
+        }
+        v.extend(self.globals.iter().map(|b| (b.addr(), pos * KV_BYTES)));
+        v
+    }
+
+    fn export_layout(&self) -> Vec<usize> {
+        vec![self.ring_bytes, self.ring, self.window, self.globals.len(), self.draft.as_ref().map_or(0, |_| super::dflash::DState::bytes())]
+    }
+
+    /// The sequence as host bytes for a context store: everything [`State::rewind`] and the steps after it read
+    /// (rings, snapshots, the drafter's rings, global cache rows below the position).
+    pub fn export(&self, s: &Stream) -> Result<(Exported, Vec<u8>)> {
+        ensure!(self.mapped_positions() >= self.pos, "export of {} positions with {} mapped", self.pos, self.mapped_positions());
+        let snaps: Vec<u64> = self.snaps.iter().map(|sn| sn.buf.addr()).collect();
+        let data = crate::context_store::download(s, &self.export_pieces(self.pos, &snaps))?;
+        let e = Exported {
+            pos: self.pos,
+            ring_hi: self.ring_hi,
+            snaps: self.snaps.iter().map(|sn| (sn.at, sn.ring_hi)).collect(),
+            draft: self.draft.as_ref().map(|d| (d.lo, d.hi)),
+            image_keys: self.image_keys.clone(),
+            layout: self.export_layout(),
+        };
+        Ok((e, data))
+    }
+
+    /// Back to an [`State::export`]ed sequence (`history`: its tokens): this one's contents are replaced. Out of
+    /// device memory (caches, snapshots): an error whose message contains "out of memory", the sequence empty.
+    pub fn import(&mut self, e: &Exported, history: &[i32], data: &[u8], s: &Stream) -> Result<()> {
+        ensure!(e.layout == self.export_layout(), "a stored context of another layout");
+        ensure!(history.len() == e.pos && e.pos <= self.cap && e.pos > 0, "a stored context of {} positions ({} tokens)", e.pos, history.len());
+        ensure!(e.snaps.iter().all(|&(a, _)| a > 0 && a <= e.pos), "a stored context's positions");
+        self.reset(s)?;
+        self.reserve(e.pos)?;
+        let mut snaps = Vec::with_capacity(e.snaps.len());
+        for &(at, ring_hi) in &e.snaps {
+            snaps.push(Snap { at, ring_hi, buf: DeviceBuffer::new(self.ring_bytes.max(256))? });
+        }
+        let addrs: Vec<u64> = snaps.iter().map(|sn| sn.buf.addr()).collect();
+        crate::context_store::upload(s, data, &self.export_pieces(e.pos, &addrs))?;
+        self.snaps = snaps;
+        self.pos = e.pos;
+        self.ring_hi = e.ring_hi;
+        self.history = history.to_vec();
+        self.image_keys = e.image_keys.clone();
+        self.last_t = 0;
+        if let (Some(d), Some((lo, hi))) = (&mut self.draft, e.draft) {
+            d.lo = lo;
+            d.hi = hi;
+        }
+        Ok(())
     }
 
     /// A copy of the sequence's position and rings (for checks and benches that decode several times from one

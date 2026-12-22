@@ -23,7 +23,7 @@ use quench6k_engine::muse::image::Pixels;
 use quench6k_engine::muse::vision::{self as mv, Embeddings, Vision};
 use quench6k_engine::session::ImageInput;
 
-use super::slots::{After, Draft, Drafter, Drafting, Fed, GpuSampler, Shared, SlotEngine, SlotSampler, StepCandidates};
+use super::slots::{After, Draft, Drafter, Drafting, Fed, GpuSampler, Saved, Shared, SlotEngine, SlotSampler, StepCandidates};
 use crate::chat::Chat;
 use crate::mistral5_chat::Json;
 
@@ -151,8 +151,34 @@ impl<'m> SlotEngine for Engine<'m> {
         ensure!(scale == 0.0 || self.model.overlay.is_some(), "no adapter is loaded");
         st.set_overlay_scale(scale, self.s)
     }
+    fn prompt_images(&self) -> Vec<(usize, u64)> {
+        self.keys.clone()
+    }
+    fn held_images(&self, st: &State) -> Vec<(usize, u64)> {
+        st.image_keys.clone()
+    }
+    fn rewind_limit(&self) -> &'static str {
+        "the sliding-window rings go back only near their end or a snapshot"
+    }
+    fn store_id(&self) -> Option<String> {
+        Some(format!("muse-ctx1/chunk{}/dflash{}", self.ws.chunk, self.dflash.is_some()))
+    }
+    fn save(&mut self, st: &State) -> Result<Saved> {
+        let (e, data) = st.export(self.s)?;
+        Ok(Saved { snaps: e.snaps.iter().map(|sn| sn.0).collect(), images: e.image_keys.clone(), meta: serde_json::to_value(&e)?, data })
+    }
+    fn load(&mut self, st: &mut State, tokens: &[i32], meta: &serde_json::Value, data: &[u8]) -> Result<()> {
+        let e: quench6k_engine::muse::forward::Exported = serde_json::from_value(meta.clone())?;
+        st.import(&e, tokens, data, self.s)
+    }
+    fn checksums(&self, st: &State, src: u64) -> Result<String> {
+        let logits = quench6k_cuda::device_checksum(src, self.model.cfg.vocab * 4, self.s)?;
+        let state = st.checksums(self.s)?.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &x| (h ^ x).wrapping_mul(0x100_0000_01b3));
+        Ok(format!("logits {logits:016x} state {state:016x}"))
+    }
     fn rewind(&mut self, st: &mut State, prompt: &[i32]) -> Result<usize> {
-        let keys = std::mem::take(&mut self.keys);
+        // Kept until the next request's images: a restored context is rewound again.
+        let keys = self.keys.clone();
         st.rewind(prompt, &keys, self.s)
     }
     fn snapshot(&mut self, st: &mut State) -> Result<()> {

@@ -572,7 +572,7 @@ runs a step of one sequence (any number of tokens, in prefill chunks of the work
 ids are image rows filled by the state's `ImageRows` hook); `Model::step` runs 1 to 16 tokens of each of several
 sequences as one batch (decode and draft verification). `State::truncate` drops rejected positions, and
 `snapshot` / `rewind` reuse a prefix after the rings have wrapped (a ring keeps the last window plus 80
-positions; snapshots copy the rings at a prompt's end). `quench6k muse batch-check` checks that greedy decoding
+positions; snapshots copy the rings, which the server does before a prompt's last chunk and at its end). `quench6k muse batch-check` checks that greedy decoding
 alone and batched, verification steps of up to 16 rows with random rejections, the chunked prefill of the same
 tokens, and a rewind to a snapshot give the same logits bit for bit; `muse bench` measures prefill and decode.
 
@@ -601,8 +601,10 @@ edit file; `batch-check`: the odd sequences adapted, mixed with base ones in the
 
 `quench6k serve --model DIR` serves the package in the slot scheduler (`crates/cli/src/serve/muse.rs`): each
 slot's sequence has its own growable state (global caches mapped as it grows, sliding rings of window + 16 + 64
-positions, ring snapshots at the two latest prompt ends), so a conversation's next turn reuses its cached
-prefix; the decoding sequences step together (`Model::step`, each sequence's bits as alone) with the drafts of
+positions, ring snapshots before the last prefill chunk and at the end of the two latest prompts), so a
+conversation's next turn reuses its cached prefix, and so does a retried or edited last turn (all but the
+prompt's last chunk); conversations moved out of device memory go to the context store
+([Slots](#slots-for-inkling-2-hy4-flash-flint-nemotron-h-and-mistral-5)); the decoding sequences step together (`Model::step`, each sequence's bits as alone) with the drafts of
 the DFlash2 drafter given by `--dflash DIR` ([below](#muse-glimmer-speculative-decoding)), else prompt-lookup
 drafts. Requests without sampling settings use the checkpoint's generation config (temperature 1, top_p 0.95,
 top_k 64).
@@ -837,7 +839,7 @@ compares their caches, Mamba states and last logits bitwise. Development notes: 
 | `--tool-retries N` | 2 | Regenerations of a malformed tool call |
 | `--no-thinking` | | Chat requests do not think unless they set `enable_thinking` or `reasoning_effort` |
 | `--cache-host-gib N` | 16 | Host memory for stored contexts waiting to be written to disk (without `--cache-dir`: for all stored contexts) |
-| `--cache-dir DIR` | | Disk tier for stored contexts, kept across restarts |
+| `--cache-dir DIR` | Mistral 5, Muse Glimmer: `$XDG_CACHE_HOME/quench6k/slot-contexts` | Disk tier for stored contexts, kept across restarts; not inside a git checkout |
 | `--cache-disk-gib N` | 200 | Most disk space for the disk tier (0: no limit) |
 | `--cache-max-age-days N` | | Deletes stored contexts unused for N days |
 | `--chat-template FILE` | | Overrides the checkpoint's `chat_template.jinja` |
@@ -867,8 +869,8 @@ than its plan grows into free memory; only if none is left does it fail.
 
 ### Slots for Inkling 2, Hy4-flash, Flint, Nemotron-H and Mistral 5
 
-These models run in a scheduler of their own over their engines (`crates/cli/src/serve/slots.rs`), with
-the same policies:
+These models (and Muse Glimmer) run in a scheduler of their own over their engines
+(`crates/cli/src/serve/slots.rs`), with the same policies:
 
 - Up to `--slots` requests at once, each slot with its own sequence state and cached prefix. A request
   goes to the free slot whose conversation it continues (the slot holds the most of its prompt, and at
@@ -891,8 +893,9 @@ the same policies:
   decides as before.
 - Memory: a request starts when its plan fits next to the running requests' plans in free device
   memory and what idle slots hold; when the device is full, idle slots give memory up, least recently
-  used first (memory mapped past what a slot holds, then its whole context: its cached prefix is lost;
-  these models have no context store). A request that does not fit waits for running ones to finish.
+  used first (memory mapped past what a slot holds, then its whole context: into the context store for
+  Mistral 5 and Muse Glimmer, below; the other models' cached prefix is lost). A request that does not
+  fit waits for running ones to finish.
   With growable states the per-request limit is device memory as well as `--context`. At start, once
   the weights and workspace are loaded, the server measures how many positions one sequence fits
   (free device memory with every slot's sampler and one state allocated, less the scheduler's 1 GiB
@@ -920,11 +923,42 @@ the same policies:
     per sequence and up to two snapshots of them. Prompts prefill canonically as for Inkling 2; while no
     other request decodes, a prefill call takes up to four whole chunks (8192 tokens).
   - Mistral 5: 6436 bytes per position (FP8 caches and indexer keys, the MTP layer's BF16 cache)
-    plus 30 MiB of recurrent state per sequence and up to two snapshots of it at prompt ends. Every
-    row is independent of how a sequence is split into steps, so a cached prefix is reused at any
-    position (the live sequence, or a prompt-end snapshot below the new prompt's first difference or
-    first changed image) with the bits of a cold prefill. Steps of several sequences run eagerly (one
+    plus 30 MiB of recurrent state per sequence and up to four snapshots of it: the scheduler takes one
+    before a prompt's last prefill chunk and one at its end, and a sequence keeps the latest four (the
+    last two prompts'). Every row is independent of how a sequence is split into steps, so a cached
+    prefix is reused at any position (the live sequence, or a snapshot below the new prompt's first
+    difference or first changed image) with the bits of a cold prefill: the same prompt again, a
+    regenerated answer or an edited last message reuses all of the prompt but its last chunk (at most
+    8192 tokens). Steps of several sequences run eagerly (one
     sequence: CUDA graphs); the MTP layer catches up and drafts for all of them in one pass.
+- A multi-chunk prefill call (Nemotron-H) stops before the chunk holding the prompt's last token, and
+  the engine may snapshot there (Mistral 5, Muse Glimmer), so the same prompt again reuses all but
+  its last chunk. Engines that prefill canonically keep their chunk-boundary snapshots as before.
+- Context store (Mistral 5 and Muse Glimmer): a slot's conversation is saved, with its cache rows,
+  recurrent states or rings and their snapshots, tokens, image keys and adapter variant, once the slot
+  has been idle 2 seconds with nothing running (60 seconds while other requests run: a save pauses
+  their steps for its copy), before a request overwrites most of it, before its device memory is given
+  up (memory pressure, the idle limits, `POST /v1/memory/free`, the dashboard), at unload and at
+  shutdown (changed conversations, most recently used first, for at most 40 seconds, then pending disk
+  writes). An unchanged conversation is not saved again, and a save replaces the entry of the same
+  conversation it extends. A request whose prompt a stored context serves by more than a chunk / 8
+  (and more than 1/32 of it) beyond what its slot reuses restores it (a host-to-device copy) instead of
+  prefilling: from where it was, or from one of its snapshots for a retried or edited turn. The store
+  uses the context cache's tiers, format and limits ([Context cache](#context-cache)): `--cache-host-gib`,
+  `--cache-disk-gib`, `--cache-max-age-days`, and `--cache-dir`, which defaults for these models to
+  `$XDG_CACHE_HOME/quench6k/slot-contexts` (else `~/.cache/quench6k/slot-contexts`) so that their files
+  and the Flash-Next and Qwen4 contexts do not count against each other. Entries are keyed by the
+  checkpoint (weights, adapter and drafter contents) and the engine's layout, so a restart, a model
+  switch in `serve-models` or an unload and reload continue from them; a restored conversation
+  continues with the bits of the live one. The store refuses a directory inside a git checkout.
+- Each admission logs one line of counts and positions (no token contents), for example
+  `reuse: mistral5 slot 2, prompt 41230: reused 32768 (slot held 41300, 41229 in common); best other
+  slot 0: 5120 of 9000 in common; best stored: 30000 in common, 24576 usable; less: 41229 wanted: the
+  recurrent state goes back only to snapshots`: what was reused (or `restored N from the context store
+  in S s`), the slot's and the best other slot's and stored context's common prefix with the prompt,
+  and why less than the common prefix was reused (another slot busy or holding only a shared
+  beginning, the other adapter variant, an image changed at a position, the engine's rewind rule, a
+  stored context giving too little more, a failed restore).
 
 ## HTTP API
 
@@ -1009,9 +1043,9 @@ device is in one category:
 The response also has `device` (`total`, `free`, `used`), `process_allocated`, per-slot `slots`
 (`kv_bytes`, `snapshot_bytes`, `tokens`, `running`, `idle_seconds`), `freeing` and `limits`. `freeing`
 is `store` when moved-out conversations go to the context store (Flash-Next and Qwen4 with
-`--cache-host-gib` or `--cache-dir`; `store` then reports its entries and tiers) and `drop` otherwise
-(Inkling 2, Hy4-flash, Flint and Nemotron-H have no context store: a dropped conversation is prefilled
-again when it goes on).
+`--cache-host-gib` or `--cache-dir`, Mistral 5 and Muse Glimmer; `store` then reports its entries and
+tiers) and `drop` otherwise (Inkling 2, Hy4-flash, Flint and Nemotron-H have no context store: a
+dropped conversation is prefilled again when it goes on).
 
 - `POST /v1/memory/free` with `{"slot": i}` (the slot's `id`) or `{}` (every idle slot) moves idle
   conversations out of device memory. The next turn reloads retained contexts. A conversation without

@@ -368,6 +368,29 @@ impl SlotEngine for Mock {
         st.truncate(keep);
         Ok(keep)
     }
+    fn store_id(&self) -> Option<String> {
+        Some("mock".into())
+    }
+    fn save(&mut self, st: &MState) -> Result<Saved> {
+        self.log.lock().unwrap().push(format!("save {} {}", st.id, st.hist.len()));
+        let data = st.pre.iter().flat_map(|x| x.to_le_bytes()).collect();
+        Ok(Saved { snaps: st.snaps.clone(), images: Vec::new(), meta: serde_json::json!({"snaps": st.snaps}), data })
+    }
+    fn load(&mut self, st: &mut MState, tokens: &[i32], meta: &serde_json::Value, data: &[u8]) -> Result<()> {
+        self.log.lock().unwrap().push(format!("load {} {}", st.id, tokens.len()));
+        let pre: Vec<u64> = data.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
+        anyhow::ensure!(pre.len() == tokens.len() + 1, "stored context of {} hashes for {} tokens", pre.len(), tokens.len());
+        let mut x = H0;
+        for (i, &t) in tokens.iter().enumerate() {
+            anyhow::ensure!(pre[i] == x, "stored hashes differ at {i}");
+            x = fold(x, t);
+        }
+        self.reserve(st, tokens.len())?;
+        st.hist = tokens.to_vec();
+        st.pre = pre;
+        st.snaps = serde_json::from_value(meta["snaps"].clone())?;
+        Ok(())
+    }
     fn snapshot(&mut self, st: &mut MState) -> Result<()> {
         let pos = st.hist.len();
         if self.o.recurrent && pos > 0 {
@@ -475,7 +498,118 @@ fn server(slots: usize, context: usize, o: Opts) -> Server {
 }
 
 fn server_with(slots: usize, context: usize, o: Opts, prefill_share: f64) -> Server {
-    server_cfg(Config { slots, context, plan_tokens: 16384, prefill_share, unload_idle: None }, o)
+    server_cfg(Config { slots, context, plan_tokens: 16384, prefill_share, unload_idle: None, store: None }, o)
+}
+
+/// A context store in a fresh directory of its own (removed when dropped).
+struct StoreDir(std::path::PathBuf);
+
+impl StoreDir {
+    fn new(tag: &str) -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let d = std::env::temp_dir().join(format!("quench6k-slot-store-{tag}-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+        let _ = std::fs::remove_dir_all(&d);
+        Self(d)
+    }
+    fn opts(&self, host_bytes: usize) -> StoreOptions {
+        StoreOptions { host_bytes, dir: Some(self.0.clone()), disk_bytes: 0, max_age: None, model_id: "m".into() }
+    }
+    fn files(&self) -> usize {
+        std::fs::read_dir(&self.0).map_or(0, |d| d.flatten().filter(|e| e.path().extension().is_some_and(|x| x == "ctx")).count())
+    }
+}
+
+impl Drop for StoreDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn store_server(slots: usize, o: Opts, store: StoreOptions) -> Server {
+    server_cfg(Config { slots, context: 1024, plan_tokens: 16384, prefill_share: 1.0, unload_idle: None, store: Some(store) }, o)
+}
+
+/// A conversation outlives a restart (its context saved when the server stops, from the disk tier),
+/// and continues with the tokens it would have had: from where it was, its last turn retried, and a
+/// branch after its earlier prompt's end.
+#[test]
+fn store_keeps_conversations_across_restarts() {
+    let dir = StoreDir::new("restart");
+    let o = Opts { chunk: 8, recurrent: true, ..Default::default() };
+    let srv = store_server(2, o.clone(), dir.opts(0));
+    let a = prompt(1, 45);
+    let (ga, _) = collect(srv.send(a.clone(), 6, false));
+    let b = [a.clone(), ga.clone(), prompt(2, 20)].concat();
+    let (gb, _) = collect(srv.send(b.clone(), 6, false));
+    srv.stop();
+    assert_eq!(dir.files(), 1, "the conversation's latest context, once");
+    // After the restart: the conversation goes on from its last position.
+    let srv = store_server(2, o.clone(), dir.opts(0));
+    let c = [b.clone(), gb.clone(), prompt(3, 10)].concat();
+    let (gc, end) = collect(srv.send(c.clone(), 6, false));
+    assert_eq!((gc, end), (expected(&c, 6, &[]), Ok((Finish::Length, b.len() + gb.len() - 1))));
+    assert!(srv.log().iter().any(|l| l.starts_with("load ")), "{:?}", srv.log());
+    srv.stop();
+    // The same prompt again after another restart (its snapshot before the last chunk), and a branch
+    // after the previous prompt's end.
+    let srv = store_server(1, o.clone(), dir.opts(0));
+    let (g, end) = collect(srv.send(c.clone(), 6, false));
+    assert_eq!((g, end), (expected(&c, 6, &[]), Ok((Finish::Length, c.len() / 8 * 8))));
+    srv.stop();
+    let srv = store_server(1, o, dir.opts(0));
+    assert_ne!(gb[0], 5);
+    let d = [b.clone(), vec![5; 12]].concat();
+    let (g, end) = collect(srv.send(d.clone(), 4, false));
+    assert_eq!((g, end), (expected(&d, 4, &[]), Ok((Finish::Length, b.len()))));
+    srv.stop();
+}
+
+/// Moving contexts out (POST /v1/memory/free, a slot taken by another conversation, the idle limits)
+/// keeps them in the store; their conversations come back from it on any slot.
+#[test]
+fn moved_out_contexts_come_back_from_the_store() {
+    let dir = StoreDir::new("free");
+    let o = Opts { growable: true, chunk: 8, recurrent: true, ..Default::default() };
+    let srv = store_server(1, o, dir.opts(1 << 20));
+    let a = prompt(1, 40);
+    let (ga, _) = collect(srv.send(a.clone(), 5, false));
+    let freed = srv.free(None).unwrap();
+    assert_eq!(freed.len(), 1);
+    assert_eq!(freed[0].stored, Some(a.len() + ga.len() - 1));
+    assert_eq!(srv.used.load(Ordering::Relaxed), 0);
+    let a2 = [a.clone(), ga.clone(), vec![3]].concat();
+    let (g, end) = collect(srv.send(a2.clone(), 5, false));
+    assert_eq!((g.clone(), end), (expected(&a2, 5, &[]), Ok((Finish::Length, a.len() + ga.len() - 1))));
+    // Another conversation on the only slot: a's is saved first, and comes back after.
+    let b = prompt(2, 30);
+    let (gb, end) = collect(srv.send(b.clone(), 5, false));
+    assert_eq!((gb, end), (expected(&b, 5, &[]), Ok((Finish::Length, 0))));
+    let a3 = [a2.clone(), g, vec![4]].concat();
+    let (g3, end) = collect(srv.send(a3.clone(), 5, false));
+    // Its context held a2's conversation up to its last token (fed with the next request).
+    assert_eq!((g3, end), (expected(&a3, 5, &[]), Ok((Finish::Length, a3.len() - 2))));
+    let log = srv.log();
+    assert_eq!(log.iter().filter(|l| l.starts_with("load ")).count(), 2, "{log:?}");
+    srv.stop();
+}
+
+/// An idle slot's changed context is saved on its own after a moment (a crash then loses nothing).
+#[test]
+fn idle_contexts_are_saved() {
+    let dir = StoreDir::new("idle");
+    let srv = store_server(2, Opts { chunk: 8, recurrent: true, ..Default::default() }, dir.opts(0));
+    let a = prompt(1, 30);
+    let _ = collect(srv.send(a.clone(), 5, false));
+    let t = Instant::now();
+    while dir.files() == 0 && t.elapsed() < Duration::from_secs(10) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(dir.files(), 1);
+    assert!(t.elapsed() >= IDLE_SAVE.saturating_sub(Duration::from_millis(500)));
+    // Unchanged: not saved again.
+    std::thread::sleep(IDLE_SAVE + Duration::from_millis(300));
+    assert_eq!(srv.log().iter().filter(|l| l.starts_with("save ")).count(), 1);
+    srv.stop();
 }
 
 fn server_cfg(cfg: Config, o: Opts) -> Server {
@@ -1153,7 +1287,7 @@ fn decode_growth_takes_idle_memory() {
 /// error that says so; the older one completes.
 #[test]
 fn outgrowing_requests_newest_gives_way() {
-    let cfg = Config { slots: 2, context: 100_000, plan_tokens: 100, prefill_share: 1.0, unload_idle: None };
+    let cfg = Config { slots: 2, context: 100_000, plan_tokens: 100, prefill_share: 1.0, unload_idle: None, store: None };
     // Plans: 4000 + 100 + 4096 and 5000 + 100 + 4096 positions; both grow past them.
     let srv = server_cfg(cfg, Opts { total: 20_000, growable: true, step_ms: 1, ..Default::default() });
     let a = prompt(1, 4000);
@@ -1175,7 +1309,7 @@ fn outgrowing_requests_newest_gives_way() {
 /// An older request beyond its plan gives way to a newer one within its plan.
 #[test]
 fn outgrowing_requests_plans_are_kept() {
-    let cfg = Config { slots: 2, context: 100_000, plan_tokens: 100, prefill_share: 1.0, unload_idle: None };
+    let cfg = Config { slots: 2, context: 100_000, plan_tokens: 100, prefill_share: 1.0, unload_idle: None, store: None };
     let srv = server_cfg(cfg, Opts { total: 20_000, growable: true, step_ms: 1, ..Default::default() });
     // A's plan: 1000 + 100 + 4096 positions; it grows to 3500 before B (plan 9000 + 100 + 4096) starts.
     let a = prompt(1, 1000);

@@ -262,6 +262,11 @@ impl DState {
         LAYERS * dk::RING_BYTES
     }
 
+    /// The rings' device memory ([`DState::bytes`] bytes), for stored contexts.
+    pub fn rings_addr(&self) -> u64 {
+        self.rings.addr()
+    }
+
     fn ring(&self, layer: usize) -> u64 {
         self.rings.addr() + (layer * dk::RING_BYTES) as u64
     }

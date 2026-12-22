@@ -7,6 +7,8 @@
 //! disk tier is kept within a size and an age limit by deleting the least recently used files; a file's
 //! modification time is its entry's last use, so the order survives restarts. Entries of a model
 //! variant (a steering strength, an adapter) carry its tag and only match prompts of that variant.
+//! An entry may carry metadata of its writer's (`meta`, kept in the file's header). Stored contexts are
+//! conversation data: the store refuses a directory inside a git checkout.
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -46,12 +48,16 @@ struct Entry {
     tokens: Vec<i32>,
     /// The model variant the state was computed with ("" for the base model).
     variant: String,
+    /// The writer's metadata ("" for none).
+    meta: String,
     bytes: usize,
     /// The data in host memory (until written, with a disk tier), and its file; at least one of them.
     host: Option<Arc<Vec<u8>>>,
     pending: bool,
     disk_evicted: bool,
     write_error: Option<String>,
+    /// Removed while its write was in flight: deleted once the write completes.
+    doomed: bool,
     file: Option<PathBuf>,
     /// Last written or loaded.
     used: SystemTime,
@@ -187,6 +193,11 @@ impl ContextStore {
         let mut entries = Vec::new();
         let mut foreign = Vec::new();
         if let Some(dir) = &opts.dir {
+            ensure!(
+                !inside_checkout(dir),
+                "context directory {} is inside a git checkout: stored contexts are conversation data and must not get near a repository",
+                dir.display()
+            );
             std::fs::create_dir_all(dir)
                 .with_context(|| format!("context directory {}", dir.display()))?;
             for e in std::fs::read_dir(dir)? {
@@ -208,14 +219,16 @@ impl ContextStore {
                 let meta = std::fs::metadata(&path)?;
                 let used = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
                 match read_header(&path) {
-                    Ok((model_id, tokens, bytes)) => match variant_of(&model_id, &opts.model_id) {
+                    Ok(Header { model_id, tokens, bytes, meta: header_meta }) => match variant_of(&model_id, &opts.model_id) {
                         Some(variant) => entries.push(Entry {
                             id: entries.len(),
                             pending: false,
                             disk_evicted: false,
                             write_error: None,
+                            doomed: false,
                             tokens,
                             variant: variant.to_string(),
+                            meta: header_meta,
                             bytes,
                             host: None,
                             file: Some(path),
@@ -278,7 +291,8 @@ impl ContextStore {
         self.entries
             .iter()
             .filter(|e| {
-                e.variant == variant
+                !e.doomed
+                    && e.variant == variant
                     && e.tokens.len() < prompt.len()
                     && prompt.starts_with(&e.tokens)
             })
@@ -286,12 +300,47 @@ impl ContextStore {
             .map(|e| (e.id, e.tokens.len()))
     }
 
-    pub(crate) fn entry_id(&self, tokens: &[i32], variant: &str) -> Option<usize> {
-        self.entries.iter().find(|e| e.variant == variant && e.tokens == tokens).map(|e| e.id)
+    /// The entry of `variant` holding exactly `tokens`.
+    pub fn entry_id(&self, tokens: &[i32], variant: &str) -> Option<usize> {
+        self.entries.iter().find(|e| !e.doomed && e.variant == variant && e.tokens == tokens).map(|e| e.id)
     }
 
-    pub(crate) fn stored_tokens(&self, id: usize) -> Option<usize> {
-        self.entries.iter().find(|e| e.id == id).map(|e| e.tokens.len())
+    /// Tokens of entry `id` (None: gone).
+    pub fn stored_tokens(&self, id: usize) -> Option<usize> {
+        self.entries.iter().find(|e| e.id == id && !e.doomed).map(|e| e.tokens.len())
+    }
+
+    /// The entries of `variant`: (stable ID, tokens, metadata), for writers that match prompts themselves.
+    pub fn entries(&self, variant: &str) -> impl Iterator<Item = (usize, &[i32], &str)> {
+        let variant = variant.to_string();
+        self.entries
+            .iter()
+            .filter(move |e| !e.doomed && e.variant == variant)
+            .map(|e| (e.id, e.tokens.as_slice(), e.meta.as_str()))
+    }
+
+    /// The metadata of entry `id`.
+    pub fn meta(&self, id: usize) -> Option<&str> {
+        self.entries.iter().find(|e| e.id == id && !e.doomed).map(|e| e.meta.as_str())
+    }
+
+    /// Forgets entry `id` and deletes its file (an entry being written: once written).
+    pub fn remove(&mut self, id: usize) -> Result<()> {
+        self.poll_io(false)?;
+        let Ok(i) = self.index(id) else { return Ok(()) };
+        if self.entries[i].pending {
+            self.entries[i].doomed = true;
+            return Ok(());
+        }
+        let file = self.entries[i].file.clone();
+        self.remove_entry(i);
+        if let Some(path) = file
+            && let Err(e) = std::fs::remove_file(&path)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            eprintln!("deleting context file {}: {e}", path.display());
+        }
+        Ok(())
     }
 
     /// Check before allocating host memory or transferring the state off the GPU.
@@ -304,6 +353,11 @@ impl ContextStore {
     /// allocation; queued/in-flight bytes still count against the host budget until writing finishes.
     /// Returns the stable ID if retained, or None if neither tier can hold the entry.
     pub fn insert(&mut self, tokens: Vec<i32>, variant: &str, data: Vec<u8>) -> Result<Option<usize>> {
+        self.insert_meta(tokens, variant, String::new(), data)
+    }
+
+    /// [`ContextStore::insert`] with the writer's metadata (kept in the file's header).
+    pub fn insert_meta(&mut self, tokens: Vec<i32>, variant: &str, meta: String, data: Vec<u8>) -> Result<Option<usize>> {
         let bytes = data.len();
         if !self.can_store(tokens.len(), bytes) {
             return Ok(None);
@@ -319,6 +373,7 @@ impl ContextStore {
             id,
             tokens,
             variant: variant.to_string(),
+            meta,
             bytes,
             host: Some(Arc::new(data)),
             file: None,
@@ -326,6 +381,7 @@ impl ContextStore {
             pending: false,
             disk_evicted: false,
             write_error: None,
+            doomed: false,
         });
         let result = self.schedule_write().and_then(|()| self.evict());
         if result.is_err() {
@@ -390,6 +446,15 @@ impl ContextStore {
             self.maintenance_due = true;
             let i = self.index(result.id)?;
             self.entries[i].pending = false;
+            if self.entries[i].doomed {
+                self.remove_entry(i);
+                if let Err(e) = std::fs::remove_file(&result.path)
+                    && e.kind() != std::io::ErrorKind::NotFound
+                {
+                    eprintln!("deleting context file {}: {e}", result.path.display());
+                }
+                return Ok(());
+            }
             match result.result {
                 Ok(()) => {
                     let e = &mut self.entries[i];
@@ -432,6 +497,7 @@ impl ContextStore {
         let model_id = file_model_id(&self.opts.model_id, &e.variant);
         let path = dir.join(file_name(&tokens, &model_id));
         let data = e.host.as_ref().context("context has no host data")?.clone();
+        let meta = e.meta.clone();
         let used = e.used;
         let bytes = e.bytes;
         self.writer
@@ -439,7 +505,7 @@ impl ContextStore {
             .context("disk writer unavailable")?
             .submit(Box::new(move || {
                 let start = Instant::now();
-                let result = write_file(&path, &model_id, &tokens, data.as_slice(), used);
+                let result = write_file(&path, &model_id, &tokens, &meta, data.as_slice(), used);
                 if slow_io(start) {
                     eprintln!(
                         "cache disk write: {} MiB in {:.3}s{}",
@@ -467,6 +533,7 @@ impl ContextStore {
                 e.host.is_some()
                     && e.file.is_none()
                     && !e.pending
+                    && !e.doomed
                     && !e.disk_evicted
                     && e.write_error.is_none()
                     && self.fits_disk(e)
@@ -546,6 +613,11 @@ impl ContextStore {
                 break;
             };
             let i = self.index(id)?;
+            if self.entries[i].doomed {
+                // Removed while being written: its memory goes once the write completes.
+                self.poll_io(true)?;
+                continue;
+            }
             if self.opts.dir.is_none()
                 || self.entries[i].disk_evicted
                 || !self.fits_disk(&self.entries[i])
@@ -627,7 +699,7 @@ impl ContextStore {
             .entries
             .iter()
             .filter(|e| {
-                e.host.is_some() && e.file.is_none() && !e.disk_evicted && self.fits_disk(e)
+                e.host.is_some() && e.file.is_none() && !e.disk_evicted && !e.doomed && self.fits_disk(e)
             })
             .map(|e| e.id)
             .collect();
@@ -640,6 +712,35 @@ impl ContextStore {
         self.trim_disk();
         Ok(())
     }
+}
+
+/// Copies device ranges (address, bytes) one after another into host memory (pageable: the store writes
+/// it to disk and frees it; the host link is the bound anyway).
+pub fn download(s: &quench6k_cuda::Stream, pieces: &[(u64, usize)]) -> Result<Vec<u8>> {
+    let total = pieces.iter().map(|p| p.1).sum();
+    let mut buf = vec![0u8; total];
+    let mut off = 0;
+    for &(addr, bytes) in pieces {
+        if bytes > 0 {
+            unsafe { s.copy_d2h(buf.as_mut_ptr().add(off), addr, bytes)? };
+        }
+        off += bytes;
+    }
+    s.synchronize()?;
+    Ok(buf)
+}
+
+/// Copies `data` back into device ranges laid out as [`download`] read them.
+pub fn upload(s: &quench6k_cuda::Stream, data: &[u8], pieces: &[(u64, usize)]) -> Result<()> {
+    ensure!(data.len() == pieces.iter().map(|p| p.1).sum::<usize>(), "stored context of {} bytes for {} pieces", data.len(), pieces.len());
+    let mut off = 0;
+    for &(addr, bytes) in pieces {
+        if bytes > 0 {
+            unsafe { s.copy_h2d(addr, data.as_ptr().add(off), bytes)? };
+        }
+        off += bytes;
+    }
+    s.synchronize()
 }
 
 /// Namespace the token hash by the complete model and variant identity.
@@ -673,18 +774,21 @@ fn variant_of<'a>(file_id: &'a str, model_id: &str) -> Option<&'a str> {
         .and_then(|rest| rest.strip_prefix('+'))
 }
 
-/// File: magic, u64 header length, JSON header {model_id, tokens, bytes}, token ids (i32 LE), data.
-/// Its modification time is `used`, the entry's last use.
+/// File: magic, u64 header length, JSON header {model_id, tokens, bytes[, meta]}, token ids (i32 LE),
+/// data. Its modification time is `used`, the entry's last use.
 fn write_file(
     path: &Path,
     model_id: &str,
     tokens: &[i32],
+    meta: &str,
     data: &[u8],
     used: SystemTime,
 ) -> Result<()> {
-    let header =
-        serde_json::json!({"model_id": model_id, "tokens": tokens.len(), "bytes": data.len()})
-            .to_string();
+    let mut header = serde_json::json!({"model_id": model_id, "tokens": tokens.len(), "bytes": data.len()});
+    if !meta.is_empty() {
+        header["meta"] = meta.into();
+    }
+    let header = header.to_string();
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let tmp = path.with_extension(format!(
@@ -709,14 +813,28 @@ fn write_file(
 
 /// The token IDs a context file holds (the conversation, as the model saw it).
 pub fn file_tokens(path: &Path) -> Result<Vec<i32>> {
-    Ok(read_header(path)?.1)
+    Ok(read_header(path)?.tokens)
 }
 
-fn read_header(path: &Path) -> Result<(String, Vec<i32>, usize)> {
+/// Whether `dir` (or the directory it would be created in) lies inside a git checkout.
+pub fn inside_checkout(dir: &Path) -> bool {
+    let Ok(abs) = std::path::absolute(dir) else { return false };
+    abs.ancestors().any(|a| a.join(".git").exists())
+}
+
+/// A context file's header and tokens.
+struct Header {
+    model_id: String,
+    tokens: Vec<i32>,
+    bytes: usize,
+    meta: String,
+}
+
+fn read_header(path: &Path) -> Result<Header> {
     read_header_from(&std::fs::File::open(path)?)
 }
 
-fn read_header_from(file: &std::fs::File) -> Result<(String, Vec<i32>, usize)> {
+fn read_header_from(file: &std::fs::File) -> Result<Header> {
     let size = file.metadata()?.len();
     let mut f = std::io::BufReader::new(file);
     let mut head = [0u8; 16];
@@ -740,13 +858,18 @@ fn read_header_from(file: &std::fs::File) -> Result<(String, Vec<i32>, usize)> {
         .chunks_exact(4)
         .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
         .collect();
-    Ok((h["model_id"].as_str().context("model_id")?.to_owned(), tokens, bytes.try_into()?))
+    Ok(Header {
+        model_id: h["model_id"].as_str().context("model_id")?.to_owned(),
+        tokens,
+        bytes: bytes.try_into()?,
+        meta: h["meta"].as_str().unwrap_or_default().to_owned(),
+    })
 }
 
 /// Check the identity on the same open file we map, even if a writer replaced the path since indexing.
 fn map_data(path: &Path, expected: &str, entry: &Entry) -> Result<ContextData> {
     let f = std::fs::File::open(path)?;
-    let (model_id, tokens, bytes) = read_header_from(&f)?;
+    let Header { model_id, tokens, bytes, .. } = read_header_from(&f)?;
     ensure!(
         model_id == expected && tokens == entry.tokens && bytes == entry.bytes,
         "context file {} changed since indexing", path.display()
@@ -1067,6 +1190,48 @@ mod tests {
     }
 
     #[test]
+    fn metadata_survives_restart_and_removal_deletes() {
+        let (mut st, dir) = test_store("meta-cache", 1 << 20, 0);
+        let a = st.insert_meta(vec![1, 2, 3], "", "{\"snaps\":[2]}".into(), data(64, 1)).unwrap().unwrap();
+        let b = st.insert_meta(vec![1, 2, 3, 4], "adapter=1", "x".into(), data(64, 2)).unwrap().unwrap();
+        st.persist().unwrap();
+        assert_eq!(files(&dir).len(), 2);
+        drop(st);
+        let mut st = ContextStore::open(StoreOptions { host_bytes: 1 << 20, dir: Some(dir.clone()), model_id: "test".into(), ..Default::default() }).unwrap();
+        let base: Vec<_> = st.entries("").map(|(i, t, m)| (i, t.to_vec(), m.to_string())).collect();
+        assert_eq!(base.len(), 1);
+        assert_eq!((base[0].1.as_slice(), base[0].2.as_str()), (&[1, 2, 3][..], "{\"snaps\":[2]}"));
+        assert_eq!(st.entries("adapter=1").map(|e| e.2.to_string()).collect::<Vec<_>>(), ["x"]);
+        let _ = (a, b);
+        st.remove(base[0].0).unwrap();
+        assert_eq!(st.entries("").count(), 0);
+        assert_eq!(files(&dir).len(), 1);
+        // An entry removed while its write is in flight goes once written.
+        let (writer, ready, release) = blocked_writer();
+        st.writer = Some(writer);
+        let c = st.insert(vec![7], "", data(64, 7)).unwrap().unwrap();
+        ready.recv_timeout(Duration::from_secs(2)).unwrap();
+        st.remove(c).unwrap();
+        assert!(st.entry_id(&[7], "").is_none());
+        release.send(()).unwrap();
+        st.persist().unwrap();
+        assert_eq!(st.len(), 1);
+        assert_eq!(files(&dir).len(), 1);
+        drop(st);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn refuses_a_directory_inside_a_checkout() {
+        let root = std::env::temp_dir().join(format!("quench6k-checkout-{}", std::process::id()));
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        let err = ContextStore::open(StoreOptions { dir: Some(root.join("cache/contexts")), ..Default::default() });
+        assert!(err.is_err_and(|e| format!("{e}").contains("git checkout")));
+        assert!(!root.join("cache").exists(), "nothing is created there");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
     fn variant_ids() {
         assert_eq!(variant_of("m", "m"), Some(""));
         assert_eq!(variant_of("m+adapter=1", "m"), Some("adapter=1"));
@@ -1088,7 +1253,7 @@ mod tests {
         assert_eq!(ContextStore::open(a.opts.clone()).unwrap().len(), 1);
         let path = a.entries[0].file.as_ref().unwrap().clone();
         for (id, token) in [("other", 1), ("test", 2)] {
-            write_file(&path, id, &[token], &data(16, 93), SystemTime::now()).unwrap();
+            write_file(&path, id, &[token], "", &data(16, 93), SystemTime::now()).unwrap();
             assert!(a.get(0).is_err());
         }
         std::fs::remove_dir_all(dir).unwrap();
