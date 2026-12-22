@@ -211,8 +211,6 @@ impl<'m> SlotEngine for Engine<'m> {
         st.rewind(prompt, &keys, self.s)
     }
     fn snapshot(&mut self, st: &mut State) -> Result<()> {
-        // The prompt is in the caches: its image rows are no longer needed.
-        st.images = None;
         st.snapshot(self.s)
     }
     fn reset(&mut self, st: &mut State) {

@@ -108,8 +108,10 @@ struct MtpCache {
 
 /// Positions a growable state maps ahead of what a step needs ([`State::reserve`]).
 const RESERVE_STEP: usize = 4096;
-/// Snapshots a state keeps ([`State::snapshot`]): the latest prompt ends.
-const SNAPS: usize = 2;
+/// Snapshots a state keeps ([`State::snapshot`]), the latest taken: the server takes two per prompt (before
+/// its last chunk and at its end), so the last two prompts' (a retry of either, or a branch after the
+/// earlier one's end, reuses all but at most a chunk).
+const SNAPS: usize = 4;
 
 /// A fresh [`State`] graph identity.
 fn next_graph_id() -> u64 {
@@ -337,9 +339,9 @@ impl State {
         Ok(())
     }
 
-    /// Remembers the GDP states and h_last at the current position (a prompt's end, before its first draft:
-    /// the MTP layer one position behind), so that [`State::rewind`] can come back to it. Keeps the latest
-    /// [`SNAPS`].
+    /// Remembers the GDP states and h_last at the current position (after a prefill step, or at a prompt's
+    /// end before its first draft: the MTP layer one position behind), so that [`State::rewind`] can come
+    /// back to it. Keeps the latest [`SNAPS`].
     pub fn snapshot(&mut self, s: &Stream) -> Result<()> {
         ensure!(self.uncommitted.is_none(), "snapshot with a verification step pending");
         let pos = self.pos;

@@ -54,6 +54,8 @@ struct MState {
     mapped: usize,
     /// Whether the snapshot buffer is allocated.
     snap: bool,
+    /// Recurrent mode: positions the state can go back to besides its own (latest last).
+    snaps: Vec<usize>,
     last_t: usize,
     steps: usize,
     used: Arc<AtomicUsize>,
@@ -64,6 +66,7 @@ impl MState {
     fn truncate(&mut self, pos: usize) {
         self.hist.truncate(pos);
         self.pre.truncate(self.hist.len() + 1);
+        self.snaps.retain(|&s| s <= pos);
     }
 }
 
@@ -113,6 +116,11 @@ struct Opts {
     /// Sleep per prefill chunk and per sequence step.
     prefill_ms: u64,
     step_ms: u64,
+    /// A recurrent state (as Mistral 5's): a rewind goes back only to the live position or a snapshot
+    /// ([`SlotEngine::snapshot`], the latest 4 kept).
+    recurrent: bool,
+    /// Most tokens of a prefill call (0: one chunk).
+    max_prefill: usize,
 }
 
 impl Default for Opts {
@@ -131,6 +139,8 @@ impl Default for Opts {
             chunk: 4,
             prefill_ms: 0,
             step_ms: 0,
+            recurrent: false,
+            max_prefill: 0,
         }
     }
 }
@@ -261,6 +271,9 @@ impl SlotEngine for Mock {
     fn chunk(&self) -> usize {
         self.o.chunk
     }
+    fn max_prefill(&self) -> usize {
+        self.o.max_prefill.max(self.o.chunk)
+    }
     fn max_step(&self) -> usize {
         8
     }
@@ -286,6 +299,7 @@ impl SlotEngine for Mock {
             bytes,
             mapped: 0,
             snap: false,
+            snaps: Vec::new(),
             last_t: 0,
             steps: 0,
             used: self.used.clone(),
@@ -347,11 +361,23 @@ impl SlotEngine for Mock {
     }
     fn rewind(&mut self, st: &mut MState, prompt: &[i32]) -> Result<usize> {
         let common = st.hist.iter().zip(prompt).take_while(|(a, b)| a == b).count();
-        let keep = common.min(prompt.len() - 1);
+        let mut keep = common.min(prompt.len() - 1);
+        if self.o.recurrent && st.hist.len() > keep {
+            keep = st.snaps.iter().copied().filter(|&s| s <= keep).max().unwrap_or(0);
+        }
         st.truncate(keep);
         Ok(keep)
     }
-    fn snapshot(&mut self, _st: &mut MState) -> Result<()> {
+    fn snapshot(&mut self, st: &mut MState) -> Result<()> {
+        let pos = st.hist.len();
+        if self.o.recurrent && pos > 0 {
+            st.snaps.retain(|&s| s != pos);
+            st.snaps.push(pos);
+            if st.snaps.len() > 4 {
+                st.snaps.remove(0);
+            }
+            self.log.lock().unwrap().push(format!("snapshot {} {pos}", st.id));
+        }
         Ok(())
     }
     fn reset(&mut self, st: &mut MState) {
@@ -924,6 +950,52 @@ fn prefill_chunks_are_aligned() {
     assert_eq!(end, Ok((Finish::Length, a.len() + ga.len() - 1)));
     let chunks: Vec<String> = srv.log().into_iter().filter(|l| l.starts_with("chunk ")).collect();
     assert_eq!(chunks, ["chunk 1 0..8", "chunk 1 8..13", "chunk 1 16..24", "chunk 1 24..32", "chunk 1 32..37"]);
+    srv.stop();
+}
+
+/// A recurrent engine (rewinds only to snapshots, as Mistral 5): the same prompt again (a retry, a
+/// regenerated answer) reuses all but its last chunk, and a prompt that branches inside the last turn
+/// reuses up to the earlier prompt's end; the output is the same as fresh.
+#[test]
+fn recurrent_prompt_again_reuses_all_but_a_chunk() {
+    let srv = server(1, 1024, Opts { chunk: 8, recurrent: true, ..Default::default() });
+    let a = prompt(1, 45);
+    let (ga, end) = collect(srv.send(a.clone(), 6, false));
+    assert_eq!((ga.clone(), end), (expected(&a, 6, &[]), Ok((Finish::Length, 0))));
+    // The snapshot before the last chunk (40..45) and at the prompt's end.
+    let snaps: Vec<String> = srv.log().into_iter().filter(|l| l.starts_with("snapshot ")).collect();
+    assert_eq!(snaps, ["snapshot 1 40", "snapshot 1 45"]);
+    for _ in 0..2 {
+        let (g, end) = collect(srv.send(a.clone(), 6, false));
+        assert_eq!((g, end), (ga.clone(), Ok((Finish::Length, 40))));
+    }
+    // The next turn, then a branch inside it (after the first prompt's end) and a retry of the first.
+    let b = [a.clone(), ga.clone(), prompt(2, 20)].concat();
+    let (gb, end) = collect(srv.send(b.clone(), 4, false));
+    assert_eq!((gb, end), (expected(&b, 4, &[]), Ok((Finish::Length, a.len() + ga.len() - 1))));
+    let c = [a.clone(), vec![7; 30]].concat();
+    let (gc, end) = collect(srv.send(c.clone(), 4, false));
+    assert_eq!((gc, end), (expected(&c, 4, &[]), Ok((Finish::Length, a.len()))));
+    let (g, end) = collect(srv.send(a.clone(), 6, false));
+    assert_eq!((g, end), (ga, Ok((Finish::Length, 40))));
+    srv.stop();
+}
+
+/// Several chunks in one call (nobody decoding) stop before the chunk holding the prompt's last token,
+/// also when the prompt ends at a chunk boundary.
+#[test]
+fn merged_calls_leave_the_last_chunk_alone() {
+    let srv = server(1, 1024, Opts { chunk: 8, max_prefill: 64, recurrent: true, ..Default::default() });
+    for (len, want) in [(45, vec!["0..8", "8..40", "40..45"]), (40, vec!["0..8", "8..32", "32..40"])] {
+        let p = prompt(len as i32, len);
+        let before = srv.log().len();
+        let (g, end) = collect(srv.send(p.clone(), 2, false));
+        assert_eq!((g, end), (expected(&p, 2, &[]), Ok((Finish::Length, 0))));
+        let chunks: Vec<String> = srv.log()[before..].iter().filter_map(|l| l.strip_prefix("chunk ")).map(|l| l.split_once(' ').unwrap().1.to_string()).collect();
+        assert_eq!(chunks, want);
+        let (_, end) = collect(srv.send(p.clone(), 2, false));
+        assert_eq!(end, Ok((Finish::Length, want.last().unwrap().split_once("..").unwrap().0.parse().unwrap())));
+    }
     srv.stop();
 }
 

@@ -27,7 +27,8 @@
 //!   positions behind the furthest position the rings were written to).
 //! - [`State::snapshot`] at a prompt's end and [`State::rewind`] (prefix reuse): the global caches keep every
 //!   position; the rings only the last ones, so going back further than the margin restores a snapshot of the
-//!   rings taken at or after the position wanted (the two latest prompt ends are kept).
+//!   rings taken at or after the position wanted (the server takes one before a prompt's last chunk and one
+//!   at its end; the latest four are kept).
 //! - Images: token ids < 0 leave their embedding rows to `State::images` ([`ImageRows`]), which fills them after
 //!   the embedding of each [`Model::forward`] step; [`Model::step`] refuses them.
 //! - Drafter taps: [`Workspace::enable_taps`] keeps the residual after the blocks of [`TAP_LAYERS`] for every row
@@ -59,8 +60,9 @@ pub const RING_MARGIN: usize = 64;
 /// first rows' windows once r > ring_slots - window).
 const DIRECT_ROWS: usize = 64;
 
-/// Snapshots of the rings a state keeps ([`State::snapshot`]): the latest prompt ends.
-const SNAPS: usize = 2;
+/// Snapshots of the rings a state keeps ([`State::snapshot`]), the latest taken: the server takes two per
+/// prompt (before its last chunk and at its end), so the last two prompts'.
+const SNAPS: usize = 4;
 
 /// Positions a growable state maps ahead of what a step needs ([`State::reserve`]).
 const RESERVE_STEP: usize = 4096;

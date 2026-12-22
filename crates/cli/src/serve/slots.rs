@@ -469,8 +469,8 @@ pub(super) trait SlotEngine {
     fn images(&mut self, _st: &mut Self::State, _prompt: &[i32], _images: &[std::sync::Arc<quench6k_engine::session::ImageInput>]) -> Result<()> {
         Ok(())
     }
-    /// The request left the slot before its prompt was done (its client went away): drops what only its
-    /// prefill needed (image rows); the computed prefix stays cached.
+    /// The prompt is done, or the request left the slot before (its client went away): drops what only
+    /// its prefill needed (image rows); the computed prefix stays cached.
     fn release(&mut self, _st: &mut Self::State) {}
     /// The adapter scale the state's sequence runs at (its caches hold that model's states); 0 for engines
     /// without adapters.
@@ -485,7 +485,8 @@ pub(super) trait SlotEngine {
     }
     /// Keeps the longest reusable cached prefix of `prompt` (at most all but its last token).
     fn rewind(&mut self, st: &mut Self::State, prompt: &[i32]) -> Result<usize>;
-    /// Remembers the state at the end of a prompt (for [`SlotEngine::rewind`]).
+    /// Remembers the state at the current position (for [`SlotEngine::rewind`]): at a prompt's end, and
+    /// before a prompt's last prefill call (at most one chunk before its end).
     fn snapshot(&mut self, st: &mut Self::State) -> Result<()>;
     fn reset(&mut self, st: &mut Self::State);
     /// Waits for the queued work (before progress callbacks).
@@ -1333,13 +1334,20 @@ impl<E: SlotEngine> Sched<'_, E> {
             let mut end = ((at / chunk + 1) * chunk).min(len);
             // Nobody decoding (no slice limit): several whole chunks in one call, ending at the same
             // multiples of the chunk size, except a sequence's first chunk (where an engine may keep its
-            // lowest snapshot).
+            // lowest snapshot) and the chunk holding the prompt's last token (see below).
             if limit == usize::MAX && at > 0 && at.is_multiple_of(chunk) && end == at + chunk {
-                end = at + (self.e.max_prefill() / chunk).min((len - at) / chunk).max(1) * chunk;
+                end = at + (self.e.max_prefill() / chunk).min((len - at - 1) / chunk).max(1) * chunk;
             }
             let last = end == len;
             let ids = r.job.ids[at..end].to_vec();
             self.with_memory(slot, |e, st| e.reserve(st, end))?;
+            // Before the prompt's last call (at most one chunk): a snapshot, so that the same prompt
+            // again (a retry, a regenerated answer) or one that branches after this point reuses all
+            // but that chunk. Engines whose recurrent state goes back only to snapshots would otherwise
+            // have none below the prompt's end (rewind keeps at most all but the last token).
+            if last && at > 0 {
+                self.with_memory(slot, |e, st| e.snapshot(st))?;
+            }
             // A chunk that ran out of memory after it advanced the sequence (an engine allocating at a
             // boundary) is not fed again.
             let src = self.with_memory(slot, |e, st| {
@@ -1363,6 +1371,8 @@ impl<E: SlotEngine> Sched<'_, E> {
     /// The prompt's end: snapshot, first token, first drafts.
     fn first_token(&mut self, slot: usize, src: <E::Sampler as SlotSampler>::Src) -> Result<()> {
         self.with_memory(slot, |e, st| e.snapshot(st))?;
+        // The prompt is in the caches: what only its prefill needed (image rows) goes.
+        self.e.release(self.states[slot].as_mut().unwrap());
         self.metrics.live[slot].decoding();
         let r = self.reqs[slot].as_mut().unwrap();
         r.decode_start = Instant::now();
