@@ -28,7 +28,7 @@ document.addEventListener('alpine:init', () => {
       tabs, tab: currentTab(), range: tabRanges[currentTab()], visibleRange: '', rangeReady: false, usageError: '',
       server: {}, session: {}, totals: {}, periodTotals: {}, slots: [], queued: 0, paused: false, error: '',
       lastUpdated: 0, zoomed: false, outputRate: 0, prefillRate: 0, hasTraffic: false,
-      models: [], loadedModel: '', pick: '', switching: false, switchError: '', switchNotice: '', modelUsage: [],
+      models: [], loadedModel: '', pick: '', switching: false, switchError: '', modelUsage: [],
       memory: null, freeing: false, freeStatus: '', freeError: '', showLimits: false, limitGib: '', limitMinutes: '', limitsEdited: false, savingLimits: false, limitsStatus: '',
       hiddenSlots: [], colors: ['#ff966b', '#79adff', '#65d5ab', '#c3a1ff', '#ffc579', '#6ed8de', '#ef9bc1', '#b6d887'],
       ranges: [{ label: '5m', seconds: 300 }, { label: '15m', seconds: 900 }, { label: '1h', seconds: 3600 }, { label: '1d', seconds: 86400 }, { label: '7d', seconds: 604800 }, { label: '31d', seconds: 2678400 }],
@@ -219,8 +219,6 @@ document.addEventListener('alpine:init', () => {
             this.models = health.models;
             this.fetchUsage();
           }
-          const w = health.switch;
-          this.switchNotice = w ? w.model + ' is waiting: ' + w.waiting_for + ' ' + w.why + ' (switches after ' + Math.round(w.settle_secs) + ' s idle)' : '';
         } catch (e) { /* the stats poll reports connection errors */ }
         healthTimer = setTimeout(() => this.detectModels(), 2000);
       },

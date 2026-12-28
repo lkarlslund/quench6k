@@ -1113,8 +1113,8 @@ local port, one at a time; requests (streams included) pass through to it.
   waits for it. Another model loaded: the server switches (stopping that model's process, which frees its
   memory, then loading the requested one) only when the loaded model has been idle, with no request
   running, for the settle period (default 60 s). Until then the request is rejected with HTTP 503, code
-  `model_switch_blocked` (Anthropic paths: `overloaded_error`) and a `Retry-After` header, so clients
-  asking for different models cannot make the server load and unload in turns.
+  `model_switch_blocked` (`overloaded_error` on Anthropic paths) and a `Retry-After` header.
+  The server discards the rejected request. Switching requires a new request.
 - Reads (`GET`, such as `/`, `/metrics`, `/stats`) go to the loaded model and never load one; they do
   not count as use, so an open dashboard does not keep a model from settling. With none
   loaded, or with `?model=` naming another model than the loaded one, they get HTTP 404 (what clients
@@ -1133,9 +1133,7 @@ local port, one at a time; requests (streams included) pass through to it.
   for), `server_elapsed` and `bytes` (the model server's clock and the model-file bytes it has read),
   `expected_seconds` and `expected_bytes` (the entry's last load, kept in the state file with the
   contexts), and `took`. The model server reports these to serve-models through a file named by
-  `QUENCH6K_LOAD_PROGRESS` (any `quench6k serve` writes one when that variable is set). `switch` is a
-  request for another model refused in the last retry period: the model it wants, the one it waits for,
-  and why.
+  `QUENCH6K_LOAD_PROGRESS` (any `quench6k serve` writes one when that variable is set).
 - `/` follows all of it without a reload: while no model serves it shows the load in progress (phases,
   progress against the last load, weights read, elapsed, what it waits for), a failed load with its
   error, or the picker; once the model serves, the same address turns into its dashboard, which turns

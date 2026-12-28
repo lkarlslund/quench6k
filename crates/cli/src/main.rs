@@ -251,7 +251,7 @@ enum Command {
         steer: SteerArgs,
     },
     /// One HTTP endpoint for several models, each loaded when a request names it (a `serve` process per
-    /// model, one at a time); switching waits until the loaded model has been idle for the settle period.
+    /// model, one at a time). Requests for a different model are rejected until the settle period ends.
     ServeModels {
         /// JSON catalog: {"settle_secs": 60, "models": [{"args": [<serve arguments>], "env": {..}}, ..]}.
         #[arg(long)]

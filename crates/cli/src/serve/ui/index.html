@@ -41,7 +41,6 @@
           @click="selectTab(name)" x-text="name"></button>
       </template>
     </div>
-    <div class="notice" x-show="switchNotice" x-cloak role="status" x-text="switchNotice"></div>
     <div class="notice error-notice" role="alert" x-show="error" x-cloak>
       <div><strong>Telemetry unavailable</strong><span x-text="error"></span><small x-text="lastUpdated ? 'Last update ' + clock(lastUpdated) + '. Showing retained data.' : 'Waiting for the first successful update.'"></small></div>
       <button class="button" @click="retry()">Retry now</button>

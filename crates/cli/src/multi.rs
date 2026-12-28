@@ -95,14 +95,6 @@ struct Load {
     took: Option<f64>,
 }
 
-/// A request for another model than the loaded one, refused until that has settled.
-struct Wanted {
-    entry: usize,
-    at: Instant,
-    why: String,
-    retry_after: u64,
-}
-
 /// The running (or starting) child.
 struct Backend {
     entry: usize,
@@ -118,8 +110,6 @@ struct Shared {
     running: usize,
     /// When the last request to the backend started or ended.
     active: Instant,
-    /// The last request refused for a switch (shown on `/health` while it may come again).
-    wanted: Option<Wanted>,
     /// The last failed load a request cleared to try again ([`load_report`] with `error`), until the
     /// next load.
     failed: Option<Value>,
@@ -193,7 +183,7 @@ pub fn run(opts: Options, identity: impl Fn(&[String]) -> Result<(Vec<String>, u
         settle: Duration::from_secs_f64(settle),
         exe: std::env::current_exe()?,
         started: SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()),
-        shared: Mutex::new(Shared { backend: None, running: 0, active: Instant::now(), wanted: None, failed: None }),
+        shared: Mutex::new(Shared { backend: None, running: 0, active: Instant::now(), failed: None }),
         client: hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new())
             .build(hyper_util::client::legacy::connect::HttpConnector::new()),
     });
@@ -210,7 +200,7 @@ pub fn run(opts: Options, identity: impl Fn(&[String]) -> Result<(Vec<String>, u
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(async move {
         let listener = tokio::net::TcpListener::bind(opts.listen).await?;
-        println!("serving {} models on http://{} (switching after {settle} s idle)", app.entries.len(), opts.listen);
+        println!("serving {} models on http://{} (switches require {settle} s idle)", app.entries.len(), opts.listen);
         axum::serve(listener, router)
             .with_graceful_shutdown(async {
                 let _ = tokio::signal::ctrl_c().await;
@@ -377,8 +367,7 @@ async fn model(State(app): State<Arc<App>>, Path(id): Path<String>) -> Response 
 
 /// GET /health: the loaded (or loading) model and its state, the running requests, and the catalog's
 /// models (each entry's first name: what the dashboard's model picker offers). `load` follows the
-/// backend's load ([`load_report`]); `switch` is a request for another model refused within the last
-/// retry period, waiting for the loaded one to settle.
+/// backend's load ([`load_report`]).
 async fn health(State(app): State<Arc<App>>) -> Json<Value> {
     let sh = app.shared.lock().await;
     let (model, state, failure) = match &sh.backend {
@@ -394,17 +383,9 @@ async fn health(State(app): State<Arc<App>>) -> Json<Value> {
     };
     // With the backend cleared after a failed load, the failure is still reported.
     let load = sh.backend.as_ref().map_or_else(|| sh.failed.clone().unwrap_or(Value::Null), |b| load_report(&app, b));
-    let switch = match (&sh.wanted, &sh.backend) {
-        (Some(w), Some(b)) if w.entry != b.entry && w.at.elapsed() < Duration::from_secs(w.retry_after + 15) => {
-            let waited = w.at.elapsed().as_secs();
-            json!({"model": app.entries[w.entry].names[0], "waiting_for": app.entries[b.entry].names[0],
-                   "why": w.why, "retry_after": w.retry_after.saturating_sub(waited), "settle_secs": app.settle.as_secs_f64()})
-        }
-        _ => Value::Null,
-    };
     let models: Vec<&str> = app.entries.iter().map(|e| e.names[0].as_str()).collect();
     Json(json!({"status": "ok", "model": model, "state": state, "error": failure, "running": sh.running,
-                "models": models, "load": load, "switch": switch}))
+                "models": models, "load": load}))
 }
 
 /// A backend's load: `phase` ("waiting" while the previous model stops, "starting" until its server
@@ -743,8 +724,6 @@ async fn acquire(app: &Arc<App>, entry: Option<usize>) -> std::result::Result<u1
                 } else {
                     format!("was used {:.0} s ago", idle.as_secs_f64())
                 };
-                let retry_after = wait.as_secs_f64().ceil() as u64;
-                sh.wanted = Some(Wanted { entry: want, at: Instant::now(), why: why.clone(), retry_after });
                 return Err(Rejection {
                     status: StatusCode::SERVICE_UNAVAILABLE,
                     code: "model_switch_blocked",
@@ -753,7 +732,7 @@ async fn acquire(app: &Arc<App>, entry: Option<usize>) -> std::result::Result<u1
                         app.entries[want].names[0],
                         app.settle.as_secs_f64()
                     ),
-                    retry_after: Some(retry_after),
+                    retry_after: Some(wait.as_secs_f64().ceil() as u64),
                 });
             }
         }
@@ -770,7 +749,6 @@ fn begin_load(app: &Arc<App>, sh: &mut Shared, want: usize) {
     let waiting = old.as_ref().filter(|b| b.child.is_some()).map(|b| format!("{} to stop", app.entries[b.entry].names[0]));
     let load = Arc::new(SyncMutex::new(Load { asked: Instant::now(), waiting, progress: None, took: None }));
     sh.backend = Some(Backend { entry: want, child: None, status: rx, load: load.clone() });
-    sh.wanted = None;
     sh.failed = None;
     let app = app.clone();
     tokio::spawn(async move {
@@ -1002,7 +980,7 @@ mod tests {
             // No executable: every load fails at once (what the hand-load path does with a failure).
             exe: PathBuf::new(),
             started: 0,
-            shared: Mutex::new(Shared { backend: None, running: 0, active: Instant::now(), wanted: None, failed: None }),
+            shared: Mutex::new(Shared { backend: None, running: 0, active: Instant::now(), failed: None }),
             client: hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new())
                 .build(hyper_util::client::legacy::connect::HttpConnector::new()),
         })
@@ -1192,25 +1170,37 @@ exit 1
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// A request for another model than the loaded, busy one is refused, and /health says it waits.
     #[test]
-    fn refused_switch_shows_on_health() {
+    fn refused_switch_only_informs_the_caller() {
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async {
             let app = test_app(vec![named("a"), named("b")]);
-            {
-                let mut sh = app.shared.lock().await;
-                sh.backend = Some(backend(0, Some(Ok(1))));
-                sh.active = Instant::now();
+            app.shared.lock().await.backend = Some(backend(0, Some(Ok(1))));
+            for (path, running, field, expected) in [
+                ("/v1/chat/completions", 0, "code", "model_switch_blocked"),
+                ("/v1/messages", 1, "type", "overloaded_error"),
+            ] {
+                let active = Instant::now();
+                {
+                    let mut sh = app.shared.lock().await;
+                    sh.running = running;
+                    sh.active = active;
+                }
+                let req = Request::builder().method(Method::POST).uri(path).body(Body::from(r#"{"model":"b"}"#)).unwrap();
+                let resp = pass(State(app.clone()), req).await;
+                assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+                let retry = resp.headers()[header::RETRY_AFTER].to_str().unwrap().parse::<u64>().unwrap();
+                assert!((1..=60).contains(&retry));
+                let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+                assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap()["error"][field], expected);
+
+                let h = call(&app, "/health", "").await.1;
+                assert!(h.get("switch").is_none());
+                assert_eq!(h["model"], "a");
+                assert_eq!(h["running"], running);
+                assert_eq!(h["load"]["phase"], "ready");
+                assert_eq!(app.shared.lock().await.active, active);
             }
-            assert!(call(&app, "/health", "").await.1["switch"].is_null());
-            let refused = acquire(&app, Some(1)).await.err().unwrap();
-            assert_eq!(refused.status, StatusCode::SERVICE_UNAVAILABLE);
-            let h = call(&app, "/health", "").await.1;
-            assert_eq!(h["switch"]["model"], "b");
-            assert_eq!(h["switch"]["waiting_for"], "a");
-            assert!(h["switch"]["why"].as_str().unwrap().starts_with("was used"), "{h}");
-            assert_eq!(h["load"]["phase"], "ready");
         });
     }
 
@@ -1280,7 +1270,7 @@ exit 1
                 settle: Duration::from_secs(60),
                 exe: PathBuf::new(),
                 started: 0,
-                shared: Mutex::new(Shared { backend: None, running: 0, active: Instant::now(), wanted: None, failed: None }),
+                shared: Mutex::new(Shared { backend: None, running: 0, active: Instant::now(), failed: None }),
                 client: hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new())
                     .build(hyper_util::client::legacy::connect::HttpConnector::new()),
             };
