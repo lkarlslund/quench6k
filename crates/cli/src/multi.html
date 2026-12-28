@@ -58,8 +58,12 @@
     .facts dd small { color: var(--muted); font-size: 12px; }
     .waiting { margin: 16px 0 0; color: #ffc579; font-size: 13px; }
     .failure { margin: 16px 0 0; color: var(--red); font-size: 13px; white-space: pre-wrap; overflow-wrap: anywhere; }
+    .tabs { display: flex; gap: 28px; margin-bottom: 22px; border-bottom: 1px solid var(--border); }
+    .tabs button { background: none; border-radius: 0; border-bottom: 2px solid transparent; padding: 10px 4px 13px; color: var(--muted); }
+    .tabs button:hover { color: var(--text); }
+    .tabs button[aria-selected="true"] { border-color: var(--accent); color: var(--accent); }
     /* Usage by model across the catalog. */
-    .table-scroll { overflow-x: auto; margin: 14px -22px -22px; }
+    .table-scroll { overflow-x: auto; margin: 14px -22px 0; }
     table { border-collapse: collapse; width: 100%; white-space: nowrap; }
     th { font-size: 10px; color: #7e8a97; font-weight: 400; text-align: left; padding: 11px 22px; background: #171a1d; border-top: 1px solid var(--border); border-bottom: 1px solid var(--border); }
     td { padding: 11px 22px; border-bottom: 1px solid #292e33; color: #c2cbd5; font-size: 12px; }
@@ -67,7 +71,7 @@
     .numeric { text-align: right; font-variant-numeric: tabular-nums; font-family: ui-monospace,SFMono-Regular,Consolas,monospace; }
     .tag { display: inline-block; margin-left: 8px; padding: 1px 6px; border-radius: 3px; font-size: 10px; background: #1f3a2f; color: var(--green); }
     .tag.loading { background: #1d2a40; color: var(--blue); }
-    .note { font-size: 11px; color: #6f7d8a; margin: 18px 0 0; }
+    .note { overflow-wrap: anywhere; font-size: 11px; color: #6f7d8a; margin: 18px 0 0; }
     @media (max-width: 760px) { header { height: 65px; padding: 0 20px; } main { padding: 32px 16px; } h1 { font-size: 28px; } }
   </style>
 </head>
@@ -78,32 +82,38 @@
     <h1 id="title">No model loaded<span>.</span></h1>
     <p id="lead">Requests that name a model load it on demand. Pick one to load it now; the engine dashboard opens when it is ready.</p>
 
-    <section class="card" id="load-card" hidden aria-labelledby="load-title">
-      <h2 id="load-title">Load progress</h2>
-      <ol class="steps" id="steps"></ol>
-      <div class="bar" id="bar" role="progressbar" aria-label="Load progress" aria-valuemin="0" aria-valuemax="100"><b></b></div>
-      <dl class="facts">
-        <div><dt>PHASE</dt><dd id="phase">—</dd></div>
-        <div><dt>WEIGHTS READ</dt><dd id="bytes">—</dd></div>
-        <div><dt>ELAPSED</dt><dd id="elapsed">—</dd></div>
-        <div><dt>LAST LOAD</dt><dd id="expected">—</dd></div>
-      </dl>
-      <p class="waiting" id="waiting" hidden></p>
-      <p class="failure" id="failure" role="alert" hidden></p>
-    </section>
+    <div class="tabs" role="tablist" aria-label="Model server">
+      <button id="status-tab" role="tab" aria-controls="status-panel" aria-selected="true">Load status</button>
+      <button id="models-tab" role="tab" aria-controls="models-panel" aria-selected="false" tabindex="-1">Models</button>
+    </div>
+    <div id="status-panel" role="tabpanel" aria-labelledby="status-tab" tabindex="0">
+      <section class="card" id="load-card" hidden aria-labelledby="load-title">
+        <h2 id="load-title">Load progress</h2>
+        <ol class="steps" id="steps"></ol>
+        <div class="bar" id="bar" role="progressbar" aria-label="Load progress" aria-valuemin="0" aria-valuemax="100"><b></b></div>
+        <dl class="facts">
+          <div><dt>PHASE</dt><dd id="phase">—</dd></div>
+          <div><dt>WEIGHTS READ</dt><dd id="bytes">—</dd></div>
+          <div><dt>ELAPSED</dt><dd id="elapsed">—</dd></div>
+          <div><dt>LAST LOAD</dt><dd id="expected">—</dd></div>
+        </dl>
+        <p class="waiting" id="waiting" hidden></p>
+        <p class="failure" id="failure" role="alert" hidden></p>
+      </section>
 
-    <section class="card" aria-label="Load a model">
-      <label for="model">Model</label>
-      <div class="row">
-        <select id="model"></select>
-        <button id="load" type="button">Load</button>
-      </div>
-      <div class="status" id="status" role="status" aria-live="polite"></div>
-    </section>
+      <section class="card" aria-label="Load a model">
+        <label for="model">Model</label>
+        <div class="row">
+          <select id="model"></select>
+          <button id="load" type="button">Load</button>
+        </div>
+        <div class="status" id="status" role="status" aria-live="polite"></div>
+      </section>
+    </div>
 
-    <section class="card" aria-labelledby="usage-title">
+    <section class="card" id="models-panel" role="tabpanel" aria-labelledby="models-tab" tabindex="0" hidden>
       <h2 id="usage-title">Usage by model</h2>
-      <p style="margin:0;font-size:12px">Every catalog model, by the name requests used. Input includes cached tokens; busy time is prefill plus generation.</p>
+      <p style="margin:0;font-size:12px">Every catalog model, by the name requests used. Input includes cached tokens. Busy time sums recorded prefill and generation times. Older requests may have incomplete timing.</p>
       <div class="table-scroll"><table>
         <thead><tr><th>Model</th><th class="numeric">Requests</th><th class="numeric">Input tokens</th><th class="numeric">Cached</th><th class="numeric">Output tokens</th><th class="numeric">Busy</th><th class="numeric">Errors</th><th>Last used</th></tr></thead>
         <tbody id="usage"><tr><td colspan="8">Loading…</td></tr></tbody>
@@ -230,6 +240,33 @@
       td.textContent = text;
       return td;
     }
+    const tabs = [$('status-tab'), $('models-tab')];
+    function readTab() {
+      const current = location.hash === '#models' ? tabs[1] : tabs[0];
+      for (const tab of tabs) {
+        tab.setAttribute('aria-selected', tab === current);
+        tab.tabIndex = tab === current ? 0 : -1;
+        $(tab.getAttribute('aria-controls')).hidden = tab !== current;
+      }
+      clearTimeout(usageTimer);
+      if (current === tabs[1]) refreshUsage();
+    }
+    for (const tab of tabs) {
+      tab.addEventListener('click', () => {
+        if (tab.tabIndex === 0) return;
+        history.pushState(null, '', tab === tabs[1] ? '#models' : '#status');
+        readTab();
+      });
+      tab.addEventListener('keydown', event => {
+        const other = 1 - tabs.indexOf(tab);
+        const next = { ArrowLeft: other, ArrowRight: other, Home: 0, End: 1 }[event.key];
+        if (next === undefined) return;
+        event.preventDefault();
+        tabs[next].click();
+        tabs[next].focus();
+      });
+    }
+    window.addEventListener('hashchange', readTab);
     async function refreshUsage() {
       clearTimeout(usageTimer);
       try {
@@ -246,9 +283,13 @@
         const before = usage.entries.filter(e => e.before_by_model?.requests);
         const note = $('usage-note');
         note.hidden = !before.length;
-        note.textContent = before.length ? 'Recorded before usage was kept by name (not in the table): ' + before.map(e => e.names.join(' / ') + ' ' + integer.format(e.before_by_model.requests) + ' requests, ' + compact(e.before_by_model.generated_tokens || 0) + ' output tokens').join('; ') + '.' : '';
-      } catch (e) { /* the health poll reports the connection */ }
-      usageTimer = setTimeout(refreshUsage, 10000);
+        note.textContent = before.length ? 'Unassigned usage by catalog entry (entries can share a statistics directory) · ' + before.map(e => e.names.join(' / ') + ' ' + integer.format(e.before_by_model.requests) + ' requests, ' + compact(e.before_by_model.generated_tokens || 0) + ' output tokens').join('; ') + '.' : '';
+      } catch (e) {
+        $('usage-note').hidden = false;
+        $('usage-note').textContent = 'Could not refresh model usage. Retrying…';
+      }
+      clearTimeout(usageTimer);
+      if (!$('models-panel').hidden) usageTimer = setTimeout(refreshUsage, 10000);
     }
     button.addEventListener('click', async () => {
       button.disabled = true;
@@ -269,7 +310,7 @@
       refresh();
     });
     refresh();
-    refreshUsage();
+    readTab();
   </script>
 </body>
 </html>

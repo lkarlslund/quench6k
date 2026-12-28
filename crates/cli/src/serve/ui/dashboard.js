@@ -3,6 +3,9 @@
 document.addEventListener('alpine:init', () => {
   Alpine.data('dashboard', () => {
     const charts = {};
+    const tabs = ['live', 'history', 'models', 'memory'];
+    const currentTab = () => tabs.find(name => location.hash === '#' + name) || 'live';
+    const tabRanges = { live: 900, history: 86400, models: 60, memory: 60 };
     let samples = [];
     let timer = null;
     let resizeObserver = null;
@@ -18,21 +21,47 @@ document.addEventListener('alpine:init', () => {
     let chartGroup = null;
     let healthTimer = null;
     let usageTimer = null;
+    let usageInFlight = false;
     const sum = values => (values || []).reduce((a, b) => a + b, 0);
     const formatter = new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 });
     return {
-      server: {}, totals: {}, periodTotals: {}, slots: [], queued: 0, paused: false, error: '',
-      lastUpdated: 0, range: 900, zoomed: false, outputRate: 0, prefillRate: 0, hasTraffic: false,
+      tabs, tab: currentTab(), range: tabRanges[currentTab()], visibleRange: '', rangeReady: false, usageError: '',
+      server: {}, session: {}, totals: {}, periodTotals: {}, slots: [], queued: 0, paused: false, error: '',
+      lastUpdated: 0, zoomed: false, outputRate: 0, prefillRate: 0, hasTraffic: false,
       models: [], loadedModel: '', pick: '', switching: false, switchError: '', switchNotice: '', modelUsage: [],
       memory: null, freeing: false, freeStatus: '', freeError: '', showLimits: false, limitGib: '', limitMinutes: '', limitsEdited: false, savingLimits: false, limitsStatus: '',
       hiddenSlots: [], colors: ['#ff966b', '#79adff', '#65d5ab', '#c3a1ff', '#ffc579', '#6ed8de', '#ef9bc1', '#b6d887'],
       ranges: [{ label: '5m', seconds: 300 }, { label: '15m', seconds: 900 }, { label: '1h', seconds: 3600 }, { label: '1d', seconds: 86400 }, { label: '7d', seconds: 604800 }, { label: '31d', seconds: 2678400 }],
+      get showCharts() { return this.tab === 'live' || this.tab === 'history'; },
+      get rangeOptions() {
+        const limit = this.tab === 'history' ? this.server.history_seconds || Infinity : 3600;
+        return this.ranges.filter(o => o.seconds <= limit);
+      },
+      selectTab(name) {
+        if (name === this.tab) return;
+        history.pushState(null, '', '#' + name);
+        this.readTab();
+      },
+      navigateTabs(event) {
+        const i = tabs.indexOf(this.tab);
+        const next = { ArrowRight: i + 1, ArrowLeft: i - 1, Home: 0, End: tabs.length - 1 }[event.key];
+        if (next === undefined) return;
+        event.preventDefault();
+        this.selectTab(tabs[(next + tabs.length) % tabs.length]);
+        document.getElementById('tab-' + this.tab).focus();
+      },
+      readTab() {
+        this.tab = currentTab();
+        this.setRange(tabRanges[this.tab]);
+        this.$nextTick(() => this.initCharts());
+        if (this.models.length) this.fetchUsage();
+      },
       get chartSlots() {
         const count = Math.max(this.slots.length, ...samples.map(s => Math.max(s.output_tps.length, s.prefill_tps.length)));
         return Array.from({ length: count }, (_, id) => ({ id }));
       },
       slotColor(id) { return this.colors[id] || 'hsl(' + ((id * 137.508) % 360) + ',65%,68%)'; },
-      get historyLabel() { return this.range <= 3600 ? '1 s live · 1 min archived samples' : (this.server.sample_interval_ms / 60000) + ' min averages · peak concurrency'; },
+      get historyLabel() { return !this.rangeReady ? '' : this.range <= 3600 ? '1 s live · 1 min archived samples' : (this.server.sample_interval_ms / 60000) + ' min averages · peak concurrency'; },
       get connectionLabel() { return this.paused ? 'Paused' : this.error ? 'Reconnecting' : this.lastUpdated ? 'Connected' : 'Connecting'; },
       get active() { return this.slots.filter(s => s.phase === 'prefill' || s.phase === 'decode').length; },
       get availableSlots() { return this.slots.filter(s => s.phase !== 'unavailable').length; },
@@ -125,7 +154,7 @@ document.addEventListener('alpine:init', () => {
         }
         this.savingLimits = false;
       },
-      get cacheRate() { return this.totals.prompt_tokens ? (100 * (this.totals.cached_tokens || 0) / this.totals.prompt_tokens).toFixed(1) : '0.0'; },
+      get cacheRate() { return this.session.prompt_tokens ? (100 * (this.session.cached_tokens || 0) / this.session.prompt_tokens).toFixed(1) : '0.0'; },
       get uptime() {
         if (!this.server.started_at || !this.lastUpdated) return '—';
         const seconds = Math.max(0, Math.floor((this.lastUpdated - this.server.started_at) / 1000));
@@ -153,17 +182,26 @@ document.addEventListener('alpine:init', () => {
       init() {
         this.$nextTick(() => {
           if (disposed) return;
+          this.initCharts();
+          this.poll();
+          this.detectModels();
+        });
+      },
+      // ECharts measures the containers on creation. A direct link can open a non-chart tab.
+      initCharts() {
+        if (disposed || !this.showCharts) return;
+        if (!charts.output) {
           charts.output = echarts.init(this.$refs.outputChart, null, { renderer: 'canvas' });
           charts.prefill = echarts.init(this.$refs.prefillChart, null, { renderer: 'canvas' });
           charts.activity = echarts.init(this.$refs.activityChart, null, { renderer: 'canvas' });
           chartGroup = echarts.connect(Object.values(charts));
           Object.values(charts).forEach(chart => chart.on('datazoom', () => this.captureZoom(chart)));
-          resizeObserver = new ResizeObserver(() => Object.values(charts).forEach(chart => chart.resize()));
-          [this.$refs.outputChart, this.$refs.prefillChart, this.$refs.activityChart].forEach(el => resizeObserver.observe(el));
-          this.render();
-          this.poll();
-          this.detectModels();
-        });
+          resizeObserver = new ResizeObserver(() => {
+            if (this.showCharts) Object.values(charts).forEach(chart => chart.resize());
+          });
+          Object.values(charts).forEach(chart => resizeObserver.observe(chart.getDom()));
+        }
+        this.render();
       },
       /* Under serve-models, /health lists the catalog: offer loading another model or unloading this one,
          and follow it: once this model is no longer the one served (unloaded, or another one loading),
@@ -189,12 +227,17 @@ document.addEventListener('alpine:init', () => {
       /* Usage of every catalog model by name (serve-models); a single server's comes with /stats. */
       async fetchUsage() {
         clearTimeout(usageTimer);
-        if (disposed) return;
+        if (disposed || usageInFlight || this.tab !== 'models') return;
+        usageInFlight = true;
         try {
-          const usage = await (await fetch('/usage', { cache: 'no-store' })).json();
+          const response = await fetch('/usage', { cache: 'no-store' });
+          if (!response.ok) throw new Error('HTTP ' + response.status);
+          const usage = await response.json();
           this.modelUsage = usage.models || [];
-        } catch (e) { /* kept until the next poll */ }
-        usageTimer = setTimeout(() => this.fetchUsage(), 10000);
+          this.usageError = usage.entries?.some(e => e.error) ? 'Some models have no statistics available.' : '';
+        } catch (e) { this.usageError = 'Could not refresh model usage. Retrying…'; }
+        usageInFlight = false;
+        if (!disposed && this.tab === 'models') usageTimer = setTimeout(() => this.fetchUsage(), 10000);
       },
       async switchModel(path, body) {
         this.switching = true;
@@ -203,7 +246,7 @@ document.addEventListener('alpine:init', () => {
         controller?.abort();
         try {
           const response = await fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body || {}) });
-          if (response.ok) { location.href = '/'; return; }
+          if (response.ok) { history.replaceState(null, '', '/'); location.reload(); return; }
           const data = await response.json().catch(() => ({}));
           this.switchError = data.error?.message || 'HTTP ' + response.status;
         } catch (e) {
@@ -224,7 +267,17 @@ document.addEventListener('alpine:init', () => {
         if (chartGroup) echarts.disconnect(chartGroup);
         Object.values(charts).forEach(chart => chart.dispose());
       },
-      setRange(seconds) { this.range = seconds; samples = []; since = 0; this.followLive(); this.retry(); },
+      setRange(seconds) {
+        tabRanges[this.tab] = this.range = seconds;
+        samples = [];
+        since = 0;
+        this.paused = false;
+        this.rangeReady = false;
+        this.followLive();
+        // An old history scan must neither overwrite this tab nor delay it until the next poll.
+        if (inFlight) controller.abort('range changed');
+        else this.retry();
+      },
       followLive() {
         zoomWindow = null;
         inspectionDomain = null;
@@ -236,9 +289,7 @@ document.addEventListener('alpine:init', () => {
         const option = chart.getOption();
         const zoom = option.dataZoom[0];
         if (zoom.start <= 0.001 && zoom.end >= 99.999) {
-          zoomWindow = null;
-          inspectionDomain = null;
-          this.zoomed = false;
+          this.followLive();
           return;
         }
         const [min, max] = renderDomain;
@@ -274,7 +325,7 @@ document.addEventListener('alpine:init', () => {
           const response = await fetch('/stats?range=' + requestedRange + (since && requestedRange <= 3600 ? '&since=' + since : ''), { cache: 'no-store', signal: controller.signal });
           if (!response.ok) throw new Error('Server returned HTTP ' + response.status + '.');
           const data = await response.json();
-          if (disposed || this.paused || requestedRange !== this.range) return;
+          if (disposed || controller.signal.aborted || this.paused || requestedRange !== this.range) return;
           if (serverStart !== null && serverStart !== data.server.started_at) {
             // Incremental requests after a restart can contain only the latest samples. Re-bootstrap.
             samples = [];
@@ -287,10 +338,15 @@ document.addEventListener('alpine:init', () => {
           serverStart = data.server.started_at;
           this.server = data.server;
           this.totals = data.totals;
+          this.session = data.session_totals;
+          if (this.range > this.server.history_seconds) {
+            tabRanges[this.tab] = this.range = this.rangeOptions.at(-1).seconds;
+          }
           if (!this.models.length) this.modelUsage = Object.entries(data.usage_by_model || {}).map(([name, t]) => ({ name, ...t }));
           this.slots = data.current.slots;
           this.queued = data.current.queued;
           this.lastUpdated = data.current.timestamp;
+          this.rangeReady = true;
           this.error = '';
           const cutoff = this.lastUpdated - this.range * 1000;
           if (this.range > 3600) samples = [];
@@ -301,20 +357,22 @@ document.addEventListener('alpine:init', () => {
           // Hard bound even if the host clock moves backwards.
           samples = samples.slice(-6000);
           since = restarted ? 0 : samples.length ? samples[samples.length - 1].timestamp : 0;
-          this.fetchMemory();
+          if (this.tab === 'memory' || this.tab === 'live') this.fetchMemory();
           this.outputRate = sum(this.slots.map(s => s.output_tps));
           this.prefillRate = sum(this.slots.map(s => s.prefill_tps));
           this.render();
         } catch (error) {
-          if (!disposed) this.error = error.name === 'AbortError' ? 'Refresh timed out. Retrying automatically.' : error.message;
+          if (!disposed && controller.signal.reason !== 'range changed') this.error = error.name === 'AbortError' ? 'Refresh timed out. Retrying automatically.' : error.message;
         } finally {
           clearTimeout(timeout);
+          const changed = controller.signal.reason === 'range changed';
           controller = null;
           inFlight = false;
-          if (!disposed) timer = setTimeout(() => this.poll(), this.range > 3600 ? 30000 : 2000);
+          if (!disposed) timer = setTimeout(() => this.poll(), changed ? 0 : this.range > 3600 ? 30000 : 2000);
         }
       },
       render() {
+        if (!this.showCharts) return;
         const liveEnd = this.lastUpdated || Date.now();
         const windowStart = liveEnd - this.range * 1000;
         const liveStart = samples.length ? Math.min(liveEnd - 60000, Math.max(windowStart, samples[0].timestamp)) : windowStart;
@@ -327,6 +385,10 @@ document.addEventListener('alpine:init', () => {
           for (const [key, value] of Object.entries(s.totals || {})) totals[key] = (totals[key] || 0) + value;
         }
         this.periodTotals = totals;
+        if (this.tab === 'history') {
+          const date = t => new Date(t).toLocaleString([], { dateStyle: 'short', timeStyle: 'short' });
+          this.visibleRange = date(countStart) + ' – ' + date(countEnd);
+        }
         const plotSamples = [];
         for (const sample of visible) {
           const previous = plotSamples[plotSamples.length - 1];

@@ -12,7 +12,7 @@
   <script defer src="/assets/dashboard.js"></script>
   <script defer src="/assets/alpine.min.js"></script>
 </head>
-<body x-data="dashboard">
+<body x-data="dashboard" @hashchange.window="readTab()">
   <header class="topbar">
     <a class="brand" href="/" aria-label="quench6k dashboard">
       <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>
@@ -30,76 +30,98 @@
   <main>
     <section class="heading" aria-labelledby="page-title">
       <div><p class="eyebrow">INFERENCE / TELEMETRY</p><h1 id="page-title">Engine overview<span class="heading-dot">.</span></h1>
-        <p class="model-name" x-text="server.name || 'Connecting to the engine…'"></p>
-        <div class="model-switch" x-show="models.length" x-cloak><select x-model="pick" :disabled="switching" aria-label="Model to load"><template x-for="m in models" :key="m"><option :value="m" x-text="m" :selected="m === pick"></option></template></select><button class="button" @click="loadModel()" :disabled="switching || pick === loadedModel">Load</button><button class="button" @click="unloadModel()" :disabled="switching">Unload</button><span class="switch-status" :class="{ 'error-text': switchError }" role="status" x-text="switchError || (switching ? 'Stopping ' + loadedModel + '…' : switchNotice)"></span></div></div>
+        <p class="model-name" x-text="server.name || 'Connecting to the engine…'"></p></div>
       <div class="server-meta"><span class="tag" x-text="server.kv_format ? server.kv_format + ' KV' : '—'"></span><span class="tag" x-text="server.context ? compact(server.context) + ' context' : '—'"></span><span class="uptime" x-text="'Uptime ' + uptime"></span></div>
     </section>
 
-    <section class="memory" aria-labelledby="memory-title" x-show="memory" x-cloak>
-      <div class="memory-head">
-        <h2 id="memory-title">Device memory</h2>
-        <span class="memory-total" x-text="memory?.loaded ? bytes(memory.device.used) + ' of ' + bytes(memory.device.total) + ' in use' : 'Model not loaded'"></span>
-        <div class="memory-actions" x-show="memory?.loaded">
-          <button class="button" @click="freeContexts(null)" :disabled="freeing || !idleBytes" :title="memory?.freeing === 'store' ? 'Move every idle slot\'s conversation to the context store; its next turn reloads it' : 'Drop every idle slot\'s conversation; its next turn is prefilled again'">Free idle contexts</button>
-          <button class="button" @click="showLimits = !showLimits" :aria-expanded="showLimits" aria-controls="memory-limits">Limits<span class="limit-flag" x-show="limitsActive" x-text="' · on'"></span></button>
-        </div>
-      </div>
-      <div class="memory-bar" x-show="memory?.loaded" role="img" :aria-label="memorySegments.map(s => s.label + ' ' + bytes(s.bytes)).join(', ')"><template x-for="seg in memorySegments" :key="seg.key"><i :class="'seg-' + seg.key" :style="'width:' + seg.share + '%;background:' + seg.color" :title="seg.label + ': ' + bytes(seg.bytes)"></i></template></div>
-      <ul class="memory-legend" x-show="memory?.loaded"><template x-for="seg in memorySegments" :key="seg.key"><li :title="seg.help"><i :style="'background:' + seg.color"></i><span x-text="seg.label"></span><b x-text="bytes(seg.bytes)"></b></li></template></ul>
-      <p class="memory-note" x-show="memory?.loaded"><span x-text="memoryNote"></span> <span class="memory-status" :class="{ 'error-text': freeError }" role="status" x-text="freeError || freeStatus"></span></p>
-      <div class="memory-limits" id="memory-limits" x-show="showLimits && memory?.loaded" x-cloak>
-        <label>Idle contexts at most <input type="number" min="0" step="0.5" inputmode="decimal" x-model="limitGib" @input="limitsEdited = true" placeholder="no cap" aria-describedby="limits-help"> GiB</label>
-        <label>Move out after <input type="number" min="0" step="1" inputmode="decimal" x-model="limitMinutes" @input="limitsEdited = true" placeholder="never" aria-describedby="limits-help"> min idle</label>
-        <div class="limit-buttons"><button class="button" @click="saveLimits(false)" :disabled="savingLimits">Apply</button><button class="button" @click="saveLimits(true)" :disabled="savingLimits" title="Back to the limits the server was started with">Server defaults</button></div>
-        <p id="limits-help" x-text="limitsHelp"></p>
-      </div>
-    </section>
-
+    <div class="tabs" role="tablist" aria-label="Engine dashboard" @keydown="navigateTabs($event)">
+      <template x-for="name in tabs" :key="name">
+        <button type="button" role="tab" :id="'tab-' + name" aria-controls="dashboard-panel"
+          :aria-selected="tab === name" :tabindex="tab === name ? 0 : -1"
+          @click="selectTab(name)" x-text="name"></button>
+      </template>
+    </div>
+    <div class="notice" x-show="switchNotice" x-cloak role="status" x-text="switchNotice"></div>
     <div class="notice error-notice" role="alert" x-show="error" x-cloak>
       <div><strong>Telemetry unavailable</strong><span x-text="error"></span><small x-text="lastUpdated ? 'Last update ' + clock(lastUpdated) + '. Showing retained data.' : 'Waiting for the first successful update.'"></small></div>
       <button class="button" @click="retry()">Retry now</button>
     </div>
-    <div class="notice" x-show="failedSlots" x-cloak><strong>Generation error reported</strong><span>See the server logs for details. Failed generations remain counted below.</span></div>
-
-    <section class="summary" aria-label="Current statistics">
-      <article class="stat"><div class="stat-label"><span class="mini-dot output-dot"></span>Generation</div><div class="stat-value"><span x-text="number(outputRate)">—</span><small>tok/s</small></div><p><span x-text="compact(totals.generated_tokens || 0)">0</span> tokens generated</p></article>
-      <article class="stat"><div class="stat-label"><span class="mini-dot prefill-dot"></span>Prefill</div><div class="stat-value"><span x-text="number(prefillRate)">—</span><small>tok/s</small></div><p><span x-text="compact(totals.prefilled_tokens || 0)">0</span> uncached tokens processed</p></article>
-      <article class="stat"><div class="stat-label">Active requests</div><div class="stat-value"><span x-text="active">—</span><small x-text="'/ ' + availableSlots + ' slots'">slots</small></div><p><span class="queue-count" :class="{ 'has-queue': queued > 0 }" x-text="queued">0</span> waiting for admission</p></article>
-      <article class="stat"><div class="stat-label">Prefix reuse</div><div class="stat-value"><span x-text="cacheRate">—</span><small>%</small></div><p>Across completed generations</p></article>
-    </section>
-
+    <div class="notice" x-show="failedSlots" x-cloak><strong>Generation error reported</strong><span>See the server logs for details. Failed generations are included in History.</span></div>
     <div class="notice error-notice" role="alert" x-show="server.storage_error" x-cloak><strong>History persistence failed</strong><span x-text="server.storage_error"></span></div>
-    <section class="panel usage-panel" aria-labelledby="usage-title"><div class="panel-heading"><div><h2 id="usage-title">Usage</h2><p>Input includes cached tokens across completed generation attempts. Output includes in-flight tokens. Range totals use sample boundaries.</p></div></div>
-      <div class="table-scroll"><table><thead><tr><th>Period</th><th class="numeric">Requests</th><th class="numeric">Input tokens</th><th class="numeric">Cached tokens</th><th class="numeric">Output tokens</th><th class="numeric">Completed generations</th><th class="numeric">Errors</th></tr></thead><tbody>
-      <tr><td>Visible range</td><td class="numeric" x-text="integer(periodTotals.requests)"></td><td class="numeric" x-text="integer(periodTotals.prompt_tokens)"></td><td class="numeric" x-text="integer(periodTotals.cached_tokens)"></td><td class="numeric" x-text="integer(periodTotals.generated_tokens)"></td><td class="numeric" x-text="integer(periodTotals.generations)"></td><td class="numeric" x-text="integer(periodTotals.errors)"></td></tr>
-      <tr><td><span>All recorded time</span><div class="prompt-detail" x-text="server.stats_since ? 'Since ' + new Date(server.stats_since).toLocaleString() : ''"></div></td><td class="numeric" x-text="integer(totals.requests)"></td><td class="numeric" x-text="integer(totals.prompt_tokens)"></td><td class="numeric" x-text="integer(totals.cached_tokens)"></td><td class="numeric" x-text="integer(totals.generated_tokens)"></td><td class="numeric" x-text="integer(totals.generations)"></td><td class="numeric" x-text="integer(totals.errors)"></td></tr>
-      </tbody></table></div>
-      <div x-show="modelUsage.length" x-cloak><div class="panel-heading"><div><h2>By model</h2><p x-text="models.length ? 'Every catalog model, by the name requests used (all recorded time). Busy time is prefill plus generation.' : 'By the name requests used (all recorded time). Busy time is prefill plus generation.'"></p></div></div>
-      <div class="table-scroll by-model"><table><thead><tr><th>Model</th><th class="numeric">Requests</th><th class="numeric">Input tokens</th><th class="numeric">Cached tokens</th><th class="numeric">Output tokens</th><th class="numeric">Busy</th><th class="numeric">Errors</th><th>Last used</th></tr></thead><tbody>
-      <template x-for="m in modelUsage" :key="m.name"><tr><td><span x-text="m.name"></span><span class="tag model-tag" x-show="m.loaded">loaded</span></td><td class="numeric" x-text="integer(m.requests)"></td><td class="numeric" x-text="integer(m.prompt_tokens)"></td><td class="numeric" x-text="integer(m.cached_tokens)"></td><td class="numeric" x-text="integer(m.generated_tokens)"></td><td class="numeric" x-text="duration(m.busy_ms)"></td><td class="numeric" x-text="integer(m.errors)"></td><td x-text="ago(m.last_used)"></td></tr></template>
-      </tbody></table></div></div>
-    </section>
+    <div role="tabpanel" id="dashboard-panel" :aria-labelledby="'tab-' + tab" tabindex="0" x-cloak>
+      <section class="summary" x-show="tab === 'live'" aria-label="Current statistics">
+        <article class="stat"><div class="stat-label"><span class="mini-dot output-dot"></span>Generation</div><div class="stat-value"><span x-text="number(outputRate)">—</span><small>tok/s</small></div><p><span x-text="compact(session.generated_tokens || 0)">0</span> tokens this session</p></article>
+        <article class="stat"><div class="stat-label"><span class="mini-dot prefill-dot"></span>Prefill</div><div class="stat-value"><span x-text="number(prefillRate)">—</span><small>tok/s</small></div><p><span x-text="compact(session.prefilled_tokens || 0)">0</span> tokens this session</p></article>
+        <article class="stat"><div class="stat-label">Active requests</div><div class="stat-value"><span x-text="active">—</span><small x-text="'/ ' + availableSlots + ' slots'">slots</small></div><p><span class="queue-count" :class="{ 'has-queue': queued > 0 }" x-text="queued">0</span> waiting for admission</p></article>
+        <article class="stat"><div class="stat-label">Prefix reuse</div><div class="stat-value"><span x-text="cacheRate">—</span><small>%</small></div><p>This session</p></article>
+      </section>
 
-    <section class="panel throughput-panel" aria-labelledby="throughput-title">
-      <div class="panel-heading"><div><div class="section-kicker">01 / PERFORMANCE</div><h2 id="throughput-title">Throughput</h2><p>Prefill and generation share a timeline. Each color is one slot.</p></div>
-        <div class="chart-controls"><div class="segmented" role="group" aria-label="Chart time range"><template x-for="option in ranges.filter(o => !server.history_seconds || o.seconds <= server.history_seconds)" :key="option.seconds"><button :class="{ selected: range === option.seconds }" :aria-pressed="range === option.seconds" @click="setRange(option.seconds)" x-text="option.label"></button></template></div><button class="button" x-show="zoomed" x-cloak @click="followLive()">↦ Live</button><button class="button pause-button" @click="togglePause()" :aria-pressed="paused" x-text="paused ? '▶ Resume' : 'Ⅱ Pause'">Ⅱ Pause</button></div>
-      </div>
-      <div class="slot-legend" role="group" aria-label="Toggle slots in throughput charts"><template x-for="slot in chartSlots" :key="slot.id"><button :class="{ muted: hiddenSlots.includes(slot.id) }" :aria-pressed="!hiddenSlots.includes(slot.id)" @click="toggleSlot(slot.id)"><i :style="'background:' + slotColor(slot.id)"></i><span x-text="'Slot ' + (slot.id + 1)"></span></button></template><span class="legend-hint">Click a slot to hide it</span></div>
-      <div class="pane-heading"><h3><span class="mini-dot prefill-dot"></span>Prefill <small>uncached input</small></h3><span><b x-text="number(prefillRate)">0</b> tok/s</span></div>
-      <div class="chart chart-throughput" x-ref="prefillChart" role="img" aria-label="Stacked prefill throughput, linked in time to the generation chart below"></div>
-      <div class="pane-heading pane-divider"><h3><span class="mini-dot output-dot"></span>Token generation <small>output</small></h3><span><b x-text="number(outputRate)">0</b> tok/s</span></div>
-      <div class="chart-wrap"><div class="chart chart-throughput chart-with-slider" x-ref="outputChart" role="img" aria-label="Stacked generation throughput, linked in time to the prefill chart above"></div><div class="empty-chart" x-show="!hasTraffic && !error"><strong>Ready for the next request</strong><span>Live throughput appears as requests run.</span></div></div>
-      <div class="timeline-help"><span>Scroll to zoom · drag to pan · linked cursor</span><span :class="{ 'inspection-label': zoomed }" x-text="zoomed ? 'Inspecting history · Live returns to now' : 'Following live activity'"></span></div>
-    </section>
+      <section class="panel usage-panel" x-show="tab === 'history'" aria-labelledby="usage-title"><div class="panel-heading"><div><h2 id="usage-title">Usage history</h2><p>This statistics directory includes cached input and in-flight output. Zoom the charts to change the visible range.</p></div></div>
+        <div class="table-scroll"><table><thead><tr><th>Period</th><th class="numeric">Requests</th><th class="numeric">Input tokens</th><th class="numeric">Cached tokens</th><th class="numeric">Output tokens</th><th class="numeric">Completed generations</th><th class="numeric">Errors</th></tr></thead><tbody>
+        <tr x-show="!rangeReady"><td colspan="7" x-text="error ? 'Range unavailable' : 'Loading range…'"></td></tr>
+        <tr x-show="rangeReady"><td>Visible range<div class="prompt-detail" x-text="visibleRange"></div></td><td class="numeric" x-text="integer(periodTotals.requests)"></td><td class="numeric" x-text="integer(periodTotals.prompt_tokens)"></td><td class="numeric" x-text="integer(periodTotals.cached_tokens)"></td><td class="numeric" x-text="integer(periodTotals.generated_tokens)"></td><td class="numeric" x-text="integer(periodTotals.generations)"></td><td class="numeric" x-text="integer(periodTotals.errors)"></td></tr>
+        <tr><td><span>All recorded time</span><div class="prompt-detail" x-text="server.stats_since ? 'Since ' + new Date(server.stats_since).toLocaleString() : ''"></div></td><td class="numeric" x-text="integer(totals.requests)"></td><td class="numeric" x-text="integer(totals.prompt_tokens)"></td><td class="numeric" x-text="integer(totals.cached_tokens)"></td><td class="numeric" x-text="integer(totals.generated_tokens)"></td><td class="numeric" x-text="integer(totals.generations)"></td><td class="numeric" x-text="integer(totals.errors)"></td></tr>
+        </tbody></table></div>
+      </section>
 
-    <section class="panel activity-panel" aria-labelledby="requests-title"><div class="panel-heading"><div><div class="section-kicker">02 / CONCURRENCY</div><h2 id="requests-title">Request activity</h2><p>Same timeline: generating and prefilling are stacked; queued requests are dashed.</p></div><span class="unit">requests</span></div><div class="activity-legend"><span><i style="background:#65d5ab"></i>Generating</span><span><i style="background:#79adff"></i>Prefilling</span><span><i style="background:#ffc579"></i>Queued</span></div><div class="chart activity-chart" x-ref="activityChart" role="img" aria-label="Concurrent request counts, linked to the throughput timeline"></div></section>
+      <section class="panel usage-panel" x-show="tab === 'models'" aria-labelledby="models-title">
+        <div class="panel-heading"><div>
+          <h2 id="models-title">Models</h2>
+          <div class="model-switch" x-show="models.length" x-cloak><select x-model="pick" :disabled="switching" aria-label="Model to load"><template x-for="m in models" :key="m"><option :value="m" x-text="m" :selected="m === pick"></option></template></select><button class="button" @click="loadModel()" :disabled="switching || pick === loadedModel">Load</button><button class="button" @click="unloadModel()" :disabled="switching">Unload</button><span class="switch-status" :class="{ 'error-text': switchError }" role="status" x-text="switchError || (switching ? 'Stopping ' + loadedModel + '…' : '')"></span></div>
+          <p x-text="models.length ? 'Lifetime usage across the catalog, grouped by the requested name.' : 'Lifetime usage by requested model name.'"></p>
+          <p>Input includes cached tokens. Busy time sums recorded prefill and generation times. Older requests may have incomplete timing or no model name.</p>
+        </div></div>
+        <p class="table-note" role="status" x-show="usageError || !modelUsage.length" x-text="usageError || (lastUpdated ? 'No model usage recorded.' : 'Loading usage…')"></p>
+        <div class="table-scroll by-model" x-show="modelUsage.length"><table><thead><tr><th>Model</th><th class="numeric">Requests</th><th class="numeric">Input tokens</th><th class="numeric">Cached tokens</th><th class="numeric">Output tokens</th><th class="numeric">Busy</th><th class="numeric">Errors</th><th>Last used</th></tr></thead><tbody>
+        <template x-for="m in modelUsage" :key="m.name"><tr><td><span x-text="m.name"></span><span class="tag model-tag" x-show="m.loaded">loaded</span></td><td class="numeric" x-text="integer(m.requests)"></td><td class="numeric" x-text="integer(m.prompt_tokens)"></td><td class="numeric" x-text="integer(m.cached_tokens)"></td><td class="numeric" x-text="integer(m.generated_tokens)"></td><td class="numeric" x-text="duration(m.busy_ms)"></td><td class="numeric" x-text="integer(m.errors)"></td><td x-text="ago(m.last_used)"></td></tr></template>
+        </tbody></table></div>
+      </section>
 
-    <section class="panel slots-panel" aria-labelledby="slots-title"><div class="panel-heading"><div><div class="section-kicker">03 / SLOTS</div><h2 id="slots-title">Slot activity</h2></div><span class="unit" x-text="server.kv_memory_available === false ? 'KV memory unavailable for this model' : bytes(totalKv) + ' KV mapped'"></span></div>
-      <div class="table-scroll"><table><thead><tr><th>Slot</th><th>Status</th><th class="numeric">Output <span>tok/s</span></th><th class="numeric">Prefill <span>tok/s</span></th><th class="numeric">Prompt tokens</th><th class="numeric">Generated</th><th class="numeric">KV memory</th><th><span class="visually-hidden">Actions</span></th></tr></thead><tbody><template x-for="slot in slots" :key="slot.id"><tr><td><span class="slot-name"><i :style="'background:' + slotColor(slot.id)"></i><span x-text="String(slot.id + 1).padStart(2, '0')"></span></span></td><td><span class="phase" :class="'phase-' + slot.phase"><i></i><span x-text="phaseName(slot.phase)"></span></span></td><td class="numeric" x-text="number(slot.output_tps)"></td><td class="numeric" x-text="number(slot.prefill_tps)"></td><td class="numeric"><span x-text="integer(slot.prompt_tokens)"></span><div class="prompt-detail" x-show="slot.prompt_tokens"><span x-text="slot.phase === 'prefill' ? Math.floor(100 * slot.prefilled_tokens / slot.prompt_tokens) + '% ready' : Math.round(100 * slot.cached_tokens / slot.prompt_tokens) + '% reused'"></span></div></td><td class="numeric" x-text="integer(slot.generated_tokens)"></td><td class="numeric kv-cell"><span x-text="server.kv_memory_available === false ? '—' : bytes(slot.kv_bytes)"></span><span class="kv-track" x-show="server.kv_memory_available !== false"><i :style="'width:' + (totalKv ? slot.kv_bytes / totalKv * 100 : 0) + '%;background:' + slotColor(slot.id)"></i></span><div class="prompt-detail" x-show="snapshotBytes(slot.id)" x-text="'+ ' + bytes(snapshotBytes(slot.id)) + ' snapshots'"></div></td><td class="slot-action"><button class="button small-button" x-show="slotFreeable(slot.id)" @click="freeContexts(slot.id)" :disabled="freeing" :title="memory?.freeing === 'store' ? 'Move this conversation to the context store; its next turn reloads it' : 'Drop this conversation; its next turn is prefilled again'" x-text="memory?.freeing === 'store' ? 'Move out' : 'Drop'"></button></td></tr></template></tbody></table></div>
-      <p class="table-note">Prompt and generated counts show the current request, or the last request while idle. KV memory includes retained contexts<span x-show="memory?.freeing === 'drop'"> (for this model, the slot's whole sequence state)</span>.</p>
-    </section>
+      <section class="panel throughput-panel" x-show="showCharts" aria-labelledby="throughput-title">
+        <div class="panel-heading"><div><div class="section-kicker">01 / PERFORMANCE</div><h2 id="throughput-title">Throughput</h2><p>Prefill and generation share a timeline. Each color is one slot.</p></div>
+          <div class="chart-controls"><div class="segmented" role="group" aria-label="Chart time range"><template x-for="option in rangeOptions" :key="option.seconds"><button :class="{ selected: range === option.seconds }" :aria-pressed="range === option.seconds" @click="setRange(option.seconds)" x-text="option.label"></button></template></div><button class="button" x-show="zoomed" x-cloak @click="followLive()">Reset zoom</button><button class="button pause-button" :disabled="!rangeReady" @click="togglePause()" :aria-pressed="paused" x-text="paused ? '▶ Resume' : 'Ⅱ Pause'">Ⅱ Pause</button></div>
+        </div>
+        <div class="slot-legend" role="group" aria-label="Toggle slots in throughput charts"><template x-for="slot in chartSlots" :key="slot.id"><button :class="{ muted: hiddenSlots.includes(slot.id) }" :aria-pressed="!hiddenSlots.includes(slot.id)" @click="toggleSlot(slot.id)"><i :style="'background:' + slotColor(slot.id)"></i><span x-text="'Slot ' + (slot.id + 1)"></span></button></template><span class="legend-hint">Click a slot to hide it</span></div>
+        <div class="pane-heading"><h3><span class="mini-dot prefill-dot"></span>Prefill <small>uncached input</small></h3><span x-show="tab === 'live'"><b x-text="number(prefillRate)">0</b> tok/s</span></div>
+        <div class="chart chart-throughput" x-ref="prefillChart" role="img" aria-label="Stacked prefill throughput, linked in time to the generation chart below"></div>
+        <div class="pane-heading pane-divider"><h3><span class="mini-dot output-dot"></span>Token generation <small>output</small></h3><span x-show="tab === 'live'"><b x-text="number(outputRate)">0</b> tok/s</span></div>
+        <div class="chart-wrap"><div class="chart chart-throughput chart-with-slider" x-ref="outputChart" role="img" aria-label="Stacked generation throughput, linked in time to the prefill chart above"></div><div class="empty-chart" x-show="!hasTraffic && !error"><strong x-text="rangeReady ? 'No throughput in this range' : 'Loading chart…'"></strong></div></div>
+        <div class="timeline-help"><span>Scroll to zoom · drag to pan · linked cursor</span><span :class="{ 'inspection-label': zoomed }" x-text="zoomed ? 'Inspecting selection' : paused ? 'Paused' : tab === 'history' ? historyLabel : 'Following live activity'"></span></div>
+      </section>
 
-    <footer><div><span class="footer-dot"></span><span x-text="integer(totals.generations || 0) + ' completed generations'"></span><span class="footer-divider">/</span><span :class="{ 'error-text': totals.errors > 0 }" x-text="integer(totals.errors || 0) + ' failed'"></span></div><div><span x-text="paused ? 'Display paused · server history continues' : historyLabel"></span><span class="footer-divider">/</span><span x-text="lastUpdated ? 'Updated ' + clock(lastUpdated) : 'Connecting…'"></span></div></footer>
+      <section class="panel activity-panel" x-show="showCharts" aria-labelledby="requests-title"><div class="panel-heading"><div><div class="section-kicker">02 / CONCURRENCY</div><h2 id="requests-title">Request activity</h2><p>Generating and prefilling are stacked. The dashed line shows queued requests.</p></div><span class="unit">requests</span></div><div class="activity-legend"><span><i style="background:#65d5ab"></i>Generating</span><span><i style="background:#79adff"></i>Prefilling</span><span><i style="background:#ffc579"></i>Queued</span></div><div class="chart activity-chart" x-ref="activityChart" role="img" aria-label="Concurrent request counts, linked to the throughput timeline"></div></section>
+
+      <p class="notice" x-show="tab === 'memory' && !memory">Device memory data is unavailable.</p>
+      <section class="memory" aria-labelledby="memory-title" x-show="tab === 'memory' && memory" x-cloak>
+        <div class="memory-head">
+          <h2 id="memory-title">Device memory</h2>
+          <span class="memory-total" x-text="memory?.loaded ? bytes(memory.device.used) + ' of ' + bytes(memory.device.total) + ' in use' : 'Model not loaded'"></span>
+          <div class="memory-actions" x-show="memory?.loaded">
+            <button class="button" @click="freeContexts(null)" :disabled="freeing || !idleBytes" :title="memory?.freeing === 'store' ? 'Move every idle slot\'s conversation to the context store; its next turn reloads it' : 'Drop every idle slot\'s conversation; its next turn is prefilled again'">Free idle contexts</button>
+            <button class="button" @click="showLimits = !showLimits" :aria-expanded="showLimits" aria-controls="memory-limits">Limits<span class="limit-flag" x-show="limitsActive" x-text="' · on'"></span></button>
+          </div>
+        </div>
+        <div class="memory-bar" x-show="memory?.loaded" role="img" :aria-label="memorySegments.map(s => s.label + ' ' + bytes(s.bytes)).join(', ')"><template x-for="seg in memorySegments" :key="seg.key"><i :class="'seg-' + seg.key" :style="'width:' + seg.share + '%;background:' + seg.color" :title="seg.label + ': ' + bytes(seg.bytes)"></i></template></div>
+        <ul class="memory-legend" x-show="memory?.loaded"><template x-for="seg in memorySegments" :key="seg.key"><li :title="seg.help"><i :style="'background:' + seg.color"></i><span x-text="seg.label"></span><b x-text="bytes(seg.bytes)"></b></li></template></ul>
+        <p class="memory-note" x-show="memory?.loaded"><span x-text="memoryNote"></span> <span class="memory-status" :class="{ 'error-text': freeError }" role="status" x-text="freeError || freeStatus"></span></p>
+        <div class="memory-limits" id="memory-limits" x-show="showLimits && memory?.loaded" x-cloak>
+          <label>Idle contexts at most <input type="number" min="0" step="0.5" inputmode="decimal" x-model="limitGib" @input="limitsEdited = true" placeholder="no cap" aria-describedby="limits-help"> GiB</label>
+          <label>Move out after <input type="number" min="0" step="1" inputmode="decimal" x-model="limitMinutes" @input="limitsEdited = true" placeholder="never" aria-describedby="limits-help"> min idle</label>
+          <div class="limit-buttons"><button class="button" @click="saveLimits(false)" :disabled="savingLimits">Apply</button><button class="button" @click="saveLimits(true)" :disabled="savingLimits" title="Back to the limits the server was started with">Server defaults</button></div>
+          <p id="limits-help" x-text="limitsHelp"></p>
+        </div>
+      </section>
+
+      <section class="panel slots-panel" x-show="tab === 'live' || tab === 'memory'" aria-labelledby="slots-title"><div class="panel-heading"><div><div class="section-kicker" x-show="tab === 'live'">03 / SLOTS</div><h2 id="slots-title">Slot activity</h2></div><span class="unit" x-text="server.kv_memory_available === false ? 'KV memory unavailable for this model' : bytes(totalKv) + ' KV mapped'"></span></div>
+        <div class="table-scroll"><table><thead><tr><th>Slot</th><th>Status</th><th class="numeric">Output <span>tok/s</span></th><th class="numeric">Prefill <span>tok/s</span></th><th class="numeric">Prompt tokens</th><th class="numeric">Generated</th><th class="numeric">KV memory</th><th x-show="tab === 'memory'"><span class="visually-hidden">Actions</span></th></tr></thead><tbody><template x-for="slot in slots" :key="slot.id"><tr><td><span class="slot-name"><i :style="'background:' + slotColor(slot.id)"></i><span x-text="String(slot.id + 1).padStart(2, '0')"></span></span></td><td><span class="phase" :class="'phase-' + slot.phase"><i></i><span x-text="phaseName(slot.phase)"></span></span></td><td class="numeric" x-text="number(slot.output_tps)"></td><td class="numeric" x-text="number(slot.prefill_tps)"></td><td class="numeric"><span x-text="integer(slot.prompt_tokens)"></span><div class="prompt-detail" x-show="slot.prompt_tokens"><span x-text="slot.phase === 'prefill' ? Math.floor(100 * slot.prefilled_tokens / slot.prompt_tokens) + '% ready' : Math.round(100 * slot.cached_tokens / slot.prompt_tokens) + '% reused'"></span></div></td><td class="numeric" x-text="integer(slot.generated_tokens)"></td><td class="numeric kv-cell"><span x-text="server.kv_memory_available === false ? '—' : bytes(slot.kv_bytes)"></span><span class="kv-track" x-show="server.kv_memory_available !== false"><i :style="'width:' + (totalKv ? slot.kv_bytes / totalKv * 100 : 0) + '%;background:' + slotColor(slot.id)"></i></span><div class="prompt-detail" x-show="snapshotBytes(slot.id)" x-text="'+ ' + bytes(snapshotBytes(slot.id)) + ' snapshots'"></div></td><td class="slot-action" x-show="tab === 'memory'"><button class="button small-button" x-show="slotFreeable(slot.id)" @click="freeContexts(slot.id)" :disabled="freeing" :title="memory?.freeing === 'store' ? 'Move this conversation to the context store; its next turn reloads it' : 'Drop this conversation; its next turn is prefilled again'" x-text="memory?.freeing === 'store' ? 'Move out' : 'Drop'"></button></td></tr></template></tbody></table></div>
+        <p class="table-note">Prompt and generated counts show the current request, or the last request while idle. KV memory includes retained contexts<span x-show="memory?.freeing === 'drop'"> (for this model, the slot's whole sequence state)</span>.</p>
+      </section>
+    </div>
+
+    <footer>
+      <div x-show="tab === 'live'"><span class="footer-dot"></span><span x-text="integer(session.generations) + ' completed this session'"></span><span class="footer-divider">/</span><span :class="{ 'error-text': session.errors > 0 }" x-text="integer(session.errors) + ' failed'"></span></div>
+      <div><span x-show="showCharts" x-text="paused ? 'Display paused · server history continues' : historyLabel"></span><span x-show="showCharts" class="footer-divider">/</span><span x-text="lastUpdated ? 'Updated ' + clock(lastUpdated) : 'Connecting…'"></span></div>
+    </footer>
     <noscript><div class="notice">Enable JavaScript to view the dashboard. Raw statistics are available at <a href="/metrics">/metrics</a>.</div></noscript>
   </main>
 </body>

@@ -434,6 +434,7 @@ h2 {
   padding-bottom: 19px;
 }
 .table-scroll {
+  position: relative;
   overflow-x: auto;
 }
 table {
@@ -840,12 +841,11 @@ footer>div {
 }
 
 .usage-panel { margin-bottom: 18px; }
-.usage-panel .by-model { margin-top: 14px; }
 .model-tag { margin-left: 8px; padding: 2px 6px; color: var(--green); border-color: #2d5546; }
 
-/* Device memory under the heading: a stacked bar of the whole device, legend, actions, limits. */
+/* Device memory: a stacked bar of the whole device, legend, actions, limits. */
 .memory {
-  margin: -8px 0 22px;
+  margin: 0 0 22px;
   padding: 16px 20px 14px;
   border: 1px solid var(--border);
   border-radius: 7px;
@@ -1001,4 +1001,42 @@ footer>div {
     gap: 5px 14px;
     font-size: 10px;
   }
+}
+
+.tabs {
+  display: flex;
+  gap: 28px;
+  margin-bottom: 22px;
+  border-bottom: 1px solid var(--border);
+}
+.tabs button {
+  padding: 10px 4px 13px;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  background: none;
+  color: var(--muted);
+  font-size: 14px;
+  font-weight: 600;
+  text-transform: capitalize;
+}
+.tabs button:hover { color: var(--text); }
+.tabs button[aria-selected="true"] {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.usage-panel .panel-heading { padding-bottom: 16px; }
+.usage-panel .panel-heading > div { min-width: 0; }
+.by-model td:first-child {
+  min-width: 180px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+@media(max-width:760px) {
+  .tabs { gap: 0; justify-content: space-between; margin-bottom: 16px; }
+  .tabs button { font-size: 13px; }
+  .heading > div { max-width: 100%; }
+  .segmented button { padding: 7px 9px; }
+  .topbar { height: auto; min-height: 65px; padding: 14px 18px; flex-wrap: wrap; gap: 12px; }
+  .topbar-right { gap: 14px; flex-wrap: wrap; }
+  .text-link span { display: none; }
 }

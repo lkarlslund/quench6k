@@ -963,12 +963,17 @@ These models (and Muse Glimmer) run in a scheduler of their own over their engin
 
 ## HTTP API
 
-- `GET /`: embedded performance dashboard with stacked per-slot generation and uncached prefill
-  throughput, request concurrency, queue depth, prefix reuse, slot-level KV memory and the device
-  memory breakdown with its controls ([Device memory](#device-memory)). Alpine.js and
-  ECharts are vendored into the binary; the browser needs no external assets. The vertically aligned
-  prefill, generation and activity plots share their cursor and pan/zoom window. Scroll or use the
-  range slider to inspect history; Live returns to the moving view.
+- `GET /` opens the embedded dashboard. Each tab has a direct link and works with browser Back and
+  Forward. Alpine.js and ECharts are vendored into the binary.
+  - **Live** (`/#live`) shows current throughput, queue depth, slot activity and session counters.
+  - **History** (`/#history`) compares visible-range usage with lifetime totals for the statistics
+    directory. Live and History remember separate time ranges while the page is open. Their prefill,
+    generation and request charts share a cursor and zoom window. Scroll or drag the slider to inspect
+    a selection. **Reset zoom** resumes the moving view.
+  - **Models** (`/#models`) shows lifetime usage by requested name and, on a multi-model server,
+    the catalog and load controls.
+  - **Memory** (`/#memory`) shows the [device memory breakdown](#device-memory), idle limits and
+    per-slot context controls.
 - `GET /stats`: dashboard JSON with one-second live samples and durable minute history, collected
   without a browser open. `?range=SECONDS` selects up to the retention limit (default 3600).
   `?since=TIMESTAMP` filters samples newer than that Unix timestamp in milliseconds; incremental
@@ -1026,7 +1031,7 @@ These models (and Muse Glimmer) run in a scheduler of their own over their engin
 
 ### Device memory
 
-The dashboard shows below its heading what holds the device's memory, from the engine's own
+The dashboard's **Memory** tab shows what holds the device's memory, from the engine's own
 accounting, refreshed every two seconds (`GET /v1/memory`: the GPU worker's report, renewed every
 0.5 s and whenever a request starts or ends or a slot's context comes or goes). Every byte of the
 device is in one category:
@@ -1121,7 +1126,7 @@ local port, one at a time; requests (streams included) pass through to it.
   stops the loaded model. Both refuse with HTTP 409 `model_busy` while a request runs or a model loads.
   `GET /health` gives the loaded model, its `state` (`unloaded`, `loading`, `loaded` or `failed`, with
   `error`), the running requests and the catalog's `models`. The loaded model's dashboard (`/`) has a
-  model drop-down with Load and Unload buttons that use these.
+  model drop-down with Load and Unload buttons on the **Models** tab.
 - `/health` also has `load`, the backend's load: `phase` (`waiting` while the previous model's process
   stops, `starting`, then the server's own `reading weights`, `building`, `sizing context`, `opening`,
   and `ready` or `failed` with `failed_in`), `waiting` (what for), `elapsed` (seconds since it was asked
@@ -1137,7 +1142,8 @@ local port, one at a time; requests (streams included) pass through to it.
   back into the status page when the model is unloaded or another one starts loading.
 - `GET /usage`: the usage of every catalog model by name (as `usage_by_model` above, plus `loaded`), read
   from each entry's statistics directory (`--stats-dir`, or the default one), and per entry its
-  directory's `totals` and `before_by_model`. The status page and the dashboard show it as a table.
+  directory's `totals` and `before_by_model`.
+  Both the load status page and the dashboard show the table on **Models**.
 - A failed load is reported to the waiting requests and on `/health`; the next request tries again
   (`/health` keeps reporting the failure in `load` until the next load).
 
