@@ -146,8 +146,8 @@ impl<'m> SlotEngine for Engine<'m> {
             // The logits are about to be overwritten.
             c.borrow_mut().invalidate();
         }
-        // The scheduler's chunks end at multiples of CANON_CHUNK: one canonical chunk per call, or (no
-        // other request decoding) up to PREFILL_MAX tokens of whole chunks: the same bits per row.
+        // The scheduler's chunks end at multiples of CANON_CHUNK: one canonical chunk per call, or (when
+        // alone) up to PREFILL_MAX tokens of whole chunks: the same bits per row.
         let want = if last { Logits::Last } else { Logits::None };
         if std::env::var_os("QUENCH6K_NEM_LOG_PREFILL").is_some() {
             eprintln!("nemotron prefill: {} tokens at {}", tokens.len(), st.pos);

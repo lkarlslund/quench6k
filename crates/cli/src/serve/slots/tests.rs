@@ -953,6 +953,43 @@ fn unload_waits_for_running() {
     drop(acked);
 }
 
+/// A short request arriving during a long prefill takes the next turn. The two longer
+/// prompts then alternate, even without a decoder to make them yield. Use a progress callback
+/// to inject both arrivals at a known boundary, independent of host thread scheduling.
+#[test]
+fn prefill_rotates_after_admitting_new_arrivals() {
+    let srv = server(3, 512, Opts { chunk: 8, max_prefill: 64, recurrent: true, drafter: Drafter::Conf, ..Default::default() });
+    let (a, b, c) = (prompt(1, 41), prompt(2, 5), prompt(3, 27));
+    let (tx, rx) = mpsc::channel();
+    let gate = Arc::new(Mutex::new(()));
+    let hold = gate.lock().unwrap();
+    let block = gate.clone();
+    let mut p = params(10, Vec::new());
+    p.progress = Some(quench6k_engine::session::Progress(Arc::new(move |pos, _| {
+        if pos == 8 {
+            tx.send(()).unwrap();
+            drop(block.lock().unwrap());
+        }
+    })));
+    let ra = srv.send_p(a.clone(), p, true);
+    rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let rb = srv.send(b.clone(), 1, false);
+    let rc = srv.send(c.clone(), 10, true);
+    drop(hold);
+
+    for (prompt, reply, n) in [(&b, rb, 1), (&c, rc, 10), (&a, ra, 10)] {
+        assert_eq!(collect(reply), (expected(prompt, n, &[]), Ok((Finish::Length, 0))));
+    }
+    let turns: Vec<_> = srv.log().iter().filter_map(|line| line.strip_prefix("prefill ")?.parse::<usize>().ok()).collect();
+    assert_eq!(turns, [1, 2, 3, 1, 3, 1, 3, 1, 3, 1, 1]);
+    // Each prompt kept its own pre-final snapshot despite sharing the workspace.
+    for (prompt, reused) in [(a, 40), (c, 24)] {
+        let reply = srv.send(prompt.clone(), 10, true);
+        assert_eq!(collect(reply), (expected(&prompt, 10, &[]), Ok((Finish::Length, reused))));
+    }
+    srv.stop();
+}
+
 /// A prompt prefilled while another request decodes takes turns with its steps (--prefill-share).
 #[test]
 fn prefill_interleaves_with_decode() {

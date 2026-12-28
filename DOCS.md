@@ -879,8 +879,11 @@ These models (and Muse Glimmer) run in a scheduler of their own over their engin
   template header). With an adapter (Mistral 5), a slot's cached conversation serves only requests of
   its own model name (base or adapted); taken by the other, the slot starts empty. `--context` is each
   slot's capacity (prompt + completion).
-- One prompt is prefilled at a time, in the engine's chunks; while other requests decode, in slices of
-  about 4096 tokens that take turns with their steps by `--prefill-share`.
+- Prompts take turns in round-robin order, one engine chunk per turn under contention. After
+  each call the worker checks for new requests, even when no request is decoding. A newly admitted
+  prompt can start at the next boundary of a long prefill. The engine keeps its usual chunk
+  boundaries (8192 tokens by default on Nano). All prompts together share GPU time with decoding
+  according to `--prefill-share`.
 - The decoding requests step together, each with its own drafts (the checkpoint's drafter as each
   request's own draft policy decides, or prompt lookup; request field `mtp`) and sampling. A request's
   tokens never depend on which others share its steps: concurrent greedy requests give the same text
@@ -921,7 +924,7 @@ These models (and Muse Glimmer) run in a scheduler of their own over their engin
     560 MB per sequence).
   - Nemotron-H: 9 KiB per position (BF16 caches; 4.6 KiB with `--kv fp8`) plus 190 MiB of Mamba states
     per sequence and up to two snapshots of them. Prompts prefill canonically as for Inkling 2; while no
-    other request decodes, a prefill call takes up to four whole chunks (8192 tokens).
+    other request is active, a prefill call takes up to four whole chunks (8192 tokens).
   - Mistral 5: 6436 bytes per position (FP8 caches and indexer keys, the MTP layer's BF16 cache)
     plus 30 MiB of recurrent state per sequence and up to four snapshots of it: the scheduler takes one
     before a prompt's last prefill chunk and one at its end, and a sequence keeps the latest four (the
@@ -1192,10 +1195,10 @@ kernels, so greedy output stays identical: up to 6 drafts for 2 to 4 requests, 5
 for 7 and 8). Requests with plain decoding (`"mtp": false`, capture) take batched plain steps
 alongside.
 
-A new request's prompt is prefilled in slices of 4096 tokens that take turns with the running
-requests' steps, by time (`--prefill-share`): the running requests keep decoding at about half speed
-instead of pausing, and the prefill takes up to twice as long. A request alone prefills in full
-chunks.
+Qwen prompts take turns in round-robin order. The worker checks for new requests between
+prefill slices of about 8192 tokens, or 4096 while other requests decode. The combined prefill
+share of GPU time defaults to half (`--prefill-share`). Capture and DFlash requests still prefill
+their whole prompt in one turn.
 
 `--dflash DIR` (any command that decodes speculatively) drafts with the
 [DFlash 2](https://huggingface.co/incoai/Qwen3.8-Flash-Next-DFlash2) block drafter instead of the MTP

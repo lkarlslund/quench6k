@@ -4,8 +4,8 @@
 //!
 //! - A request goes to the free slot whose state holds the longest prefix of its prompt, else to the
 //!   least recently used one.
-//! - One prompt is prefilled at a time, in the engine's chunks; while other requests decode, in slices
-//!   that take turns with their steps by time (--prefill-share).
+//! - Prompts take turns at chunk boundaries. Prefill as a whole shares time with decode steps
+//!   (--prefill-share).
 //! - The decoding requests step together: one [`SlotEngine::step`] for all of them, each with its own
 //!   drafts (the engine's drafter, or prompt lookup) and sampling. Alone a request's [`DraftPolicy`]
 //!   picks its drafts; several at once, the batch's draft plan ([`StepCost::plan`]) weighs the drafts'
@@ -47,8 +47,6 @@ use serde_json::{Value, json};
 
 use super::{Exit, Job, Metrics, Msg, Work, memory};
 
-/// Prompt tokens per prefill slice while other requests decode (whole chunks, at least one).
-const PREFILL_SLICE: usize = 4096;
 /// Device memory the admission plan leaves free (snapshots, CUDA graphs, allocator slack).
 const HEADROOM: usize = 1 << 30;
 /// Positions a request's plan holds beyond its prompt and expected completion.
@@ -443,7 +441,7 @@ pub(super) trait SlotEngine {
     fn name(&self) -> &'static str;
     /// Tokens per prefill chunk.
     fn chunk(&self) -> usize;
-    /// Most tokens of a prefill call while no request decodes: consecutive whole chunks (not a
+    /// Most tokens of a prefill call while alone: consecutive whole chunks (not a
     /// sequence's first) go in one call up to this many (default: one chunk per call).
     fn max_prefill(&self) -> usize {
         self.chunk()
@@ -900,7 +898,7 @@ struct Sched<'a, E: SlotEngine> {
     reqs: Vec<Option<Req>>,
     /// When each slot last served a request (the least recently used idle slot gives way first).
     used: Vec<Instant>,
-    /// Slots whose prompts are being computed, oldest first.
+    /// Slots whose prompts are being computed, in round-robin order.
     prefilling: VecDeque<usize>,
     waiting_for_memory: bool,
     cost: StepCost,
@@ -1642,12 +1640,11 @@ impl<E: SlotEngine> Sched<'_, E> {
         }
     }
 
-    /// Computes up to `limit` prompt tokens (whole chunks, at least one) of the oldest prefilling
-    /// request; at the prompt's end, emits its first token and plans its drafts.
-    fn advance(&mut self, limit: usize) {
-        let Some(&slot) = self.prefilling.front() else {
-            return;
-        };
+    /// One engine call, including sampling and drafting if it finishes the prompt. The logits
+    /// and hidden rows in the shared workspace must be consumed before another slot runs.
+    /// Returns the slot to rotate on the next turn if this prompt still has work.
+    fn advance(&mut self, merge_chunks: bool) -> Option<usize> {
+        let slot = self.prefilling[0];
         if self.reqs[slot].as_ref().unwrap().job.tx.is_closed() {
             // The client went away; the chunks computed so far stay cached.
             self.prefilling.pop_front();
@@ -1657,15 +1654,15 @@ impl<E: SlotEngine> Sched<'_, E> {
             self.reqs[slot] = None;
             self.used[slot] = Instant::now();
             self.metrics.live[slot].end(false);
-            return;
+            return None;
         }
         let t = Instant::now();
-        let r = self.prefill_slice(slot, limit);
+        let r = self.prefill_slice(slot, merge_chunks);
         if let Some(r) = self.reqs[slot].as_mut() {
             r.prefill += t.elapsed().as_secs_f64();
         }
         match r {
-            Ok(None) => {}
+            Ok(None) => return Some(slot),
             Ok(Some(src)) => {
                 self.prefilling.pop_front();
                 if let Err(e) = self.first_token(slot, src) {
@@ -1676,60 +1673,56 @@ impl<E: SlotEngine> Sched<'_, E> {
             }
             Err(e) => self.fail(slot, &e),
         }
+        None
     }
 
     /// Some(logits of the prompt's last token) once the prompt is done.
     #[allow(clippy::type_complexity)]
-    fn prefill_slice(&mut self, slot: usize, limit: usize) -> Result<Option<<E::Sampler as SlotSampler>::Src>> {
+    fn prefill_slice(&mut self, slot: usize, merge_chunks: bool) -> Result<Option<<E::Sampler as SlotSampler>::Src>> {
         let chunk = self.e.chunk();
-        let mut computed = 0;
-        loop {
-            let r = self.reqs[slot].as_ref().unwrap();
-            let (at, len) = (r.at, r.job.ids.len());
-            if at == len {
-                // A prompt is never fully cached: rewind keeps at most all but its last token.
-                anyhow::bail!("nothing to prefill");
-            }
-            if computed >= limit {
-                return Ok(None);
-            }
-            // Chunks end at multiples of the chunk size (or the prompt's end) whatever was reused, so a
-            // prompt's prefill is the same computation however much of it was cached.
-            let mut end = ((at / chunk + 1) * chunk).min(len);
-            // Nobody decoding (no slice limit): several whole chunks in one call, ending at the same
-            // multiples of the chunk size, except a sequence's first chunk (where an engine may keep its
-            // lowest snapshot) and the chunk holding the prompt's last token (see below).
-            if limit == usize::MAX && at > 0 && at.is_multiple_of(chunk) && end == at + chunk {
-                end = at + (self.e.max_prefill() / chunk).min((len - at - 1) / chunk).max(1) * chunk;
-            }
-            let last = end == len;
-            let ids = r.job.ids[at..end].to_vec();
-            self.with_memory(slot, |e, st| e.reserve(st, end))?;
-            // Before the prompt's last call (at most one chunk): a snapshot, so that the same prompt
-            // again (a retry, a regenerated answer) or one that branches after this point reuses all
-            // but that chunk. Engines whose recurrent state goes back only to snapshots would otherwise
-            // have none below the prompt's end (rewind keeps at most all but the last token).
-            if last && at > 0 {
-                self.with_memory(slot, |e, st| e.snapshot(st))?;
-            }
-            // A chunk that ran out of memory after it advanced the sequence (an engine allocating at a
-            // boundary) is not fed again.
-            let src = self.with_memory(slot, |e, st| {
-                anyhow::ensure!(e.pos(st) == at, "prefill chunk at {at} failed after advancing the sequence to {}", e.pos(st));
-                e.prefill(st, &ids, last)
-            })?;
-            computed += end - at;
-            let r = self.reqs[slot].as_mut().unwrap();
-            r.at = end;
-            self.metrics.live[slot].prefill(end, r.reused);
-            if let Some(cb) = &r.job.params.progress {
-                self.e.sync()?;
-                (cb.0)(end, r.reused);
-            }
-            if last {
-                return Ok(Some(src));
-            }
+        let r = self.reqs[slot].as_ref().unwrap();
+        let (at, len) = (r.at, r.job.ids.len());
+        if at == len {
+            // A prompt is never fully cached: rewind keeps at most all but its last token.
+            anyhow::bail!("nothing to prefill");
         }
+        // Chunks end at multiples of the chunk size (or the prompt's end) whatever was reused, so a
+        // prompt's prefill is the same computation however much of it was cached.
+        let mut end = ((at / chunk + 1) * chunk).min(len);
+        // Alone: several whole chunks in one call, ending at the same
+        // multiples of the chunk size, except a sequence's first chunk (where an engine may keep its
+        // lowest snapshot) and the chunk holding the prompt's last token (see below).
+        if merge_chunks && at > 0 && at.is_multiple_of(chunk) && end == at + chunk {
+            end = at + (self.e.max_prefill() / chunk).min((len - at - 1) / chunk).max(1) * chunk;
+        }
+        let last = end == len;
+        let ids = r.job.ids[at..end].to_vec();
+        self.with_memory(slot, |e, st| e.reserve(st, end))?;
+        // Before the prompt's last call (at most one chunk): a snapshot, so that the same prompt
+        // again (a retry, a regenerated answer) or one that branches after this point reuses all
+        // but that chunk. Engines whose recurrent state goes back only to snapshots would otherwise
+        // have none below the prompt's end (rewind keeps at most all but the last token).
+        if last && at > 0 {
+            self.with_memory(slot, |e, st| e.snapshot(st))?;
+        }
+        // A chunk that ran out of memory after it advanced the sequence (an engine allocating at a
+        // boundary) is not fed again.
+        let src = self.with_memory(slot, |e, st| {
+            anyhow::ensure!(e.pos(st) == at, "prefill chunk at {at} failed after advancing the sequence to {}", e.pos(st));
+            e.prefill(st, &ids, last)
+        })?;
+        // Bound queued GPU work as well as host work. Charge this chunk's time to its own
+        // request and to the decode budget before deciding whose turn is next.
+        let r = self.reqs[slot].as_mut().unwrap();
+        if !last || r.job.params.progress.is_some() {
+            self.e.sync()?;
+        }
+        r.at = end;
+        self.metrics.live[slot].prefill(end, r.reused);
+        if let Some(cb) = &r.job.params.progress {
+            (cb.0)(end, r.reused);
+        }
+        Ok(last.then_some(src))
     }
 
     /// The prompt's end: snapshot, first token, first drafts.
@@ -2016,6 +2009,7 @@ pub(super) fn schedule<E: SlotEngine>(e: E, cfg: &Config, jobs: &mpsc::Receiver<
     let mut idle_since = Instant::now();
     // Decode time owed to the running requests for the prefill time spent (see --prefill-share).
     let mut decode_credit = 0.0f64;
+    let mut previous_prefill = None;
     let share = cfg.prefill_share.clamp(0.05, 1.0);
     loop {
         s.enforce_limits();
@@ -2072,7 +2066,8 @@ pub(super) fn schedule<E: SlotEngine>(e: E, cfg: &Config, jobs: &mpsc::Receiver<
         }
         if !s.prefilling.is_empty() && (!running || decode_credit <= 0.0) {
             let t = Instant::now();
-            s.advance(if running { PREFILL_SLICE } else { usize::MAX });
+            super::rotate_prefill(&mut s.prefilling, previous_prefill, |&slot| slot);
+            previous_prefill = s.advance(!running && s.prefilling.len() == 1);
             if running {
                 decode_credit += t.elapsed().as_secs_f64() * (1.0 - share) / share;
             }

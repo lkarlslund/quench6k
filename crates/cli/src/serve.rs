@@ -733,7 +733,7 @@ fn serve(opts: ServeOptions) -> Result<()> {
                     let mut store = store.clone();
                     store.model_id = id.clone();
                     let mut session =
-                        Session::new(&model, &stream, context, 8192, drafts, store)?;
+                        Session::new(&model, &stream, context, PREFILL_CHUNK, drafts, store)?;
                     session.set_plan_tokens(plan_tokens);
                     let observer_metrics = metrics.clone();
                     session.set_prefill_observer(move |slot, done, cached| {
@@ -972,9 +972,19 @@ fn serve_slots<E: slots::SlotEngine>(
     Ok(slots::schedule(e, cfg, jobs, metrics, std::mem::take(waiting)))
 }
 
-/// The GPU worker: admits queued requests into free slots and steps the running ones, one alone
-/// (speculatively when it started alone) or both batched.
-/// Prompt tokens per prefill slice while other requests decode (about 0.3 s).
+/// Rotate at the start of the next turn, after admission. Even a prompt that was alone
+/// gives way to arrivals during its last chunk. A cancelled or failed slot may be gone.
+fn rotate_prefill<T>(
+    pending: &mut std::collections::VecDeque<T>,
+    previous: Option<usize>,
+    slot: impl Fn(&T) -> usize,
+) {
+    if pending.len() > 1 && previous == Some(slot(&pending[0])) {
+        pending.rotate_left(1);
+    }
+}
+
+const PREFILL_CHUNK: usize = 8192;
 const PREFILL_SLICE: usize = 4096;
 
 fn schedule(
@@ -1083,6 +1093,7 @@ fn schedule(
     let mut idle_since = std::time::Instant::now();
     let mut waiting_for_memory = false;
     let mut prefilling: std::collections::VecDeque<Pending> = std::collections::VecDeque::new();
+    let mut previous_prefill = None;
     // Decode time owed to the running requests for the prefill time spent (see --prefill-share).
     let mut decode_credit = 0.0f64;
     let mut inspects: std::collections::VecDeque<InspectJob> = std::collections::VecDeque::new();
@@ -1322,15 +1333,14 @@ fn schedule(
             (slots.iter().flatten().count() + prefilling.len()) as u64,
             Ordering::Relaxed,
         );
-        // Prefill the oldest pending request: alone in full chunks, else in slices taking turns with
-        // the running requests' steps by time (--prefill-share), so running requests keep decoding.
+        // Revisit admission between prefill turns, even when nobody is decoding.
         let running = slots.iter().any(Option::is_some);
         if !running || prefilling.is_empty() {
             decode_credit = 0.0;
         }
-        if let Some(p) = prefilling.front_mut()
-            && (!running || decode_credit <= 0.0)
-        {
+        if !prefilling.is_empty() && (!running || decode_credit <= 0.0) {
+            rotate_prefill(&mut prefilling, previous_prefill.take(), |p| p.pf.slot());
+            let p = &mut prefilling[0];
             if p.tx.is_closed() {
                 let p = prefilling.pop_front().unwrap();
                 end(session, p.pf.slot(), false);
@@ -1341,7 +1351,7 @@ fn schedule(
                 model,
                 s,
                 &mut p.pf,
-                if running { PREFILL_SLICE } else { usize::MAX },
+                if running { PREFILL_SLICE } else { PREFILL_CHUNK },
             );
             let secs = t.elapsed().as_secs_f64();
             p.secs += secs;
@@ -1349,7 +1359,7 @@ fn schedule(
                 decode_credit += secs * (1.0 - prefill_share) / prefill_share;
             }
             match r {
-                Ok(false) => {}
+                Ok(false) => previous_prefill = Some(p.pf.slot()),
                 Ok(true) if p.scan => {
                     let p = prefilling.pop_front().unwrap();
                     session.end(p.pf.slot());
