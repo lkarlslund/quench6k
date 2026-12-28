@@ -899,6 +899,11 @@ These models (and Muse Glimmer) run in a scheduler of their own over their engin
   used first (memory mapped past what a slot holds, then its whole context: into the context store for
   Mistral 5 and Muse Glimmer, below; the other models' cached prefix is lost). A request that does not
   fit waits for running ones to finish.
+  Image encoding can need extra temporary memory beyond the token plan. If allocation fails, the
+  scheduler trims unused mappings, including those on the selected slot, then moves out other idle
+  contexts in order of last use. It retries as memory is reclaimed. As a last resort it can save
+  the selected prefix to the context store and restore it after encoding. If running requests still
+  hold the space, it waits until a prefill or request ends.
   With growable states the per-request limit is device memory as well as `--context`. At start, once
   the weights and workspace are loaded, the server measures how many positions one sequence fits
   (free device memory with every slot's sampler and one state allocated, less the scheduler's 1 GiB

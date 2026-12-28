@@ -485,7 +485,8 @@ pub(super) trait SlotEngine {
     /// Tokens of the state's last step.
     fn last_t(&self, st: &Self::State) -> usize;
     /// The images of `prompt` (its image spans in order), set on the state before
-    /// [`SlotEngine::rewind`]; engines without vision ignore them.
+    /// [`SlotEngine::rewind`]. On allocation failure the scheduler may retry with the same state and
+    /// inputs. Engines without vision ignore them.
     fn images(&mut self, _st: &mut Self::State, _prompt: &[i32], _images: &[std::sync::Arc<quench6k_engine::session::ImageInput>]) -> Result<()> {
         Ok(())
     }
@@ -900,7 +901,9 @@ struct Sched<'a, E: SlotEngine> {
     used: Vec<Instant>,
     /// Slots whose prompts are being computed, in round-robin order.
     prefilling: VecDeque<usize>,
-    waiting_for_memory: bool,
+    plan_wait_logged: bool,
+    /// Running and prefilling counts when the queue head exhausted reclaimable memory.
+    allocation_blocked: Option<(usize, usize)>,
     cost: StepCost,
     /// Requests admitted so far.
     admitted: u64,
@@ -957,10 +960,16 @@ impl<E: SlotEngine> Sched<'_, E> {
     /// used idle slot (its caches and its fixed buffers: an emptied state keeps nothing worth its rings).
     /// False when nothing is left.
     fn free_memory(&mut self, keep: usize) -> bool {
+        self.trim_memory(Some(keep)) || self.drop_idle(keep)
+    }
+
+    /// Keep a growing slot's reservation intact. Before image processing no slot is growing, so
+    /// even the selected slot can give up mappings beyond its cached prefix.
+    fn trim_memory(&mut self, growing: Option<usize>) -> bool {
         if self.e.growable() {
             let before: usize = (0..self.cfg.slots).map(|i| self.device_bytes(i)).sum();
             let next_step = 2 * self.e.max_step();
-            for i in (0..self.cfg.slots).filter(|&i| i != keep) {
+            for i in (0..self.cfg.slots).filter(|&i| Some(i) != growing) {
                 let decoding = self.reqs[i].as_ref().is_some_and(|r| r.decoding);
                 if let Some(st) = self.states[i].as_mut() {
                     // A decoding request's next step was mapped already (decode maps every request's
@@ -970,10 +979,12 @@ impl<E: SlotEngine> Sched<'_, E> {
                     self.e.trim(st, hold);
                 }
             }
-            if (0..self.cfg.slots).map(|i| self.device_bytes(i)).sum::<usize>() < before {
-                return true;
-            }
+            return (0..self.cfg.slots).map(|i| self.device_bytes(i)).sum::<usize>() < before;
         }
+        false
+    }
+
+    fn drop_idle(&mut self, keep: usize) -> bool {
         let lru = (0..self.cfg.slots)
             .filter(|&i| i != keep && self.reqs[i].is_none() && self.device_bytes(i) > 0)
             .min_by_key(|&i| self.used[i]);
@@ -995,6 +1006,7 @@ impl<E: SlotEngine> Sched<'_, E> {
         }
         let stored = self.stash(i).and_then(|id| self.store.as_ref()?.stored_tokens(id));
         self.states[i] = None;
+        self.allocation_blocked = None;
         self.dirty[i] = false;
         eprintln!(
             "{} worker: slot {i}: context of {tokens} tokens {} device memory",
@@ -1247,6 +1259,11 @@ impl<E: SlotEngine> Sched<'_, E> {
                     if self.free_memory(slot) {
                         continue;
                     }
+                    // Restoring an idle slot during admission is optional. It must never displace
+                    // a running request when a stored context turns out to be too large.
+                    if self.reqs[slot].is_none() {
+                        return Err(e);
+                    }
                     let pos = self.states[slot].as_ref().map_or(0, |st| self.e.pos(st));
                     match self.gives_way() {
                         Some(v) if v != slot => {
@@ -1303,6 +1320,36 @@ impl<E: SlotEngine> Sched<'_, E> {
                     }
                 }
                 Err(e) => return Err(e),
+            }
+        }
+    }
+
+    /// Vision scratch space is transient and isn't part of the token plan. Reclaim on demand,
+    /// keeping the selected prefix until the other idle slots have given up their memory.
+    fn prepare_images(&mut self, slot: usize, job: &Job) -> Result<()> {
+        loop {
+            let st = self.states[slot].as_mut().unwrap();
+            let Err(e) = self.e.images(st, &job.ids, &job.params.images) else {
+                return Ok(());
+            };
+            if !is_oom(&e) || job.tx.is_closed() {
+                return Err(e);
+            }
+            if self.trim_memory(None) || self.drop_idle(slot) {
+                continue;
+            }
+            // Even the selected slot is still idle. Save its prefix for restoration after
+            // encoding. If it cannot be saved, prefer waiting for a running request to finish.
+            if !self.e.growable() || self.e.pos(self.states[slot].as_ref().unwrap()) == 0 {
+                return Err(e);
+            }
+            if self.stash(slot).is_none() && self.busy() {
+                return Err(e);
+            }
+            let before = self.device_bytes(slot);
+            self.e.trim(self.states[slot].as_mut().unwrap(), 0);
+            if self.device_bytes(slot) >= before {
+                return Err(e);
             }
         }
     }
@@ -1427,14 +1474,35 @@ impl<E: SlotEngine> Sched<'_, E> {
         line
     }
 
-    /// Starts queued requests on free slots while their plans fit. False when the front one waits.
+    fn running_counts(&self) -> (usize, usize) {
+        (self.reqs.iter().flatten().count(), self.prefilling.len())
+    }
+
+    /// An actual allocation failed even after reclamation. Wait for a prefill to release its
+    /// image rows or a running request to leave, instead of retrying at every token.
+    fn wait_for_allocation(&mut self, job: &Job, e: &anyhow::Error) -> bool {
+        if !is_oom(e) || !self.busy() {
+            return false;
+        }
+        self.allocation_blocked = Some(self.running_counts());
+        eprintln!("{} worker: request of {} prompt tokens waits for device memory: {e:#}", self.e.name(), job.ids.len());
+        true
+    }
+
+    /// Starts queued requests on free slots while their plans fit.
     fn admit(&mut self, queue: &mut VecDeque<Job>) {
         while let Some(job) = queue.front() {
             if job.tx.is_closed() {
+                self.allocation_blocked = None;
+                self.plan_wait_logged = false;
                 queue.pop_front();
                 self.metrics.queued.fetch_sub(1, Ordering::Relaxed);
                 continue;
             }
+            if self.allocation_blocked.is_some_and(|counts| counts == self.running_counts()) {
+                break;
+            }
+            self.allocation_blocked = None;
             if job.ids.is_empty() || job.ids.len() >= self.cfg.context {
                 let job = queue.pop_front().unwrap();
                 self.metrics.queued.fetch_sub(1, Ordering::Relaxed);
@@ -1466,18 +1534,15 @@ impl<E: SlotEngine> Sched<'_, E> {
             };
             let planned = self.plan_positions(job.ids.len(), job.params.max_tokens);
             if !self.admits(slot, planned) {
-                if !self.waiting_for_memory {
+                if !self.plan_wait_logged {
                     eprintln!("{} worker: request of {} prompt tokens waits for device memory", self.e.name(), job.ids.len());
-                    self.waiting_for_memory = true;
+                    self.plan_wait_logged = true;
                 }
                 break;
             }
+            self.plan_wait_logged = false;
             if let Err(e) = self.ensure_state(slot) {
-                if is_oom(&e) && self.busy() {
-                    if !self.waiting_for_memory {
-                        eprintln!("{} worker: request of {} prompt tokens waits for device memory", self.e.name(), job.ids.len());
-                        self.waiting_for_memory = true;
-                    }
+                if self.wait_for_allocation(job, &e) {
                     break;
                 }
                 let job = queue.pop_front().unwrap();
@@ -1502,7 +1567,6 @@ impl<E: SlotEngine> Sched<'_, E> {
                 let _ = job.tx.send(Msg::Error(msg));
                 continue;
             }
-            self.waiting_for_memory = false;
             // What every slot holds of the prompt (for the reuse line): tokens shared, held, busy, same
             // variant; and the images of the slot's conversation.
             let scale = job.params.adapter_scale;
@@ -1528,9 +1592,8 @@ impl<E: SlotEngine> Sched<'_, E> {
                 let _ = job.tx.send(Msg::Error(format!("{e:#}")));
                 continue;
             }
-            if let Err(e) = self.e.images(self.states[slot].as_mut().unwrap(), &job.ids, &job.params.images) {
-                if is_oom(&e) && self.busy() {
-                    // The vision tower's buffers: after the running requests.
+            if let Err(e) = self.prepare_images(slot, job) {
+                if self.wait_for_allocation(job, &e) {
                     break;
                 }
                 let job = queue.pop_front().unwrap();
@@ -1972,7 +2035,8 @@ pub(super) fn schedule<E: SlotEngine>(e: E, cfg: &Config, jobs: &mpsc::Receiver<
         reqs: (0..cfg.slots).map(|_| None).collect(),
         used: vec![Instant::now(); cfg.slots],
         prefilling: VecDeque::new(),
-        waiting_for_memory: false,
+        plan_wait_logged: false,
+        allocation_blocked: None,
         cost: StepCost::new(drafting_costs.0, drafting_costs.1, drafting_costs.2, cfg.slots, max_step),
         admitted: 0,
         stats: Stats::from_env(cfg.slots),

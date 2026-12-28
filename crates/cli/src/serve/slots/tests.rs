@@ -7,6 +7,8 @@ use std::sync::{Arc, Mutex};
 
 use tokio::sync::mpsc as tmpsc;
 
+use quench6k_engine::{session::ImageInput, vision::VisionInput};
+
 use super::*;
 use crate::serve::{Metrics, QueuedJob};
 
@@ -358,6 +360,16 @@ impl SlotEngine for Mock {
     }
     fn last_t(&self, st: &MState) -> usize {
         st.last_t
+    }
+    fn images(&mut self, _st: &mut MState, _prompt: &[i32], images: &[Arc<ImageInput>]) -> Result<()> {
+        for im in images {
+            self.log.lock().unwrap().push("images".into());
+            let bytes = im.input.patches();
+            anyhow::ensure!(bytes > 0, "invalid image");
+            self.take(bytes, "vision")?;
+            self.used.fetch_sub(bytes, Ordering::Relaxed);
+        }
+        Ok(())
     }
     fn rewind(&mut self, st: &mut MState, prompt: &[i32]) -> Result<usize> {
         let common = st.hist.iter().zip(prompt).take_while(|(a, b)| a == b).count();
@@ -807,6 +819,121 @@ fn request_waits_for_memory() {
     let last_a = log.iter().rposition(|l| l == "step 1").unwrap();
     let new_b = log.iter().position(|l| l == "new 2").unwrap();
     assert!(new_b > last_a, "{log:?}");
+    srv.stop();
+}
+
+/// The mock vision encoder needs one temporary byte per patch.
+fn image_params(bytes: usize) -> GenParams {
+    let mut p = params(3, Vec::new());
+    p.images.push(Arc::new(ImageInput { starts: vec![0], input: VisionInput { pixels: Vec::new(), grid: [1, 1, bytes] } }));
+    p
+}
+
+#[test]
+fn images_trim_excess_mapping_and_keep_prefix() {
+    let srv = server(1, 200, Opts { total: 200, growable: true, ..Default::default() });
+    let _ = collect(srv.send(prompt(1, 160), 2, false));
+    let a = prompt(2, 10);
+    let (ga, _) = collect(srv.send(a.clone(), 3, false));
+    let b = [a, ga, vec![5]].concat();
+    let result = collect(srv.send_p(b.clone(), image_params(100), false));
+    assert_eq!(result, (expected(&b, 3, &[]), Ok((Finish::Length, b.len() - 2))));
+    let log = srv.log();
+    assert_eq!(log.iter().filter(|l| *l == "images").count(), 2, "{log:?}");
+    assert!(!log.iter().any(|l| l.starts_with("drop ")));
+    srv.stop();
+}
+
+#[test]
+fn images_reclaim_idle_and_restore_conversation() {
+    let dir = StoreDir::new("vision");
+    let srv = store_server(2, Opts { total: 2200, ..Default::default() }, dir.opts(4096));
+    let a = prompt(1, 20);
+    let (ga, _) = collect(srv.send(a.clone(), 3, false));
+    let b = prompt(2, 10);
+    let result = collect(srv.send_p(b.clone(), image_params(500), false));
+    assert_eq!(result, (expected(&b, 3, &[]), Ok((Finish::Length, 0))));
+    let c = [a, ga, vec![5]].concat();
+    let result = collect(srv.send(c.clone(), 3, false));
+    assert_eq!(result, (expected(&c, 3, &[]), Ok((Finish::Length, c.len() - 2))));
+    let log = srv.log();
+    assert!(log.iter().any(|l| l == "drop 1") && log.iter().any(|l| l.starts_with("load ")), "{log:?}");
+    srv.stop();
+}
+
+#[test]
+fn images_can_borrow_space_from_the_selected_prefix() {
+    let dir = StoreDir::new("vision-prefix");
+    let o = Opts { total: 280, bonus: HEADROOM + 2048, chunk: 64, growable: true, recurrent: true, ..Default::default() };
+    let srv = store_server(2, o, dir.opts(4096));
+    let a = prompt(1, 150);
+    let (ga, _) = collect(srv.send(a.clone(), 3, false));
+    let b = [a, ga, vec![5]].concat();
+    let c = prompt(2, 55);
+    let gate = srv.gate.lock().unwrap();
+    let rc = srv.send(c.clone(), 20, false);
+    assert!(srv.wait_used(|n| n >= 152 + 55) >= 152 + 55);
+    let rb = srv.send_p(b.clone(), image_params(120), false);
+    drop(gate);
+    assert_eq!(collect(rb), (expected(&b, 3, &[]), Ok((Finish::Length, b.len() - 2))));
+    assert_eq!(collect(rc), (expected(&c, 20, &[]), Ok((Finish::Length, 0))));
+    let log = srv.log();
+    assert!(log.iter().any(|l| l == "load 1 152"), "{log:?}");
+    assert!(log.iter().any(|l| l.starts_with("step ") && l.contains(',')), "{log:?}");
+    srv.stop();
+}
+
+#[test]
+fn optional_restore_does_not_stop_a_running_request() {
+    let dir = StoreDir::new("restore-pressure");
+    // The branch fits beside the running request. Loading the entire old conversation would not.
+    let o = Opts { total: 205, bonus: HEADROOM + 2048, chunk: 64, growable: true, recurrent: true, ..Default::default() };
+    let srv = store_server(2, o, dir.opts(4096));
+    let mut branch = prompt(1, 21);
+    let (_, end) = collect(srv.send(branch.clone(), 140, false));
+    assert!(end.is_ok());
+    assert_eq!(srv.free(None).unwrap()[0].stored, Some(160));
+    branch.push(77);
+    let a = prompt(2, 55);
+    let gate = srv.gate.lock().unwrap();
+    let ra = srv.send(a.clone(), 25, false);
+    assert_eq!(srv.wait_used(|n| n >= 55), 55);
+    let rb = srv.send_p(branch.clone(), image_params(80), false);
+    drop(gate);
+    assert_eq!(collect(ra), (expected(&a, 25, &[]), Ok((Finish::Length, 0))));
+    assert_eq!(collect(rb), (expected(&branch, 3, &[]), Ok((Finish::Length, 0))));
+    srv.stop();
+}
+
+#[test]
+fn images_wait_without_retrying_every_step() {
+    let srv = server(2, 100, Opts { total: 225, chunk: 16, ..Default::default() });
+    let a = prompt(1, 9);
+    let b = prompt(2, 10);
+    let gate = srv.gate.lock().unwrap();
+    let ra = srv.send(a.clone(), 50, false);
+    assert_eq!(srv.wait_used(|n| n >= 100), 100);
+    let rb = srv.send_p(b.clone(), image_params(80), false);
+    drop(gate);
+    assert_eq!(collect(ra), (expected(&a, 50, &[]), Ok((Finish::Length, 0))));
+    assert_eq!(collect(rb), (expected(&b, 3, &[]), Ok((Finish::Length, 0))));
+    let log = srv.log();
+    // Once while busy, once after completion, once with the idle state freed.
+    assert_eq!(log.iter().filter(|l| *l == "images").count(), 3, "{log:?}");
+    srv.stop();
+}
+
+#[test]
+fn images_propagate_non_memory_and_irrecoverable_errors() {
+    let srv = server(2, 100, Opts { total: 225, ..Default::default() });
+    let _ = collect(srv.send(prompt(1, 9), 3, false));
+    let b = prompt(2, 10);
+    let (_, end) = collect(srv.send_p(b.clone(), image_params(0), false));
+    assert_eq!(end.unwrap_err(), "images: invalid image");
+    assert!(!srv.log().iter().any(|l| l.starts_with("drop ")));
+    let (_, end) = collect(srv.send_p(b.clone(), image_params(300), false));
+    assert!(end.unwrap_err().contains("out of memory"));
+    assert_eq!(collect(srv.send(b.clone(), 3, false)), (expected(&b, 3, &[]), Ok((Finish::Length, 0))));
     srv.stop();
 }
 
