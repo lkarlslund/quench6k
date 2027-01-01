@@ -2875,11 +2875,15 @@ fn validate_calls(body: &str, tools: &Value) -> Result<(), String> {
                 else {
                     continue;
                 };
+                // A number or boolean written as a string ("30000", "true") passes: models write them so,
+                // clients that read arguments as text take them, and regenerating the call costs more than
+                // the reference engine (which checks nothing) spends.
+                let text = v.as_str().map(str::trim);
                 let ok = match ty {
                     "string" => v.is_string(),
-                    "integer" => v.is_i64() || v.is_u64(),
-                    "number" => v.is_number(),
-                    "boolean" => v.is_boolean(),
+                    "integer" => v.is_i64() || v.is_u64() || text.is_some_and(|t| t.parse::<i128>().is_ok()),
+                    "number" => v.is_number() || text.is_some_and(|t| t.parse::<f64>().is_ok_and(f64::is_finite)),
+                    "boolean" => v.is_boolean() || matches!(text, Some("true" | "false")),
                     "array" => v.is_array(),
                     "object" => v.is_object(),
                     _ => true,
@@ -3684,6 +3688,12 @@ mod tests {
                 .contains("missing required")
         );
         let mistyped = "<tool_call>\n<function=get_weather>\n<parameter=city>\nOslo\n</parameter>\n<parameter=days>\nthree\n</parameter>\n</function>\n</tool_call>";
+        let quoted = "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Oslo\", \"days\": \"3\"}}\n</tool_call>";
+        assert!(validate_calls(quoted, &tools()).is_ok(), "an integer written as a string passes");
+        let m5 = "<tool_call>get_weather[ARGS]{\"city\": \"Oslo\", \"days\": \"3\"}</tool_call>";
+        assert!(validate_calls(m5, &tools()).is_ok(), "Mistral 5 form, integer as a string");
+        let quoted_bad = "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Oslo\", \"days\": \"3.5\"}}\n</tool_call>";
+        assert!(validate_calls(quoted_bad, &tools()).unwrap_err().contains("not a integer"));
         assert!(
             validate_calls(mistyped, &tools())
                 .unwrap_err()
