@@ -730,6 +730,97 @@ pub fn download(s: &quench6k_cuda::Stream, pieces: &[(u64, usize)]) -> Result<Ve
     Ok(buf)
 }
 
+/// Bytes a [`Background`] copy moves at a time (it stops between them when cancelled).
+const BACKGROUND_PART: usize = 16 << 20;
+
+/// A [`download`] or [`upload`] on a thread and a stream of their own, after the work queued on a stream so far:
+/// the caller's thread goes on (the host link copies beside the caller's kernels). The device ranges must stay
+/// valid, and untouched by other work, until it is done or dropped; dropping it waits for the part being copied
+/// (at most [`BACKGROUND_PART`] bytes) and leaves the rest.
+pub struct Background<T: Send + 'static> {
+    handle: Option<std::thread::JoinHandle<Result<T>>>,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// Copies `bytes` at `off` of the pieces' concatenation in parts (`copy(piece address + at, host offset, n)`),
+/// stopping when `stop` is set.
+fn copy_parts(s: &quench6k_cuda::Stream, pieces: &[(u64, usize)], stop: &std::sync::atomic::AtomicBool, mut copy: impl FnMut(u64, usize, usize) -> Result<()>) -> Result<()> {
+    let mut off = 0;
+    for &(addr, bytes) in pieces {
+        let mut done = 0;
+        while done < bytes {
+            ensure!(!stop.load(std::sync::atomic::Ordering::Relaxed), "cancelled");
+            let n = (bytes - done).min(BACKGROUND_PART);
+            copy(addr + done as u64, off + done, n)?;
+            s.synchronize()?;
+            done += n;
+        }
+        off += bytes;
+    }
+    Ok(())
+}
+
+impl<T: Send + 'static> Background<T> {
+    fn spawn(after: &quench6k_cuda::Stream, name: &str, f: impl FnOnce(&quench6k_cuda::Stream, &std::sync::atomic::AtomicBool) -> Result<T> + Send + 'static) -> Result<Self> {
+        let ready = quench6k_cuda::Event::new()?;
+        ready.record(after)?;
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop = cancel.clone();
+        let handle = std::thread::Builder::new().name(name.into()).spawn(move || -> Result<T> {
+            quench6k_cuda::set_device(0)?;
+            let s = quench6k_cuda::Stream::new()?;
+            s.wait(&ready)?;
+            f(&s, &stop)
+        })?;
+        Ok(Self { handle: Some(handle), cancel })
+    }
+
+    /// Whether the copy is over (its result is ready for [`Background::wait`]).
+    pub fn done(&self) -> bool {
+        self.handle.as_ref().is_none_or(|h| h.is_finished())
+    }
+
+    /// Waits for the copy.
+    pub fn wait(mut self) -> Result<T> {
+        let h = self.handle.take().expect("background copy");
+        h.join().map_err(|_| anyhow::anyhow!("the context copy thread panicked"))?
+    }
+}
+
+impl Background<Vec<u8>> {
+    /// [`download`] of `pieces` (device address, bytes) after the work queued on `after`.
+    pub fn download(after: &quench6k_cuda::Stream, pieces: Vec<(u64, usize)>) -> Result<Self> {
+        Self::spawn(after, "context-save", move |s, stop| {
+            let total = pieces.iter().map(|p| p.1).sum();
+            let mut buf = vec![0u8; total];
+            let ptr = buf.as_mut_ptr();
+            copy_parts(s, &pieces, stop, |dev, host, n| unsafe { s.copy_d2h(ptr.add(host), dev, n) })?;
+            Ok(buf)
+        })
+    }
+}
+
+impl Background<()> {
+    /// [`upload`] of `data` into `pieces` after the work queued on `after` (the work queued there later must not
+    /// read them before the copy is done).
+    pub fn upload(after: &quench6k_cuda::Stream, data: ContextData, pieces: Vec<(u64, usize)>) -> Result<Self> {
+        ensure!(data.as_slice().len() == pieces.iter().map(|p| p.1).sum::<usize>(), "stored context of {} bytes for {} pieces", data.as_slice().len(), pieces.len());
+        Self::spawn(after, "context-restore", move |s, stop| {
+            let src = data.as_slice();
+            copy_parts(s, &pieces, stop, |dev, host, n| unsafe { s.copy_h2d(dev, src.as_ptr().add(host), n) })
+        })
+    }
+}
+
+impl<T: Send + 'static> Drop for Background<T> {
+    fn drop(&mut self) {
+        if let Some(h) = self.handle.take() {
+            self.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            let _ = h.join();
+        }
+    }
+}
+
 /// Copies `data` back into device ranges laid out as [`download`] read them.
 pub fn upload(s: &quench6k_cuda::Stream, data: &[u8], pieces: &[(u64, usize)]) -> Result<()> {
     ensure!(data.len() == pieces.iter().map(|p| p.1).sum::<usize>(), "stored context of {} bytes for {} pieces", data.len(), pieces.len());

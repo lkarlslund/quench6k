@@ -532,10 +532,19 @@ impl State {
     /// The sequence as host bytes for a context store: everything [`State::rewind`] and the steps after it read
     /// (recurrent states, snapshots, cache rows below the position). The sequence must be between requests.
     pub fn export(&self, s: &Stream) -> Result<(Exported, Vec<u8>)> {
+        let (e, pieces) = self.export_ranges()?;
+        let data = crate::context_store::download(s, &pieces)?;
+        Ok((e, data))
+    }
+
+    /// [`State::export`] without the copy: what it writes besides the bytes, and the device ranges whose bytes
+    /// in order are its data (valid while the sequence is not changed, e.g. for a
+    /// [`crate::context_store::Background`]).
+    pub fn export_ranges(&self) -> Result<(Exported, Vec<(u64, usize)>)> {
         ensure!(self.uncommitted.is_none(), "export with a verification step pending");
         ensure!(self.mapped_positions() >= self.pos, "export of {} positions with {} mapped", self.pos, self.mapped_positions());
         let snaps: Vec<u64> = self.snaps.iter().map(|(_, b)| b.addr()).collect();
-        let data = crate::context_store::download(s, &self.export_pieces(self.pos, &snaps))?;
+        let pieces = self.export_pieces(self.pos, &snaps);
         let e = Exported {
             pos: self.pos,
             mtp_pos: self.mtp_pos,
@@ -543,12 +552,25 @@ impl State {
             image_keys: self.image_keys.clone(),
             layout: self.export_layout(),
         };
-        Ok((e, data))
+        Ok((e, pieces))
     }
 
     /// Back to an [`State::export`]ed sequence (`history`: its tokens): this one's contents are replaced. Out of
     /// device memory (caches, snapshots): an error whose message contains "out of memory", the sequence empty.
     pub fn import(&mut self, e: &Exported, history: &[i32], data: &[u8], s: &Stream) -> Result<()> {
+        let pieces = self.import_ranges(e, history, s)?;
+        if let Err(err) = crate::context_store::upload(s, data, &pieces) {
+            let _ = self.reset(s);
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// [`State::import`] without the copy: the sequence is set up as the stored one (memory mapped, snapshots
+    /// allocated) and the device ranges its data goes to are returned, in the data's order. Its contents are
+    /// those of the stored sequence once the data is there (the work queued on `s` after it must not run
+    /// before); a copy that fails leaves a sequence to [`State::reset`].
+    pub fn import_ranges(&mut self, e: &Exported, history: &[i32], s: &Stream) -> Result<Vec<(u64, usize)>> {
         ensure!(e.layout == self.export_layout(), "a stored context of another layout");
         ensure!(history.len() == e.pos && e.pos <= self.cap && e.pos > 0, "a stored context of {} positions ({} tokens)", e.pos, history.len());
         ensure!(e.mtp_pos <= e.pos && e.snaps.iter().all(|&a| a > 0 && a <= e.pos), "a stored context's positions");
@@ -559,14 +581,14 @@ impl State {
             snaps.push((at, DeviceBuffer::new(self.gdp_bytes + m5::D * F32)?));
         }
         let addrs: Vec<u64> = snaps.iter().map(|(_, b)| b.addr()).collect();
-        crate::context_store::upload(s, data, &self.export_pieces(e.pos, &addrs))?;
+        let pieces = self.export_pieces(e.pos, &addrs);
         self.snaps = snaps;
         self.pos = e.pos;
         self.mtp_pos = e.mtp_pos;
         self.history = history.to_vec();
         self.image_keys = e.image_keys.clone();
         self.last_t = 0;
-        Ok(())
+        Ok(pieces)
     }
 }
 

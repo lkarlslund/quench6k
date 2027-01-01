@@ -123,6 +123,14 @@ struct Opts {
     recurrent: bool,
     /// Most tokens of a prefill call (0: one chunk).
     max_prefill: usize,
+    /// Prefill calls may end inside chunks ([`SlotEngine::chunk_invariant`]).
+    pieces: Option<Pieces>,
+    /// Sleep per prefill token (microseconds), besides prefill_ms per call.
+    prefill_us: u64,
+    /// Saves copy in the background ([`SlotEngine::save_background`]) for this long (0: no background saves).
+    bg_save_ms: u64,
+    /// Restores copy in the background ([`SlotEngine::load_ranges`]) for this long (0: no background restores).
+    bg_load_ms: u64,
 }
 
 impl Default for Opts {
@@ -143,6 +151,10 @@ impl Default for Opts {
             step_ms: 0,
             recurrent: false,
             max_prefill: 0,
+            pieces: None,
+            prefill_us: 0,
+            bg_save_ms: 0,
+            bg_load_ms: 0,
         }
     }
 }
@@ -276,6 +288,9 @@ impl SlotEngine for Mock {
     fn max_prefill(&self) -> usize {
         self.o.max_prefill.max(self.o.chunk)
     }
+    fn chunk_invariant(&self) -> Option<Pieces> {
+        self.o.pieces
+    }
     fn max_step(&self) -> usize {
         8
     }
@@ -388,6 +403,29 @@ impl SlotEngine for Mock {
         let data = st.pre.iter().flat_map(|x| x.to_le_bytes()).collect();
         Ok(Saved { snaps: st.snaps.clone(), images: Vec::new(), meta: serde_json::json!({"snaps": st.snaps}), data })
     }
+    fn save_background(&mut self, st: &MState) -> Result<Option<(Saved, Box<dyn CopyJob>)>> {
+        if self.o.bg_save_ms == 0 {
+            return Ok(None);
+        }
+        self.log.lock().unwrap().push(format!("save-bg {} {}", st.id, st.hist.len()));
+        let data: Vec<u8> = st.pre.iter().flat_map(|x| x.to_le_bytes()).collect();
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (stop, ms, log) = (cancel.clone(), self.o.bg_save_ms, self.log.clone());
+        let h = std::thread::spawn(move || {
+            let t = Instant::now();
+            while t.elapsed() < Duration::from_millis(ms) {
+                if stop.load(Ordering::Relaxed) {
+                    log.lock().unwrap().push("save-bg cancelled".into());
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            log.lock().unwrap().push("save-bg copied".into());
+            Some(data)
+        });
+        let saved = Saved { snaps: st.snaps.clone(), images: Vec::new(), meta: serde_json::json!({"snaps": st.snaps}), data: Vec::new() };
+        Ok(Some((saved, Box::new(MockCopy { h: Some(h), cancel }))))
+    }
     fn load(&mut self, st: &mut MState, tokens: &[i32], meta: &serde_json::Value, data: &[u8]) -> Result<()> {
         self.log.lock().unwrap().push(format!("load {} {}", st.id, tokens.len()));
         let pre: Vec<u64> = data.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
@@ -402,6 +440,39 @@ impl SlotEngine for Mock {
         st.pre = pre;
         st.snaps = serde_json::from_value(meta["snaps"].clone())?;
         Ok(())
+    }
+    fn load_ranges(&mut self, st: &mut MState, tokens: &[i32], meta: &serde_json::Value) -> Result<Option<Vec<(u64, usize)>>> {
+        if self.o.bg_load_ms == 0 {
+            return Ok(None);
+        }
+        self.log.lock().unwrap().push(format!("load-bg {} {}", st.id, tokens.len()));
+        self.reserve(st, tokens.len())?;
+        st.truncate(0);
+        for &t in tokens {
+            let x = fold(*st.pre.last().unwrap(), t);
+            st.pre.push(x);
+        }
+        st.hist = tokens.to_vec();
+        st.snaps = serde_json::from_value(meta["snaps"].clone())?;
+        Ok(Some(vec![(0, (tokens.len() + 1) * 8)]))
+    }
+    fn copy_in(&mut self, data: quench6k_engine::context_store::ContextData, ranges: Vec<(u64, usize)>) -> Result<Box<dyn CopyJob<()>>> {
+        anyhow::ensure!(data.as_slice().len() == ranges[0].1, "stored context of {} bytes for {}", data.as_slice().len(), ranges[0].1);
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (stop, ms, log) = (cancel.clone(), self.o.bg_load_ms, self.log.clone());
+        let h = std::thread::spawn(move || {
+            let t = Instant::now();
+            while t.elapsed() < Duration::from_millis(ms) {
+                if stop.load(Ordering::Relaxed) {
+                    log.lock().unwrap().push("load-bg cancelled".into());
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            log.lock().unwrap().push("load-bg copied".into());
+            Some(())
+        });
+        Ok(Box::new(MockCopy { h: Some(h), cancel }))
     }
     fn snapshot(&mut self, st: &mut MState) -> Result<()> {
         let pos = st.hist.len();
@@ -425,7 +496,7 @@ impl SlotEngine for Mock {
         drop(self.gate.lock().unwrap());
         self.log.lock().unwrap().push(format!("prefill {}", st.id));
         self.log.lock().unwrap().push(format!("chunk {} {}..{}", st.id, st.hist.len(), st.hist.len() + tokens.len()));
-        std::thread::sleep(Duration::from_millis(self.o.prefill_ms));
+        std::thread::sleep(Duration::from_millis(self.o.prefill_ms) + Duration::from_micros(self.o.prefill_us * tokens.len() as u64));
         let rows = self.feed(st, tokens)?;
         // The last token's logits in row 0.
         Ok([rows[tokens.len().min(8) - 1]; 8])
@@ -471,6 +542,30 @@ impl SlotEngine for Mock {
     }
 }
 
+/// A mock background copy: a thread that sleeps, then hands over the data (None when cancelled).
+struct MockCopy<T> {
+    h: Option<std::thread::JoinHandle<Option<T>>>,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl<T> CopyJob<T> for MockCopy<T> {
+    fn done(&self) -> bool {
+        self.h.as_ref().is_none_or(|h| h.is_finished())
+    }
+    fn wait(mut self: Box<Self>) -> Result<T> {
+        self.h.take().unwrap().join().unwrap().ok_or_else(|| anyhow::anyhow!("cancelled"))
+    }
+}
+
+impl<T> Drop for MockCopy<T> {
+    fn drop(&mut self) {
+        if let Some(h) = self.h.take() {
+            self.cancel.store(true, Ordering::Relaxed);
+            let _ = h.join();
+        }
+    }
+}
+
 fn params(max_tokens: usize, stop: Vec<i32>) -> GenParams {
     GenParams {
         max_tokens,
@@ -510,7 +605,7 @@ fn server(slots: usize, context: usize, o: Opts) -> Server {
 }
 
 fn server_with(slots: usize, context: usize, o: Opts, prefill_share: f64) -> Server {
-    server_cfg(Config { slots, context, plan_tokens: 16384, prefill_share, unload_idle: None, store: None }, o)
+    server_cfg(Config { slots, context, plan_tokens: 16384, prefill_share, prefill_piece: Duration::from_millis(125), busy_save: BUSY_SAVE, unload_idle: None, store: None }, o)
 }
 
 /// A context store in a fresh directory of its own (removed when dropped).
@@ -538,7 +633,7 @@ impl Drop for StoreDir {
 }
 
 fn store_server(slots: usize, o: Opts, store: StoreOptions) -> Server {
-    server_cfg(Config { slots, context: 1024, plan_tokens: 16384, prefill_share: 1.0, unload_idle: None, store: Some(store) }, o)
+    server_cfg(Config { slots, context: 1024, plan_tokens: 16384, prefill_share: 1.0, prefill_piece: Duration::from_millis(125), busy_save: BUSY_SAVE, unload_idle: None, store: Some(store) }, o)
 }
 
 /// A conversation outlives a restart (its context saved when the server stops, from the disk tier),
@@ -1451,7 +1546,7 @@ fn decode_growth_takes_idle_memory() {
 /// error that says so; the older one completes.
 #[test]
 fn outgrowing_requests_newest_gives_way() {
-    let cfg = Config { slots: 2, context: 100_000, plan_tokens: 100, prefill_share: 1.0, unload_idle: None, store: None };
+    let cfg = Config { slots: 2, context: 100_000, plan_tokens: 100, prefill_share: 1.0, prefill_piece: Duration::from_millis(125), busy_save: BUSY_SAVE, unload_idle: None, store: None };
     // Plans: 4000 + 100 + 4096 and 5000 + 100 + 4096 positions; both grow past them.
     let srv = server_cfg(cfg, Opts { total: 20_000, growable: true, step_ms: 1, ..Default::default() });
     let a = prompt(1, 4000);
@@ -1473,7 +1568,7 @@ fn outgrowing_requests_newest_gives_way() {
 /// An older request beyond its plan gives way to a newer one within its plan.
 #[test]
 fn outgrowing_requests_plans_are_kept() {
-    let cfg = Config { slots: 2, context: 100_000, plan_tokens: 100, prefill_share: 1.0, unload_idle: None, store: None };
+    let cfg = Config { slots: 2, context: 100_000, plan_tokens: 100, prefill_share: 1.0, prefill_piece: Duration::from_millis(125), busy_save: BUSY_SAVE, unload_idle: None, store: None };
     let srv = server_cfg(cfg, Opts { total: 20_000, growable: true, step_ms: 1, ..Default::default() });
     // A's plan: 1000 + 100 + 4096 positions; it grows to 3500 before B (plan 9000 + 100 + 4096) starts.
     let a = prompt(1, 1000);
@@ -1572,5 +1667,261 @@ fn idle_limits_move_contexts_out() {
     limits.init(memory::Setting::default(), None);
     let (g, end) = collect(srv.send(a.clone(), 4, false));
     assert_eq!((g, end), (expected(&a, 4, &[]), Ok((Finish::Length, 0))));
+    srv.stop();
+}
+
+/// Calls cut inside a chunk end at multiples of the granule, more than `min` tokens in, leaving more than
+/// `min` of the chunk; otherwise at the chunk's end.
+#[test]
+fn pieces_cut_at_the_granule() {
+    let p = Pieces { granule: 128, min: 64 };
+    assert_eq!(cut(0, 8192, 1, p), 128);
+    assert_eq!(cut(0, 8192, 300, p), 256);
+    assert_eq!(cut(0, 8192, 8150, p), 8064);
+    assert_eq!(cut(0, 8192, 10_000, p), 8192);
+    // Not more than `min` left of the chunk: the chunk's end.
+    assert_eq!(cut(0, 8120, 8100, p), 8120);
+    assert_eq!(cut(0, 8150, 8100, p), 8064);
+    // From a position off the granule (a reused prefix): more than `min` tokens in.
+    assert_eq!(cut(8000, 16384, 1, p), 8192);
+    assert_eq!(cut(8150, 16384, 1, p), 8320);
+    assert_eq!(cut(8100, 8192, 1, p), 8192);
+    // A short chunk is never cut.
+    assert_eq!(cut(0, 100, 1, p), 100);
+}
+
+/// The prefill cost fit: from whole chunks alone, pieces that take about the target (the fixed part
+/// unknown); with pieces of several lengths, the fixed part too, and pieces that stay efficient.
+#[test]
+fn prefill_cost_sizes_pieces() {
+    // Mistral 5-like: 30 ms a call, 0.08 s per 1K tokens, 0.5 s more per 1K tokens per 1M positions.
+    let truth = |n: usize, at: usize| 0.03 + n as f64 / 1024.0 * (0.08 + 0.5 * (at as f64 + n as f64 / 2.0) / (1u64 << 20) as f64);
+    let mut c = PrefillCost::new();
+    for k in 0..90 {
+        c.add(8192, k * 8192, truth(8192, k * 8192));
+    }
+    for at in [32_768, 700_000] {
+        let n = c.tokens_for(0.125, at);
+        let t = truth(n, at);
+        assert!(t > 0.1 && t < 0.16, "at {at}: {n} tokens take {t:.3}s");
+    }
+    // Pieces of several lengths: the fit finds the fixed part.
+    for k in 0..40 {
+        let n = [128, 256, 640, 1280][k % 4];
+        let at = 600_000 + k * 700;
+        c.add(n, at, truth(n, at));
+    }
+    let [f, u, v] = c.fit();
+    assert!((f - 0.03).abs() < 0.004 && (u - 0.08).abs() < 0.01 && (v - 0.5).abs() < 0.05, "{f} {u} {v}");
+    for (at, lo, hi) in [(32_768, 900, 1100), (700_000, 200, 260)] {
+        let n = c.tokens_for(0.125, at);
+        assert!(n >= lo && n <= hi, "at {at}: {n} tokens");
+        assert!((c.time(n, at) - 0.125).abs() < 0.005);
+    }
+    // A target below what the fixed part allows: pieces of at least the fixed part / PIECE_FIXED_SHARE.
+    let n = c.tokens_for(0.01, 700_000);
+    assert!(truth(n, 700_000) >= 0.03 / PIECE_FIXED_SHARE * 0.95, "{n}");
+}
+
+fn server_pieces(o: Opts, piece: Duration) -> Server {
+    server_cfg(Config { slots: 2, context: 16384, plan_tokens: 16384, prefill_share: 0.5, prefill_piece: piece, busy_save: BUSY_SAVE, unload_idle: None, store: None }, o)
+}
+
+/// The calls of state `id` logged as (from, to).
+fn calls_of(log: &[String], id: usize) -> Vec<(usize, usize)> {
+    log.iter()
+        .filter_map(|l| l.strip_prefix(&format!("chunk {id} ")))
+        .map(|r| {
+            let (a, b) = r.split_once("..").unwrap();
+            (a.parse().unwrap(), b.parse().unwrap())
+        })
+        .collect()
+}
+
+/// An engine whose calls may end inside chunks: a prompt prefilled while another request decodes goes in
+/// pieces (at the granule, never across a chunk boundary, each and what it leaves of its chunk more than
+/// `min`), sized to about --prefill-piece-ms from the measured costs; its output is the same, and the
+/// snapshot before its last piece lets the prompt again reuse all but that piece. Alone, whole chunks.
+#[test]
+fn invariant_prefill_goes_in_pieces_while_others_decode() {
+    let pieces = Pieces { granule: 8, min: 4 };
+    let o = Opts { chunk: 256, prefill_us: 20, step_ms: 1, recurrent: true, pieces: Some(pieces), ..Default::default() };
+    let srv = server_pieces(o, Duration::from_millis(1));
+    // Alone: whole chunks.
+    let b = prompt(2, 3000);
+    let (gb, end) = collect(srv.send(b.clone(), 4, false));
+    assert_eq!((gb.clone(), end), (expected(&b, 4, &[]), Ok((Finish::Length, 0))));
+    let alone = calls_of(&srv.log(), 1);
+    assert!(alone.iter().all(|&(a, e)| e - a == 256 || e == b.len()), "{alone:?}");
+    // While a decodes: pieces.
+    let a = prompt(1, 4);
+    let mut ra = srv.send(a.clone(), 100_000, false);
+    let Some(Msg::Token(first)) = ra.blocking_recv() else { panic!() };
+    let c = prompt(3, 3000);
+    let before = srv.log().len();
+    let (gc, end) = collect(srv.send(c.clone(), 4, false));
+    assert_eq!((gc, end), (expected(&c, 4, &[]), Ok((Finish::Length, 0))));
+    let log = srv.log()[before..].to_vec();
+    let id = log.iter().find_map(|l| l.strip_prefix("chunk ")?.split_once(' ')?.0.parse::<usize>().ok()).unwrap();
+    let calls = calls_of(&log, id);
+    assert!(calls.len() > 3000 / 256 + 5, "{calls:?}");
+    let mut at = 0;
+    for &(a0, e) in &calls {
+        assert_eq!(a0, at, "{calls:?}");
+        let chunk_end = ((a0 / 256 + 1) * 256).min(c.len());
+        assert!(e <= chunk_end, "{a0}..{e} crosses a chunk boundary");
+        if e < chunk_end {
+            assert!(e % 8 == 0 && e - a0 > 4 && chunk_end - e > 4, "{a0}..{e}");
+        }
+        at = e;
+    }
+    assert_eq!(at, c.len());
+    // Steps ran between the pieces.
+    let first_call = log.iter().position(|l| l.starts_with(&format!("chunk {id} "))).unwrap();
+    let last_call = log.iter().rposition(|l| l.starts_with(&format!("chunk {id} "))).unwrap();
+    assert!(log[first_call..last_call].iter().filter(|l| l.starts_with("step ")).count() >= calls.len() / 2);
+    // The snapshot before the last piece: the prompt again reuses all but it.
+    let last_from = calls.last().unwrap().0;
+    assert!(log.iter().any(|l| *l == format!("snapshot {id} {last_from}")), "{last_from}");
+    let (g, end) = collect(srv.send(c.clone(), 4, false));
+    assert_eq!((g, end), (expected(&c, 4, &[]), Ok((Finish::Length, last_from))));
+    drop(ra);
+    let _ = first;
+    srv.stop();
+}
+
+/// An engine whose calls must end at chunk boundaries prefills whole chunks while others decode.
+#[test]
+fn canonical_prefill_keeps_chunks_while_others_decode() {
+    let o = Opts { chunk: 256, prefill_us: 20, step_ms: 1, ..Default::default() };
+    let srv = server_pieces(o, Duration::from_millis(1));
+    let a = prompt(1, 4);
+    let mut ra = srv.send(a.clone(), 100_000, false);
+    let Some(Msg::Token(_)) = ra.blocking_recv() else { panic!() };
+    let c = prompt(3, 3000);
+    let (gc, end) = collect(srv.send(c.clone(), 4, false));
+    assert_eq!((gc, end), (expected(&c, 4, &[]), Ok((Finish::Length, 0))));
+    let calls = calls_of(&srv.log(), 2);
+    assert!(calls.iter().all(|&(a0, e)| a0 % 256 == 0 && (e - a0 == 256 || e == c.len())), "{calls:?}");
+    drop(ra);
+    srv.stop();
+}
+
+fn bg_store_server(o: Opts, store: StoreOptions, busy_save: Duration) -> Server {
+    server_cfg(Config { slots: 2, context: 100_000, plan_tokens: 16384, prefill_share: 0.5, prefill_piece: Duration::from_millis(125), busy_save, unload_idle: None, store: Some(store) }, o)
+}
+
+/// Waits (up to 10 s) until the log has a line `line`.
+fn wait_log(srv: &Server, line: &str) -> bool {
+    let t = Instant::now();
+    while t.elapsed() < Duration::from_secs(10) {
+        if srv.log().iter().any(|l| l == line || l.starts_with(&format!("{line} "))) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    false
+}
+
+/// While another request decodes, an idle slot's changed context is copied in the background: the steps go
+/// on during the copy, the context reaches the store, and the conversation continues from the slot as it was.
+#[test]
+fn busy_saves_copy_beside_the_steps() {
+    let dir = StoreDir::new("bgsave");
+    let o = Opts { chunk: 8, recurrent: true, step_ms: 1, bg_save_ms: 300, ..Default::default() };
+    let srv = bg_store_server(o, dir.opts(0), Duration::from_millis(50));
+    let b = prompt(2, 30);
+    let (gb, _) = collect(srv.send(b.clone(), 3, false));
+    let ra = srv.send(prompt(1, 5), 100_000, false);
+    assert!(wait_log(&srv, "save-bg"), "{:?}", srv.log());
+    assert!(wait_log(&srv, "save-bg copied"));
+    let log = srv.log();
+    let (from, to) = (log.iter().position(|l| l.starts_with("save-bg ")).unwrap(), log.iter().position(|l| l == "save-bg copied").unwrap());
+    let steps = log[from..to].iter().filter(|l| l.starts_with("step ")).count();
+    assert!(steps >= 10, "{steps} steps during a 300 ms copy");
+    let t = Instant::now();
+    while dir.files() == 0 && t.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(dir.files(), 1);
+    // Saved once; the conversation goes on from its slot.
+    let saves = |l: &String| l.starts_with("save ") || (l.starts_with("save-bg ") && l != "save-bg copied" && l != "save-bg cancelled");
+    assert_eq!(srv.log().iter().filter(|l| saves(l)).count(), 1);
+    let b2 = [b.clone(), gb.clone(), vec![3]].concat();
+    let (g, end) = collect(srv.send(b2.clone(), 4, false));
+    assert_eq!((g, end), (expected(&b2, 4, &[]), Ok((Finish::Length, b.len() + gb.len() - 1))));
+    drop(ra);
+    srv.stop();
+}
+
+/// The slot's conversation going on cancels its background save at once; moving the context out waits for
+/// the save instead (and stores it).
+#[test]
+fn background_saves_give_way() {
+    let dir = StoreDir::new("bgcancel");
+    let o = Opts { chunk: 8, recurrent: true, step_ms: 1, bg_save_ms: 5000, ..Default::default() };
+    let srv = bg_store_server(o, dir.opts(0), Duration::from_millis(50));
+    let b = prompt(2, 30);
+    let (gb, _) = collect(srv.send(b.clone(), 3, false));
+    let ra = srv.send(prompt(1, 5), 100_000, false);
+    assert!(wait_log(&srv, "save-bg"));
+    let t = Instant::now();
+    let b2 = [b.clone(), gb.clone(), vec![3]].concat();
+    let (g, end) = collect(srv.send(b2.clone(), 4, false));
+    assert_eq!((g.clone(), end), (expected(&b2, 4, &[]), Ok((Finish::Length, b.len() + gb.len() - 1))));
+    assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+    assert!(wait_log(&srv, "save-bg cancelled"));
+    // Again idle: saved in the background; moved out meanwhile: the move waits for it.
+    let log_len = srv.log().len();
+    let t = Instant::now();
+    while !srv.log()[log_len..].iter().any(|l| l.starts_with("save-bg ")) && t.elapsed() < Duration::from_secs(10) {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let freed = srv.free(None).unwrap();
+    assert_eq!(freed.len(), 1, "{freed:?}");
+    assert_eq!(freed[0].stored, Some(b2.len() + g.len() - 1));
+    assert!(srv.log().iter().any(|l| l == "save-bg copied"));
+    drop(ra);
+    srv.stop();
+}
+
+/// While another request decodes, a stored context is restored in the background: the steps go on during
+/// the copy, the request's prefill waits for it and reuses it; a request that goes away meanwhile leaves
+/// its slot empty, and the conversation comes back from the store again.
+#[test]
+fn restores_copy_beside_the_steps() {
+    let dir = StoreDir::new("bgload");
+    let o = Opts { chunk: 8, recurrent: true, step_ms: 1, bg_load_ms: 300, ..Default::default() };
+    let srv = bg_store_server(o, dir.opts(1 << 20), BUSY_SAVE);
+    let b = prompt(2, 30);
+    let (gb, _) = collect(srv.send(b.clone(), 3, false));
+    assert_eq!(srv.free(None).unwrap().len(), 1);
+    let ra = srv.send(prompt(1, 5), 100_000, false);
+    assert!(wait_log(&srv, "step"));
+    let b2 = [b.clone(), gb.clone(), vec![3]].concat();
+    let (g, end) = collect(srv.send(b2.clone(), 4, false));
+    assert_eq!((g, end), (expected(&b2, 4, &[]), Ok((Finish::Length, b.len() + gb.len() - 1))));
+    let log = srv.log();
+    let from = log.iter().position(|l| l.starts_with("load-bg ") && l != "load-bg copied").unwrap();
+    let to = log.iter().position(|l| l == "load-bg copied").unwrap();
+    let steps = log[from..to].iter().filter(|l| l.starts_with("step ")).count();
+    assert!(steps >= 10, "{steps} steps during a 300 ms copy");
+    // Its prefill came after the copy.
+    let first_chunk = log[from..].iter().position(|l| l.starts_with("chunk ")).unwrap() + from;
+    assert!(first_chunk > to, "{:?}", &log[from..]);
+    // Moved out again; a request that goes away while its context is copied back.
+    assert_eq!(srv.free(None).unwrap().len(), 1);
+    let before = srv.log().len();
+    let b3 = [b2.clone(), expected(&b2, 4, &[]), vec![5]].concat();
+    let rx = srv.send(b3.clone(), 4, false);
+    let t = Instant::now();
+    while !srv.log()[before..].iter().any(|l| l.starts_with("load-bg ")) && t.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    drop(rx);
+    assert!(wait_log(&srv, "load-bg cancelled"));
+    let (g, end) = collect(srv.send(b3.clone(), 4, false));
+    assert_eq!((g, end), (expected(&b3, 4, &[]), Ok((Finish::Length, b2.len() + 3))));
+    drop(ra);
     srv.stop();
 }

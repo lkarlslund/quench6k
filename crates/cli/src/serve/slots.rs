@@ -5,7 +5,9 @@
 //! - A request goes to the free slot whose state holds the longest prefix of its prompt, else to the
 //!   least recently used one.
 //! - Prompts take turns at chunk boundaries. Prefill as a whole shares time with decode steps
-//!   (--prefill-share).
+//!   (--prefill-share). While others decode, engines whose rows do not depend on the split
+//!   ([`SlotEngine::chunk_invariant`]) prefill in pieces of about --prefill-piece-ms, sized from what
+//!   the calls so far cost ([`PrefillCost`]), so decoding streams pause for a piece, not a chunk.
 //! - The decoding requests step together: one [`SlotEngine::step`] for all of them, each with its own
 //!   drafts (the engine's drafter, or prompt lookup) and sampling. Alone a request's [`DraftPolicy`]
 //!   picks its drafts; several at once, the batch's draft plan ([`StepCost::plan`]) weighs the drafts'
@@ -24,7 +26,8 @@
 //!   moment, before another request overwrites it, before its state is dropped for memory or moved out
 //!   (limits, POST /v1/memory/free), and at shutdown or unload; a request whose prompt a stored context
 //!   serves better than any slot restores it instead of prefilling. Restored contexts continue with the
-//!   bits of the live ones.
+//!   bits of the live ones. While others run, engines that can ([`SlotEngine::save_background`],
+//!   [`SlotEngine::load_ranges`]) copy beside their steps.
 //! - Each admission logs one `reuse:` line: the slot and stored context sharing the most with the prompt,
 //!   what was reused, and why not more.
 //!
@@ -55,9 +58,10 @@ const PLAN_MARGIN: usize = 4096;
 const PROBE_EVERY: usize = 32;
 const PROBE_MAX: usize = 1024;
 /// A changed idle slot's context is saved to the store after this long idle (nothing running), or after
-/// BUSY_SAVE while other requests run (a save holds their steps for its copy).
+/// BUSY_SAVE while other requests run (engines without background saves: a save holds their steps for its
+/// copy; with them, the host link and memory are still worth sparing in a quick agent loop).
 const IDLE_SAVE: Duration = Duration::from_secs(2);
-const BUSY_SAVE: Duration = Duration::from_secs(60);
+pub(super) const BUSY_SAVE: Duration = Duration::from_secs(60);
 /// A save also waits ten times its copy's estimated time (device-to-host bytes per second, as measured
 /// for stored contexts): a conversation in a quick agent loop is not copied (and written to disk) after
 /// every turn, and its next turn rarely waits for a copy.
@@ -332,6 +336,105 @@ impl StepCost {
     }
 }
 
+/// What a prefill call costs, learnt from the calls run: T = f + n (u + v x) seconds for n tokens at mean
+/// position x (a fixed part, e.g. reading the weights once per call, and a per-token part that grows with
+/// the context the tokens attend to). Decayed least squares over recent calls, the fixed part slightly
+/// damped (which settles the split between the two while every call so far had the same length: then
+/// the time is taken per token). Units: n in thousands of tokens, x in millions of positions.
+struct PrefillCost {
+    /// Decayed sums of the normal equations over the features (1, n, n x): matrix and right-hand side.
+    m: [[f64; 3]; 3],
+    r: [f64; 3],
+    calls: usize,
+}
+
+/// The damping of the fixed part: its diagonal entry in the normal equations grows by this share of itself.
+const PREFILL_DAMPING: f64 = 0.01;
+/// A piece's fixed part is at most this share of its time (a piece takes at least the fixed part / this):
+/// cutting a prompt into pieces must not mostly spend the prefill's share on fixed costs.
+const PIECE_FIXED_SHARE: f64 = 0.35;
+
+impl PrefillCost {
+    fn new() -> Self {
+        Self { m: [[0.0; 3]; 3], r: [0.0; 3], calls: 0 }
+    }
+
+    fn features(n: usize, at: usize) -> [f64; 3] {
+        let nk = n as f64 / 1024.0;
+        let x = (at as f64 + n as f64 / 2.0) / (1u64 << 20) as f64;
+        [1.0, nk, nk * x]
+    }
+
+    /// Records a call of `n` tokens from position `at` that took `secs`.
+    fn add(&mut self, n: usize, at: usize, secs: f64) {
+        if n == 0 || !secs.is_finite() {
+            return;
+        }
+        let x = Self::features(n, at);
+        for i in 0..3 {
+            for j in 0..3 {
+                self.m[i][j] = 0.95 * self.m[i][j] + x[i] * x[j];
+            }
+            self.r[i] = 0.95 * self.r[i] + x[i] * secs;
+        }
+        self.calls += 1;
+    }
+
+    /// (f, u, v): the fit, each at least 0 (u a little more).
+    fn fit(&self) -> [f64; 3] {
+        let mut a = self.m;
+        let mut b = self.r;
+        // Damping the fixed part only: what calls of one length cannot tell apart is taken per token
+        // (pieces then come out shorter, not longer, than the target).
+        a[0][0] += PREFILL_DAMPING * a[0][0] + 1e-12;
+        for (i, row) in a.iter_mut().enumerate().skip(1) {
+            row[i] += 1e-9 * row[i] + 1e-12;
+        }
+        // Gaussian elimination with partial pivoting (the matrix is positive definite).
+        for c in 0..3 {
+            let p = (c..3).max_by(|&i, &j| a[i][c].abs().total_cmp(&a[j][c].abs())).unwrap();
+            a.swap(c, p);
+            b.swap(c, p);
+            let (top, rest) = a.split_at_mut(c + 1);
+            for (i, row) in rest.iter_mut().enumerate() {
+                let k = row[c] / top[c][c];
+                for (x, &y) in row[c..].iter_mut().zip(&top[c][c..]) {
+                    *x -= k * y;
+                }
+                b[c + 1 + i] -= k * b[c];
+            }
+        }
+        let mut x = [0.0; 3];
+        for c in (0..3).rev() {
+            x[c] = (b[c] - (c + 1..3).map(|j| a[c][j] * x[j]).sum::<f64>()) / a[c][c];
+        }
+        if x.iter().any(|v| !v.is_finite()) {
+            return [0.0, 1e-6, 0.0];
+        }
+        [x[0].max(0.0), x[1].max(1e-6), x[2].max(0.0)]
+    }
+
+    /// Expected seconds of a call of `n` tokens from `at`.
+    #[cfg(test)]
+    fn time(&self, n: usize, at: usize) -> f64 {
+        let c = self.fit();
+        let x = Self::features(n, at);
+        c[0] + c[1] * x[1] + c[2] * x[2]
+    }
+
+    /// Tokens of a call from `at` expected to take `target` seconds (and at least the fixed part over
+    /// [`PIECE_FIXED_SHARE`]); at least 1.
+    fn tokens_for(&self, target: f64, at: usize) -> usize {
+        let [f, u, v] = self.fit();
+        let t = target.max(f / PIECE_FIXED_SHARE) - f;
+        // Per token at the piece's middle: solve t = n (u + v (at + n / 2)) for n (in thousands).
+        let (xa, scale) = (at as f64 / (1u64 << 20) as f64, 1024.0 / (1u64 << 20) as f64);
+        let (qa, qb) = (v * scale / 2.0, u + v * xa);
+        let nk = if qa > 1e-12 { (-qb + (qb * qb + 4.0 * qa * t).sqrt()) / (2.0 * qa) } else { t / qb };
+        ((nk * 1024.0) as usize).max(1)
+    }
+}
+
 /// Decode steps by how many sequences they ran (QUENCH6K_SLOT_STATS=1): printed and reset when the
 /// worker goes idle.
 #[derive(Default, Clone, Copy)]
@@ -446,6 +549,14 @@ pub(super) trait SlotEngine {
     fn max_prefill(&self) -> usize {
         self.chunk()
     }
+    /// Whether a prompt's prefill may be cut into calls that end inside a chunk with the bits of the whole
+    /// chunks (logits, state and everything after them): the calls' ends at multiples of
+    /// [`Pieces::granule`], each call and what it leaves of its chunk more than [`Pieces::min`] tokens.
+    /// None (the default): only whole chunks. Only an engine whose forward pass is proven split-invariant
+    /// says so; the scheduler then prefills in short pieces while other requests decode.
+    fn chunk_invariant(&self) -> Option<Pieces> {
+        None
+    }
     /// Most tokens of one sequence in a step (the pending token and its drafts).
     fn max_step(&self) -> usize;
     /// Tokens that end a generation besides the request's stop tokens.
@@ -525,11 +636,30 @@ pub(super) trait SlotEngine {
     fn save(&mut self, _st: &Self::State) -> Result<Saved> {
         anyhow::bail!("contexts of this model are not stored")
     }
+    /// [`SlotEngine::save`] beside the engine's later work: the [`Saved`] without its data, and the copy of
+    /// the data running while other sequences step. The state must not change until the copy is done or
+    /// dropped. None (the default): saves hold the worker for their copy.
+    fn save_background(&mut self, _st: &Self::State) -> Result<Option<(Saved, Box<dyn CopyJob>)>> {
+        Ok(None)
+    }
     /// Restores a [`SlotEngine::save`]d context (`tokens`: its history, `meta`: its [`Saved::meta`]) into
     /// `st`, replacing what it holds; its variant is set already. Out of device memory: an error whose
     /// message contains "out of memory".
     fn load(&mut self, _st: &mut Self::State, _tokens: &[i32], _meta: &Value, _data: &[u8]) -> Result<()> {
         anyhow::bail!("contexts of this model are not stored")
+    }
+    /// [`SlotEngine::load`] with the copy beside the engine's later work: `st` set up as the stored context
+    /// (memory mapped, snapshots allocated) and the device ranges its data goes to, in the data's order; then
+    /// [`SlotEngine::copy_in`]. Until that copy is done the state is not used; a copy that fails leaves a
+    /// state to [`SlotEngine::reset`]. Out of device memory: an error whose message contains "out of
+    /// memory". None (the default): [`SlotEngine::load`] only.
+    fn load_ranges(&mut self, _st: &mut Self::State, _tokens: &[i32], _meta: &Value) -> Result<Option<Vec<(u64, usize)>>> {
+        Ok(None)
+    }
+    /// Starts copying a stored context's data into the ranges of [`SlotEngine::load_ranges`], after the work
+    /// queued so far.
+    fn copy_in(&mut self, _data: quench6k_engine::context_store::ContextData, _ranges: Vec<(u64, usize)>) -> Result<Box<dyn CopyJob<()>>> {
+        anyhow::bail!("contexts of this model are not restored in the background")
     }
     /// Checksums of a prompt's last logits (`src`) and of the state after its prefill, for bitwise
     /// comparisons of requests (QUENCH6K_SLOT_CHECKSUMS).
@@ -564,6 +694,55 @@ pub(super) trait SlotEngine {
     ) -> Vec<Result<Option<Draft>>>;
 }
 
+/// A context's data being copied off the device ([`SlotEngine::save_background`]); dropping it cancels the
+/// copy (waiting for the part in flight).
+pub(super) trait CopyJob<T = Vec<u8>> {
+    /// Whether the copy is over.
+    fn done(&self) -> bool;
+    /// Waits for the copy (a save's: the context's data).
+    fn wait(self: Box<Self>) -> Result<T>;
+}
+
+impl<T: Send + 'static> CopyJob<T> for quench6k_engine::context_store::Background<T> {
+    fn done(&self) -> bool {
+        quench6k_engine::context_store::Background::done(self)
+    }
+    fn wait(self: Box<Self>) -> Result<T> {
+        quench6k_engine::context_store::Background::wait(*self)
+    }
+}
+
+/// A request's stored context being copied onto the device ([`SlotEngine::load_ranges`]) while others
+/// decode; the request's prefill waits for it. Dropping it cancels the copy.
+struct Restoring {
+    copy: Box<dyn CopyJob<()>>,
+    /// The entry and its positions.
+    id: usize,
+    n: usize,
+    started: Instant,
+    /// For the reuse line: what the slots held of the prompt at admission, where its images and the slot's
+    /// first differ, the best stored context.
+    held: Vec<(usize, usize, bool, bool)>,
+    images: usize,
+    stored: Option<(usize, usize, usize)>,
+}
+
+/// How a restore went: done (its positions), or copying in the background.
+enum Restore {
+    Done(usize),
+    Copying(Box<dyn CopyJob<()>>, usize),
+}
+
+/// A save of idle slot `slot`'s context running in the background ([`SlotEngine::save_background`]).
+struct Saving {
+    slot: usize,
+    saved: Saved,
+    job: Box<dyn CopyJob>,
+    tokens: Vec<i32>,
+    tag: String,
+    started: Instant,
+}
+
 /// A state's context for the store ([`SlotEngine::save`]).
 pub(super) struct Saved {
     /// Positions the state can rewind to besides its own (snapshots).
@@ -575,12 +754,38 @@ pub(super) struct Saved {
     pub data: Vec<u8>,
 }
 
+/// Where a [`SlotEngine::chunk_invariant`] engine's prefill calls may end besides chunk boundaries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Pieces {
+    /// Calls end at multiples of this many positions (or at the chunk's or prompt's end).
+    pub granule: usize,
+    /// Calls that cut a chunk have more than this many tokens, and so has what they leave of it (engines
+    /// whose few-row steps take other kernels).
+    pub min: usize,
+}
+
+/// Where a call from `at` that would end at `end` (a chunk's or the prompt's end) ends when it is to take
+/// about `want` tokens: at a multiple of the granule, more than `min` tokens in and leaving more than `min`
+/// before `end`; else at `end`.
+pub(super) fn cut(at: usize, end: usize, want: usize, p: Pieces) -> usize {
+    let granule = p.granule.max(1);
+    let lowest = (at + p.min + 1).next_multiple_of(granule);
+    let cut = ((at + want) / granule * granule).max(lowest);
+    if cut + p.min >= end { end } else { cut }
+}
+
 pub(super) struct Config {
     pub slots: usize,
     /// Each slot's capacity (prompt + completion).
     pub context: usize,
     pub plan_tokens: usize,
     pub prefill_share: f64,
+    /// What one prefill call may take while other requests decode ([`SlotEngine::chunk_invariant`]
+    /// engines; --prefill-piece-ms; 0: whole chunks).
+    pub prefill_piece: Duration,
+    /// How long a changed idle slot waits while others run before its context is saved ([`BUSY_SAVE`];
+    /// QUENCH6K_BUSY_SAVE_SECS).
+    pub busy_save: Duration,
     pub unload_idle: Option<Duration>,
     /// The context store's tiers and the model's identity (engines with [`SlotEngine::store_id`]).
     pub store: Option<StoreOptions>,
@@ -675,6 +880,8 @@ struct Req {
     /// per tenth of the stated probability, for batched steps (alone, the draft policy calibrates its
     /// own).
     calib: [(f64, f64); 10],
+    /// Its stored context being copied onto the device (the prefill waits for it).
+    restoring: Option<Restoring>,
 }
 
 impl Req {
@@ -889,14 +1096,19 @@ impl Req {
 }
 
 struct Sched<'a, E: SlotEngine> {
+    /// A save copying an idle slot's context in the background (first: dropped, which waits for its copy,
+    /// before the states it reads).
+    saving: Option<Saving>,
     e: E,
     cfg: &'a Config,
     metrics: &'a Metrics,
     eos: Vec<i32>,
     drafting: Drafting,
+    /// Before the states: a request's background restore ([`Restoring`]) is dropped (which waits for its
+    /// copy) before the state it writes.
+    reqs: Vec<Option<Req>>,
     states: Vec<Option<E::State>>,
     samplers: Vec<E::Sampler>,
-    reqs: Vec<Option<Req>>,
     /// When each slot last served a request (the least recently used idle slot gives way first).
     used: Vec<Instant>,
     /// Slots whose prompts are being computed, in round-robin order.
@@ -905,6 +1117,8 @@ struct Sched<'a, E: SlotEngine> {
     /// Running and prefilling counts when the queue head exhausted reclaimable memory.
     allocation_blocked: Option<(usize, usize)>,
     cost: StepCost,
+    /// What prefill calls cost (pieces while others decode: [`SlotEngine::chunk_invariant`]).
+    prefill_cost: PrefillCost,
     /// Requests admitted so far.
     admitted: u64,
     stats: Option<Stats>,
@@ -969,7 +1183,8 @@ impl<E: SlotEngine> Sched<'_, E> {
         if self.e.growable() {
             let before: usize = (0..self.cfg.slots).map(|i| self.device_bytes(i)).sum();
             let next_step = 2 * self.e.max_step();
-            for i in (0..self.cfg.slots).filter(|&i| Some(i) != growing) {
+            // A state being restored in the background is written to: left alone.
+            for i in (0..self.cfg.slots).filter(|&i| Some(i) != growing && self.reqs[i].as_ref().is_none_or(|r| r.restoring.is_none())) {
                 let decoding = self.reqs[i].as_ref().is_some_and(|r| r.decoding);
                 if let Some(st) = self.states[i].as_mut() {
                     // A decoding request's next step was mapped already (decode maps every request's
@@ -1021,6 +1236,10 @@ impl<E: SlotEngine> Sched<'_, E> {
     /// restored, or the same tokens): its entry. A save replaces the entry it extends (the same
     /// conversation, earlier).
     fn stash(&mut self, i: usize) -> Option<usize> {
+        // A background save of this context: finished first (then the context is saved).
+        if self.saving.as_ref().is_some_and(|sv| sv.slot == i) {
+            self.finish_saving();
+        }
         let store = self.store.as_mut()?;
         let st = self.states[i].as_ref()?;
         let n = self.e.pos(st);
@@ -1047,6 +1266,14 @@ impl<E: SlotEngine> Sched<'_, E> {
             }
         };
         let copy = t.elapsed().as_secs_f64();
+        self.store_saved(i, tokens, tag, saved, format!("copy {copy:.2}s"), t)
+    }
+
+    /// Puts slot `i`'s saved context (`tokens`, variant `tag`) into the store: its entry. It replaces the entry
+    /// it extends (the same conversation, earlier). `how`: for the log line; `t`: when the save began.
+    fn store_saved(&mut self, i: usize, tokens: Vec<i32>, tag: String, saved: Saved, how: String, t: Instant) -> Option<usize> {
+        let store = self.store.as_mut()?;
+        let n = tokens.len();
         let meta = json!({"snaps": saved.snaps, "images": saved.images, "engine": saved.meta}).to_string();
         let bytes = saved.data.len();
         let id = match store.insert_meta(tokens.clone(), &tag, meta, saved.data) {
@@ -1068,7 +1295,7 @@ impl<E: SlotEngine> Sched<'_, E> {
         }
         (self.dirty[i], self.saved_as[i]) = (false, Some(id));
         eprintln!(
-            "{} worker: slot {i}: context of {n} tokens saved to the context store ({} MiB: copy {copy:.2}s, {:.2}s in all)",
+            "{} worker: slot {i}: context of {n} tokens saved to the context store ({} MiB: {how}, {:.2}s in all)",
             self.e.name(),
             bytes >> 20,
             t.elapsed().as_secs_f64()
@@ -1076,17 +1303,133 @@ impl<E: SlotEngine> Sched<'_, E> {
         Some(id)
     }
 
+    /// Starts saving idle slot `i`'s changed context in the background (engines that can; at most one at a
+    /// time): whether it started. The slot's state then stays as it is until the save is finished
+    /// ([`Sched::poll_saving`], [`Sched::stash`]) or cancelled ([`Sched::cancel_saving`]).
+    fn start_saving(&mut self, i: usize) -> bool {
+        if self.saving.is_some() || self.reqs[i].is_some() {
+            return false;
+        }
+        let (Some(store), Some(st)) = (self.store.as_ref(), self.states[i].as_ref()) else { return false };
+        if self.e.pos(st) == 0 {
+            return false;
+        }
+        let tokens = self.e.history(st).to_vec();
+        let tag = variant_tag(self.e.variant(st));
+        if let Some(id) = store.entry_id(&tokens, &tag) {
+            (self.dirty[i], self.saved_as[i]) = (false, Some(id));
+            return true;
+        }
+        match self.e.save_background(st) {
+            Ok(Some((saved, job))) => {
+                self.saving = Some(Saving { slot: i, saved, job, tokens, tag, started: Instant::now() });
+                true
+            }
+            Ok(None) => false,
+            Err(e) => {
+                eprintln!("{} worker: slot {i}: saving the context: {e:#}", self.e.name());
+                // Not again until it changes.
+                self.dirty[i] = false;
+                true
+            }
+        }
+    }
+
+    /// Stores the background save once its copy is over.
+    fn poll_saving(&mut self) {
+        if self.saving.as_ref().is_some_and(|sv| sv.job.done()) {
+            self.finish_saving();
+        }
+    }
+
+    /// Waits for the background save and stores it.
+    fn finish_saving(&mut self) {
+        let Some(sv) = self.saving.take() else { return };
+        let i = sv.slot;
+        match sv.job.wait() {
+            Ok(data) => {
+                let copy = sv.started.elapsed().as_secs_f64();
+                let saved = Saved { data, ..sv.saved };
+                self.store_saved(i, sv.tokens, sv.tag, saved, format!("copied in the background in {copy:.2}s"), sv.started);
+            }
+            Err(e) => {
+                eprintln!("{} worker: slot {i}: saving the context: {e:#}", self.e.name());
+                self.dirty[i] = false;
+            }
+        }
+        self.publish_memory(true);
+    }
+
+    /// Cancels a background save of slot `i` (its state is about to change); the context stays changed.
+    fn cancel_saving(&mut self, i: usize) {
+        if self.saving.as_ref().is_some_and(|sv| sv.slot == i) {
+            let sv = self.saving.take().unwrap();
+            eprintln!("{} worker: slot {i}: background save cancelled after {:.2}s", self.e.name(), sv.started.elapsed().as_secs_f64());
+        }
+    }
+
     /// Replaces slot `slot`'s context (its variant set) with stored entry `id`.
-    fn restore(&mut self, slot: usize, id: usize) -> Result<usize> {
+    /// `background`: the copy may run beside the other requests' steps (engines that can): then Copying, and
+    /// the state is the stored context's once the copy is done.
+    fn restore(&mut self, slot: usize, id: usize, background: bool) -> Result<Restore> {
         let store = self.store.as_mut().expect("store");
         let meta = store.meta(id).map(str::to_string).ok_or_else(|| anyhow::anyhow!("the stored context is gone"))?;
         let (tokens, data) = store.get(id)?;
         let meta: Value = serde_json::from_str(&meta)?;
         let n = tokens.len();
         self.with_memory(slot, |e, st| e.reserve(st, n))?;
+        if background && let Some(ranges) = self.with_memory(slot, |e, st| e.load_ranges(st, &tokens, &meta["engine"]))? {
+            return match self.e.copy_in(data, ranges) {
+                Ok(copy) => Ok(Restore::Copying(copy, n)),
+                Err(err) => {
+                    self.e.reset(self.states[slot].as_mut().unwrap());
+                    Err(err)
+                }
+            };
+        }
         self.with_memory(slot, |e, st| e.load(st, &tokens, &meta["engine"], data.as_slice()))?;
         (self.dirty[slot], self.saved_as[slot]) = (false, Some(id));
-        Ok(n)
+        Ok(Restore::Done(n))
+    }
+
+    /// Ends `slot`'s background restore (waiting for its copy): its state is the stored context's, or empty
+    /// when the copy failed; then the prompt's reuse as at admission.
+    fn finish_restore(&mut self, slot: usize) {
+        let r = self.reqs[slot].as_mut().unwrap();
+        let rs = r.restoring.take().unwrap();
+        let ids = r.job.ids.clone();
+        let note = match rs.copy.wait() {
+            Ok(()) => {
+                (self.dirty[slot], self.saved_as[slot]) = (false, Some(rs.id));
+                format!("restored {} from the context store in {:.2}s beside other requests' steps", rs.n, rs.started.elapsed().as_secs_f64())
+            }
+            Err(e) => {
+                eprintln!("{} worker: slot {slot}: restoring a stored context: {e:#}", self.e.name());
+                self.e.reset(self.states[slot].as_mut().unwrap());
+                "restoring the stored context failed".to_string()
+            }
+        };
+        let reused = {
+            let st = self.states[slot].as_mut().unwrap();
+            self.e.rewind(st, &ids)
+        };
+        let reused = match reused {
+            Ok(b) => b,
+            Err(e) => {
+                self.fail(slot, &e);
+                return;
+            }
+        };
+        eprintln!("{}", self.reuse_line(slot, &ids, reused, &rs.held, rs.images, rs.stored, Some(note)));
+        self.dirty[slot] = true;
+        let r = self.reqs[slot].as_mut().unwrap();
+        r.reused = reused;
+        r.at = reused;
+        r.prefill = rs.started.elapsed().as_secs_f64();
+        self.metrics.live[slot].prefill(reused, reused);
+        if let Some(cb) = &r.job.params.progress {
+            (cb.0)(reused, reused);
+        }
     }
 
     /// The stored context of variant `tag` that gives `prompt` the most: (entry, positions it gives, tokens
@@ -1147,6 +1490,11 @@ impl<E: SlotEngine> Sched<'_, E> {
             .filter(|&i| self.dirty[i] && self.reqs[i].is_none() && self.used[i].elapsed() >= wait(self.device_bytes(i)))
             .min_by_key(|&i| self.used[i]);
         if let Some(i) = due {
+            // While others run, a save that can copy in the background does (one at a time): their steps
+            // go on meanwhile.
+            if self.busy() && (self.saving.is_some() || self.start_saving(i)) {
+                return;
+            }
             if self.stash(i).is_none() {
                 // Not storable (too big, an error): not again until it changes.
                 self.dirty[i] = false;
@@ -1356,9 +1704,11 @@ impl<E: SlotEngine> Sched<'_, E> {
 
     /// Ends `slot`'s request with an error; its state starts over.
     fn fail(&mut self, slot: usize, e: &anyhow::Error) {
-        let Some(r) = self.reqs[slot].take() else {
+        let Some(mut r) = self.reqs[slot].take() else {
             return;
         };
+        // A restore's copy ends before the state starts over.
+        drop(r.restoring.take());
         eprintln!(
             "{} worker: slot {slot}, prompt {}, {} generated: {e:#}",
             self.e.name(),
@@ -1585,6 +1935,8 @@ impl<E: SlotEngine> Sched<'_, E> {
             if self.dirty[slot] && had > upper + self.e.chunk() {
                 self.stash(slot);
             }
+            // A background save of the slot's context: not needed (the request continues it), or over.
+            self.cancel_saving(slot);
             if let Err(e) = self.e.set_variant(self.states[slot].as_mut().unwrap(), job.params.adapter_scale) {
                 let job = queue.pop_front().unwrap();
                 self.metrics.queued.fetch_sub(1, Ordering::Relaxed);
@@ -1616,22 +1968,35 @@ impl<E: SlotEngine> Sched<'_, E> {
             // costs far less per position than computing it).
             let stored = self.stored_best(&job.ids, &variant_tag(scale), &keys);
             let mut restore_note = None;
+            let mut restoring = None;
             if let (Ok(b), Some((id, keep, _))) = (&reused, stored)
                 && keep > *b + (keep / 32).max(self.e.chunk() / 8)
             {
                 let t = Instant::now();
-                restore_note = Some(match self.restore(slot, id) {
-                    Ok(n) => format!("restored {n} from the context store in {:.2}s", t.elapsed().as_secs_f64()),
+                // While others decode, the copy runs beside their steps (engines that can), the request
+                // waiting for it in its prefill turns.
+                let others = self.reqs.iter().flatten().any(|r| r.decoding);
+                restore_note = Some(match self.restore(slot, id, others) {
+                    Ok(Restore::Done(n)) => format!("restored {n} from the context store in {:.2}s", t.elapsed().as_secs_f64()),
+                    Ok(Restore::Copying(copy, n)) => {
+                        let images = image_limit(&held_images, &keys);
+                        restoring = Some(Restoring { copy, id, n, started: t, held: held.clone(), images, stored });
+                        String::new()
+                    }
                     // The state is as rewound, or emptied by a load that failed (its image rows kept).
                     Err(e) => {
                         eprintln!("{} worker: slot {slot}: restoring a stored context: {e:#}", self.e.name());
                         "restoring the stored context failed".to_string()
                     }
                 });
-                let st = self.states[slot].as_mut().unwrap();
-                reused = self.e.rewind(st, &job.ids);
+                if restoring.is_none() {
+                    let st = self.states[slot].as_mut().unwrap();
+                    reused = self.e.rewind(st, &job.ids);
+                }
             }
-            if let Ok(b) = &reused {
+            if restoring.is_none()
+                && let Ok(b) = &reused
+            {
                 let line = self.reuse_line(slot, &job.ids, *b, &held, image_limit(&held_images, &keys), stored, restore_note);
                 eprintln!("{line}");
             }
@@ -1683,8 +2048,15 @@ impl<E: SlotEngine> Sched<'_, E> {
                 row_value: None,
                 // Prior: stated probabilities are taken at 80 %, worth 4 drafts per tenth.
                 calib: std::array::from_fn(|i| (4.0 * 0.8 * (i as f64 + 0.5) / 10.0, 4.0)),
+                restoring: None,
             };
             self.reqs[slot] = Some(r);
+            if let Some(rs) = restoring {
+                // Its reuse once the copy is done ([`Sched::finish_restore`]).
+                self.reqs[slot].as_mut().unwrap().restoring = Some(rs);
+                self.prefilling.push_back(slot);
+                continue;
+            }
             match reused {
                 Ok(reused) => {
                     let r = self.reqs[slot].as_mut().unwrap();
@@ -1705,13 +2077,19 @@ impl<E: SlotEngine> Sched<'_, E> {
 
     /// One engine call, including sampling and drafting if it finishes the prompt. The logits
     /// and hidden rows in the shared workspace must be consumed before another slot runs.
+    /// `piece`: the call's time while others decode (engines that may cut chunks), else a chunk.
     /// Returns the slot to rotate on the next turn if this prompt still has work.
-    fn advance(&mut self, merge_chunks: bool) -> Option<usize> {
+    fn advance(&mut self, merge_chunks: bool, piece: Option<Duration>) -> Option<usize> {
         let slot = self.prefilling[0];
         if self.reqs[slot].as_ref().unwrap().job.tx.is_closed() {
-            // The client went away; the chunks computed so far stay cached.
+            // The client went away; the chunks computed so far stay cached (a restore being copied: the
+            // state starts over).
             self.prefilling.pop_front();
+            let restoring = self.reqs[slot].as_mut().unwrap().restoring.take().is_some();
             if let Some(st) = self.states[slot].as_mut() {
+                if restoring {
+                    self.e.reset(st);
+                }
                 self.e.release(st);
             }
             self.reqs[slot] = None;
@@ -1719,8 +2097,17 @@ impl<E: SlotEngine> Sched<'_, E> {
             self.metrics.live[slot].end(false);
             return None;
         }
+        if let Some(rs) = &self.reqs[slot].as_ref().unwrap().restoring {
+            // Its stored context still being copied: its turn goes to the others (or, with nobody decoding,
+            // to waiting for the copy).
+            let others = self.reqs.iter().flatten().any(|r| r.decoding);
+            if rs.copy.done() || !others {
+                self.finish_restore(slot);
+            }
+            return self.reqs[slot].is_some().then_some(slot);
+        }
         let t = Instant::now();
-        let r = self.prefill_slice(slot, merge_chunks);
+        let r = self.prefill_slice(slot, merge_chunks, piece);
         if let Some(r) = self.reqs[slot].as_mut() {
             r.prefill += t.elapsed().as_secs_f64();
         }
@@ -1739,9 +2126,24 @@ impl<E: SlotEngine> Sched<'_, E> {
         None
     }
 
+    /// Where a call from `at` that would end at `end` (a chunk's end or the prompt's) ends when it is to
+    /// take about `target` ([`SlotEngine::chunk_invariant`] engines; others: at `end`).
+    fn piece_end(&self, at: usize, end: usize, target: Duration) -> usize {
+        let Some(Pieces { granule, min }) = self.e.chunk_invariant() else {
+            return end;
+        };
+        let want = if self.prefill_cost.calls == 0 {
+            // Nothing measured yet: an eighth of a chunk.
+            (self.e.chunk() / 8).max(1)
+        } else {
+            self.prefill_cost.tokens_for(target.as_secs_f64(), at)
+        };
+        cut(at, end, want, Pieces { granule, min })
+    }
+
     /// Some(logits of the prompt's last token) once the prompt is done.
     #[allow(clippy::type_complexity)]
-    fn prefill_slice(&mut self, slot: usize, merge_chunks: bool) -> Result<Option<<E::Sampler as SlotSampler>::Src>> {
+    fn prefill_slice(&mut self, slot: usize, merge_chunks: bool, piece: Option<Duration>) -> Result<Option<<E::Sampler as SlotSampler>::Src>> {
         let chunk = self.e.chunk();
         let r = self.reqs[slot].as_ref().unwrap();
         let (at, len) = (r.at, r.job.ids.len());
@@ -1758,6 +2160,11 @@ impl<E: SlotEngine> Sched<'_, E> {
         if merge_chunks && at > 0 && at.is_multiple_of(chunk) && end == at + chunk {
             end = at + (self.e.max_prefill() / chunk).min((len - at - 1) / chunk).max(1) * chunk;
         }
+        // While others decode, engines whose calls may end inside a chunk with the same bits take it in
+        // pieces of about `piece` each: the decoding requests wait that long at most, not a whole chunk.
+        if let Some(target) = piece {
+            end = self.piece_end(at, end, target);
+        }
         let last = end == len;
         let ids = r.job.ids[at..end].to_vec();
         self.with_memory(slot, |e, st| e.reserve(st, end))?;
@@ -1770,6 +2177,7 @@ impl<E: SlotEngine> Sched<'_, E> {
         }
         // A chunk that ran out of memory after it advanced the sequence (an engine allocating at a
         // boundary) is not fed again.
+        let started = Instant::now();
         let src = self.with_memory(slot, |e, st| {
             anyhow::ensure!(e.pos(st) == at, "prefill chunk at {at} failed after advancing the sequence to {}", e.pos(st));
             e.prefill(st, &ids, last)
@@ -1779,6 +2187,8 @@ impl<E: SlotEngine> Sched<'_, E> {
         let r = self.reqs[slot].as_mut().unwrap();
         if !last || r.job.params.progress.is_some() {
             self.e.sync()?;
+            // A call's time is known once waited for (the last one's is not: its logits are read later).
+            self.prefill_cost.add(end - at, at, started.elapsed().as_secs_f64());
         }
         r.at = end;
         self.metrics.live[slot].prefill(end, r.reused);
@@ -2025,6 +2435,7 @@ pub(super) fn schedule<E: SlotEngine>(e: E, cfg: &Config, jobs: &mpsc::Receiver<
         _ => None,
     };
     let mut s = Sched {
+        saving: None,
         eos: e.eos().to_vec(),
         drafting: e.drafting(),
         e,
@@ -2038,6 +2449,7 @@ pub(super) fn schedule<E: SlotEngine>(e: E, cfg: &Config, jobs: &mpsc::Receiver<
         plan_wait_logged: false,
         allocation_blocked: None,
         cost: StepCost::new(drafting_costs.0, drafting_costs.1, drafting_costs.2, cfg.slots, max_step),
+        prefill_cost: PrefillCost::new(),
         admitted: 0,
         stats: Stats::from_env(cfg.slots),
         probe: (0, PROBE_EVERY),
@@ -2076,6 +2488,7 @@ pub(super) fn schedule<E: SlotEngine>(e: E, cfg: &Config, jobs: &mpsc::Receiver<
     let mut previous_prefill = None;
     let share = cfg.prefill_share.clamp(0.05, 1.0);
     loop {
+        s.poll_saving();
         s.enforce_limits();
         s.publish();
         if let Some(store) = s.store.as_mut()
@@ -2120,7 +2533,7 @@ pub(super) fn schedule<E: SlotEngine>(e: E, cfg: &Config, jobs: &mpsc::Receiver<
         if !persists.is_empty() {
             continue;
         }
-        s.save_idle(BUSY_SAVE);
+        s.save_idle(cfg.busy_save);
         idle_since = Instant::now();
         s.admit(&mut queue);
         s.publish();
@@ -2131,7 +2544,10 @@ pub(super) fn schedule<E: SlotEngine>(e: E, cfg: &Config, jobs: &mpsc::Receiver<
         if !s.prefilling.is_empty() && (!running || decode_credit <= 0.0) {
             let t = Instant::now();
             super::rotate_prefill(&mut s.prefilling, previous_prefill, |&slot| slot);
-            previous_prefill = s.advance(!running && s.prefilling.len() == 1);
+            // While requests decode, a prefill call takes about --prefill-piece-ms (engines that can cut
+            // chunks); else whole chunks (several in one call for a prompt alone).
+            let piece = (running && share < 1.0 && !cfg.prefill_piece.is_zero()).then_some(cfg.prefill_piece);
+            previous_prefill = s.advance(!running && s.prefilling.len() == 1, piece);
             if running {
                 decode_credit += t.elapsed().as_secs_f64() * (1.0 - share) / share;
             }

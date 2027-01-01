@@ -833,6 +833,7 @@ compares their caches, Mamba states and last logits bitwise. Development notes: 
 | `--slots N` | 2 | Concurrent requests (1 to 8), each keeping its conversation on the GPU |
 | `--plan-tokens N` | 16384 | Completion tokens a request's memory plan counts on (see below) |
 | `--prefill-share F` | 0.5 | Share of GPU time a new prompt's prefill gets while other requests decode (1: they pause) |
+| `--prefill-piece-ms N` | 125 | Mistral 5, Muse Glimmer: while other requests decode, one prefill call takes about this long, so they pause at most that long at a time (0: whole chunks) |
 | `--kv bf16\|fp8` | `bf16` | Attention KV cache format (global flag, before `serve`); FP8 halves its memory |
 | `--drafts N` | 6 | Longest speculative draft; each round picks 1..N |
 | `--default-max-tokens N` | 65536 | Completion limit when a request sets none |
@@ -884,6 +885,21 @@ These models (and Muse Glimmer) run in a scheduler of their own over their engin
   prompt can start at the next boundary of a long prefill. The engine keeps its usual chunk
   boundaries (8192 tokens by default on Nano). All prompts together share GPU time with decoding
   according to `--prefill-share`.
+- Prefill in pieces (Mistral 5, Muse Glimmer): while other requests decode, a prompt's chunks are cut
+  into calls of about `--prefill-piece-ms` (125 ms) each, so a long prompt (an agent's tool output at
+  700K context, where one 8192-token chunk takes over 3 s) pauses the decoding streams for about that
+  long at a time instead of for a whole chunk. The scheduler fits what a call costs (a fixed part, about
+  35 ms on Nano, mostly reading the expert weights once, and a part per token that grows with the
+  context) over the calls it runs, and sizes each piece from that at the prompt's position: about 1000
+  tokens at 32K context, about 230 at 700K. A piece's fixed part is at most 35% of it (shorter targets
+  make longer pieces). Pieces end at multiples of 128 positions, never cross a chunk boundary, and each
+  piece, and what it leaves of its chunk, has more than 64 tokens (Nano's few-row steps take other
+  kernels). These engines' rows do not depend on how a prompt is split into calls: a prompt prefilled
+  in pieces gives the same logits, state and output as in whole chunks (checked with
+  `QUENCH6K_SPLIT_CHECK`). The fixed part per call makes a piece-wise prefill slower for the prompt
+  itself (about 75% of the chunk rate at 700K); `--prefill-share` still splits the time. With nothing
+  decoding, prompts prefill whole chunks (several in one call for a prompt alone) as before. The other
+  models prefill canonical chunks only.
 - The decoding requests step together, each with its own drafts (the checkpoint's drafter as each
   request's own draft policy decides, or prompt lookup; request field `mtp`) and sampling. A request's
   tokens never depend on which others share its steps: concurrent greedy requests give the same text
@@ -940,19 +956,22 @@ These models (and Muse Glimmer) run in a scheduler of their own over their engin
     8192 tokens). Steps of several sequences run eagerly (one
     sequence: CUDA graphs); the MTP layer catches up and drafts for all of them in one pass.
 - A multi-chunk prefill call (Nemotron-H) stops before the chunk holding the prompt's last token, and
-  the engine may snapshot there (Mistral 5, Muse Glimmer), so the same prompt again reuses all but
-  its last chunk. Engines that prefill canonically keep their chunk-boundary snapshots as before.
+  the engine may snapshot there (Mistral 5, Muse Glimmer: before the prompt's last call, a piece or a
+  chunk), so the same prompt again reuses all but its last chunk (or piece). Engines that prefill canonically keep their chunk-boundary snapshots as before.
 - Context store (Mistral 5 and Muse Glimmer): a slot's conversation is saved, with its cache rows,
   recurrent states or rings and their snapshots, tokens, image keys and adapter variant, once the slot
-  has been idle 2 seconds with nothing running (60 seconds while other requests run: a save pauses
-  their steps for its copy), and at least ten times its copy's estimated time (2 GB/s: about 30
+  has been idle 2 seconds with nothing running (60 seconds while other requests run; their steps go on
+  during that save: its copy runs on a thread and a stream of its own, and the slot's next request or
+  a reclaim of its memory cancels or waits for it), and at least ten times its copy's estimated time (2 GB/s: about 30
   seconds for 1M Mistral 5 positions, so a quick agent loop is not copied and written after every turn), before a request overwrites most of it, before its device memory is given
   up (memory pressure, the idle limits, `POST /v1/memory/free`, the dashboard), at unload and at
   shutdown (changed conversations, most recently used first, for at most 40 seconds, then pending disk
   writes). An unchanged conversation is not saved again, and a save replaces the entry of the same
   conversation it extends. A request whose prompt a stored context serves by more than a chunk / 8
   (and more than 1/32 of it) beyond what its slot reuses restores it (a host-to-device copy) instead of
-  prefilling: from where it was, or from one of its snapshots for a retried or edited turn. The store
+  prefilling: from where it was, or from one of its snapshots for a retried or edited turn. While other
+  requests decode, that copy runs on a thread and a stream of its own, beside their steps, and the
+  request's prefill starts once it is done (a request that goes away meanwhile cancels it). The store
   uses the context cache's tiers, format and limits ([Context cache](#context-cache)): `--cache-host-gib`,
   `--cache-disk-gib`, `--cache-max-age-days`, and `--cache-dir`, which defaults for these models to
   `$XDG_CACHE_HOME/quench6k/slot-contexts` (else `~/.cache/quench6k/slot-contexts`) so that their files
@@ -1423,6 +1442,8 @@ the inspector's edits.
 |---|---|
 | `QUENCH6K_TRACE=FILE` | Appends each request's prompt token IDs and generated tokens to FILE (JSON lines) |
 | `QUENCH6K_TIMING=1` | Logs chat-template rendering and tokenization times |
+| `QUENCH6K_SPLIT_CHECK=LEN[,LEN...]` | `serve` with a slot model: instead of serving, prefills pseudo-random prompts of these lengths in whole chunks and then in pieces cut inside the chunks as the scheduler cuts them (several sizes, one random per call), and checks that the last logits, the state's checksums and `QUENCH6K_SPLIT_CHECK_GEN` (16) greedy tokens are the same; exits 0 when they all are |
+| `QUENCH6K_BUSY_SAVE_SECS=S` | Slot models in the server: how long a changed idle context waits while other requests run before it is saved (default 60) |
 | `QUENCH6K_SLOT_CHECKSUMS=1` | Mistral 5, Muse Glimmer, Nemotron-H in the server: logs checksums of each prompt's last logits and of the state after its prefill (`checksums:` lines), to compare a re-sent, restored or fresh prompt bit for bit |
 | `QUENCH6K_SAMPLED_DRAFTS=P` | Sampled requests draw drafts at P% of the temperature (default 100; 0: greedy drafts) |
 | `QUENCH6K_PLE_WARM_THREADS=N` | Threads that read embedding rows ahead of prefill (default 64) |

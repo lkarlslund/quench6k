@@ -22,7 +22,7 @@ use quench6k_engine::mistral5::image::Pixels;
 use quench6k_engine::mistral5::vision::{Embeddings, ImageRows, Vision};
 use quench6k_engine::session::ImageInput;
 
-use super::slots::{After, Draft, Drafter, Drafting, Fed, GpuSampler, Saved, Shared, SlotEngine, SlotSampler, StepCandidates};
+use super::slots::{After, CopyJob, Draft, Drafter, Drafting, Fed, GpuSampler, Pieces, Saved, Shared, SlotEngine, SlotSampler, StepCandidates};
 
 /// Tokens per prefill call (the workspace's step size) by default (QUENCH6K_M5_CHUNK). The workspace grows
 /// by about 0.65 GiB per 1024 tokens; long steps run faster with more rows (8192: +11% prefill at 8K over 2048).
@@ -103,6 +103,12 @@ impl<'m> SlotEngine for Engine<'m> {
     fn chunk(&self) -> usize {
         self.chunk
     }
+    /// Steps of more than 64 rows (GEMV_TOKENS) take the prefill kernels, whose rows do not depend on how a
+    /// sequence is split (checked with `QUENCH6K_SPLIT_CHECK`); pieces end at multiples of 128 positions
+    /// (also what the chunked GDP recurrence needs to keep its bits: multiples of 16).
+    fn chunk_invariant(&self) -> Option<Pieces> {
+        Some(Pieces { granule: 128, min: 64 })
+    }
     fn max_step(&self) -> usize {
         1 + self.drafts
     }
@@ -177,7 +183,10 @@ impl<'m> SlotEngine for Engine<'m> {
             order.push(key);
             if !self.cache.iter().chain(&fresh).any(|(k, _)| *k == key) {
                 let v = self.vision.ok_or_else(|| anyhow!("this server has no vision tower (started with --no-vision)"))?;
+                let t = std::time::Instant::now();
+                let (rows, cols) = (px.rows, px.cols);
                 fresh.push((key, v.encode(self.s, &[px], None)?));
+                eprintln!("mistral5 worker: image of {rows}x{cols} patches encoded in {:.2}s", t.elapsed().as_secs_f64());
             }
         }
         let find = |k: u64| self.cache.iter().chain(&fresh).find(|(c, _)| *c == k).map(|(_, e)| e).unwrap();
@@ -222,9 +231,21 @@ impl<'m> SlotEngine for Engine<'m> {
         let (e, data) = st.export(self.s)?;
         Ok(Saved { snaps: e.snaps.clone(), images: e.image_keys.clone(), meta: serde_json::to_value(&e)?, data })
     }
+    fn save_background(&mut self, st: &State) -> Result<Option<(Saved, Box<dyn CopyJob>)>> {
+        let (e, pieces) = st.export_ranges()?;
+        let job = quench6k_engine::context_store::Background::download(self.s, pieces)?;
+        Ok(Some((Saved { snaps: e.snaps.clone(), images: e.image_keys.clone(), meta: serde_json::to_value(&e)?, data: Vec::new() }, Box::new(job))))
+    }
     fn load(&mut self, st: &mut State, tokens: &[i32], meta: &serde_json::Value, data: &[u8]) -> Result<()> {
         let e: quench6k_engine::mistral5::forward::Exported = serde_json::from_value(meta.clone())?;
         st.import(&e, tokens, data, self.s)
+    }
+    fn load_ranges(&mut self, st: &mut State, tokens: &[i32], meta: &serde_json::Value) -> Result<Option<Vec<(u64, usize)>>> {
+        let e: quench6k_engine::mistral5::forward::Exported = serde_json::from_value(meta.clone())?;
+        st.import_ranges(&e, tokens, self.s).map(Some)
+    }
+    fn copy_in(&mut self, data: quench6k_engine::context_store::ContextData, ranges: Vec<(u64, usize)>) -> Result<Box<dyn CopyJob<()>>> {
+        Ok(Box::new(quench6k_engine::context_store::Background::upload(self.s, data, ranges)?))
     }
     fn checksums(&self, st: &State, src: u64) -> Result<String> {
         let logits = quench6k_cuda::device_checksum(src, self.model.cfg.vocab * 4, self.s)?;
