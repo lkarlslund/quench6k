@@ -23,7 +23,7 @@ use quench6k_engine::muse::image::Pixels;
 use quench6k_engine::muse::vision::{self as mv, Embeddings, Vision};
 use quench6k_engine::session::ImageInput;
 
-use super::slots::{After, Draft, Drafter, Drafting, Fed, GpuSampler, Saved, Shared, SlotEngine, SlotSampler, StepCandidates};
+use super::slots::{After, CopyJob, Draft, Drafter, Drafting, Fed, GpuSampler, Pieces, Saved, Shared, SlotEngine, SlotSampler, StepCandidates};
 use crate::chat::Chat;
 use crate::mistral5_chat::Json;
 
@@ -75,6 +75,11 @@ impl<'m> SlotEngine for Engine<'m> {
     }
     fn chunk(&self) -> usize {
         self.ws.chunk
+    }
+    /// Every path runs the same per-row arithmetic: any split gives the same bits (checked: QUENCH6K_SPLIT_CHECK).
+    /// Pieces of more than 64 rows at multiples of 128 positions keep the calls efficient.
+    fn chunk_invariant(&self) -> Option<Pieces> {
+        Some(Pieces { granule: 128, min: 64 })
     }
     fn max_step(&self) -> usize {
         MAX_STEP
@@ -167,9 +172,22 @@ impl<'m> SlotEngine for Engine<'m> {
         let (e, data) = st.export(self.s)?;
         Ok(Saved { snaps: e.snaps.iter().map(|sn| sn.0).collect(), images: e.image_keys.clone(), meta: serde_json::to_value(&e)?, data })
     }
+    fn save_background(&mut self, st: &State) -> Result<Option<(Saved, Box<dyn CopyJob>)>> {
+        let (e, pieces) = st.export_ranges()?;
+        let job = quench6k_engine::context_store::Background::download(self.s, pieces)?;
+        let snaps = e.snaps.iter().map(|sn| sn.0).collect();
+        Ok(Some((Saved { snaps, images: e.image_keys.clone(), meta: serde_json::to_value(&e)?, data: Vec::new() }, Box::new(job))))
+    }
     fn load(&mut self, st: &mut State, tokens: &[i32], meta: &serde_json::Value, data: &[u8]) -> Result<()> {
         let e: quench6k_engine::muse::forward::Exported = serde_json::from_value(meta.clone())?;
         st.import(&e, tokens, data, self.s)
+    }
+    fn load_ranges(&mut self, st: &mut State, tokens: &[i32], meta: &serde_json::Value) -> Result<Option<Vec<(u64, usize)>>> {
+        let e: quench6k_engine::muse::forward::Exported = serde_json::from_value(meta.clone())?;
+        st.import_ranges(&e, tokens, self.s).map(Some)
+    }
+    fn copy_in(&mut self, data: quench6k_engine::context_store::ContextData, ranges: Vec<(u64, usize)>) -> Result<Box<dyn CopyJob<()>>> {
+        Ok(Box::new(quench6k_engine::context_store::Background::upload(self.s, data, ranges)?))
     }
     fn checksums(&self, st: &State, src: u64) -> Result<String> {
         let logits = quench6k_cuda::device_checksum(src, self.model.cfg.vocab * 4, self.s)?;

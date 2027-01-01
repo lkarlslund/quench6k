@@ -333,6 +333,10 @@ enum Command {
         /// prefill runs through, pausing them).
         #[arg(long, default_value_t = 0.5)]
         prefill_share: f64,
+        /// While other requests decode, how long one prefill call of a long prompt may hold them up, in
+        /// milliseconds (Mistral 5 and Muse Glimmer; other models prefill whole chunks). 0: whole chunks.
+        #[arg(long, default_value_t = 125)]
+        prefill_piece_ms: u64,
         /// Directory for activation captures requested per request ("capture": {"name": ...}).
         #[arg(long)]
         capture_dir: Option<PathBuf>,
@@ -772,6 +776,7 @@ fn main() -> Result<()> {
             slots,
             plan_tokens,
             prefill_share,
+            prefill_piece_ms,
             capture_dir,
             atlas_dir,
             no_vision,
@@ -802,6 +807,7 @@ fn main() -> Result<()> {
             slots,
             plan_tokens,
             prefill_share,
+            prefill_piece: std::time::Duration::from_millis(prefill_piece_ms),
             capture_dir,
             atlas_dir: atlas_dir
                 .map(|d| d.canonicalize())

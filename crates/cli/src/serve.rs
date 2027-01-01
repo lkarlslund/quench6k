@@ -34,6 +34,7 @@ mod muse;
 mod nemotron;
 mod progress;
 mod slots;
+mod split_check;
 
 /// The environment variable a parent sets to follow the server's load (serve/progress.rs).
 pub(crate) use progress::ENV as LOAD_PROGRESS_ENV;
@@ -64,6 +65,8 @@ pub struct ServeOptions {
     pub slots: usize,
     pub plan_tokens: usize,
     pub prefill_share: f64,
+    /// What one prefill call may take while other requests decode (slot engines that can cut chunks).
+    pub prefill_piece: std::time::Duration,
     pub capture_dir: Option<PathBuf>,
     /// Canonical directory of text files atlases may be built from by path.
     pub atlas_dir: Option<PathBuf>,
@@ -647,6 +650,11 @@ fn serve(opts: ServeOptions) -> Result<()> {
                 context,
                 plan_tokens,
                 prefill_share,
+                prefill_piece: opts.prefill_piece,
+                busy_save: std::env::var("QUENCH6K_BUSY_SAVE_SECS")
+                    .ok()
+                    .and_then(|v| v.parse::<f64>().ok())
+                    .map_or(slots::BUSY_SAVE, std::time::Duration::from_secs_f64),
                 unload_idle,
                 store: slot_opts,
             };
@@ -964,6 +972,12 @@ fn serve_slots<E: slots::SlotEngine>(
     waiting: &mut Vec<Work>,
 ) -> Result<Exit> {
     let mut e = engine.context("worker setup")?;
+    // A development check instead of serving (see serve/split_check.rs).
+    if let Ok(lens) = std::env::var("QUENCH6K_SPLIT_CHECK") {
+        let lens: Vec<usize> = lens.split(',').filter_map(|v| v.trim().parse().ok()).collect();
+        let ok = split_check::check(&mut e, &lens, cfg.context)?;
+        std::process::exit(if ok { 0 } else { 1 });
+    }
     if first {
         progress::set(progress::SIZING);
         cfg.context = fit::fit_context(&mut e, cfg.slots, cfg.context)?;
